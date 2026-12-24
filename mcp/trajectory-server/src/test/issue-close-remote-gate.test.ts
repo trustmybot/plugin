@@ -5,7 +5,7 @@ import type { TrajectoryDB } from '../db.js';
 import { remoteSyncGate } from '../sync/backend.js';
 import { issueTools, syncIssueCloseRemotes } from '../tools/issues.js';
 import { compositeTools } from '../tools/composites.js';
-import { upsertRepoRemotes } from '../repos/remotes.js';
+import { setRemoteSync, upsertRepoRemotes } from '../repos/remotes.js';
 
 type RawResult = { content: Array<{ type: string; text: string }>; isError?: boolean };
 type Handlers = Record<string, (args: Record<string, unknown>) => Promise<unknown>>;
@@ -45,7 +45,11 @@ function setIssueSync(db: TrajectoryDB, value: string): void {
   db.run(`INSERT OR REPLACE INTO plugin_config (key, value_json) VALUES ('issue_sync', ?)`, [JSON.stringify(value)]);
 }
 
-function registerRepo(db: TrajectoryDB, providers: Array<'github' | 'gitlab'> = ['github', 'gitlab']): void {
+function registerRepo(
+  db: TrajectoryDB,
+  providers: Array<'github' | 'gitlab'> = ['github', 'gitlab'],
+  synced: Array<'github' | 'gitlab'> = providers,
+): void {
   const remotes = providers.map((provider, i) => ({
     name: i === 0 ? 'origin' : provider,
     provider,
@@ -53,6 +57,7 @@ function registerRepo(db: TrajectoryDB, providers: Array<'github' | 'gitlab'> = 
   }));
   db.run(`INSERT INTO repos (name, path) VALUES ('app', '/tmp/app')`);
   upsertRepoRemotes(db, 'app', remotes);
+  setRemoteSync(db, 'app', synced);
 }
 
 function seedLinkedIssue(db: TrajectoryDB, links: { gh?: number; gl?: number } = { gh: 42 }): number {
@@ -79,7 +84,7 @@ function seedClosableTask(db: TrajectoryDB, issueId: number, status: 'completed'
     [issueId, JSON.stringify({ task_id: taskId, commit_sha: 'abc1234' }), earlier],
   );
   db.run(
-    `INSERT INTO validation_attempts (task_id, attempt_n, agent, verdict, mcp_available, created_at) VALUES (?, 1, 'pr-reviewer', 'pass', 1, ?)`,
+    `INSERT INTO validation_attempts (task_id, attempt_n, agent, verdict, mcp_available, created_at) VALUES (?, 1, 'code-reviewer', 'pass', 1, ?)`,
     [taskId, later],
   );
   return taskId;
@@ -104,33 +109,33 @@ afterEach(() => {
 });
 
 describe('remoteSyncGate', () => {
-  it('is off with issue_sync_off when the key is unset or off', () => {
+  it('is off with issue_sync_off when the key is unset or off', async () => {
     const db = tempDB();
     db.run(`DELETE FROM plugin_config WHERE key = 'issue_sync'`);
-    assert.deepEqual(remoteSyncGate(db), { enabled: false, reason: 'issue_sync_off' });
+    assert.deepEqual(await remoteSyncGate(db), { enabled: false, reason: 'issue_sync_off' });
     setIssueSync(db, 'off');
-    assert.deepEqual(remoteSyncGate(db), { enabled: false, reason: 'issue_sync_off' });
+    assert.deepEqual(await remoteSyncGate(db), { enabled: false, reason: 'issue_sync_off' });
     db.close();
   });
 
-  it('env_disabled wins over issue_sync=auto and an injected spawn', () => {
+  it('env_disabled wins over issue_sync=auto and an injected spawn', async () => {
     const db = tempDB();
     setIssueSync(db, 'auto');
     process.env.TMB_DISABLE_REMOTE_SYNC = 'true';
     const { _spawnFn } = makeSpawnFn();
-    assert.deepEqual(remoteSyncGate(db, { repoRemotes: { github: true, gitlab: false }, spawnFn: _spawnFn }), {
+    assert.deepEqual(await remoteSyncGate(db, { repoRemotes: { github: true, gitlab: false }, spawnFn: _spawnFn }), {
       enabled: false,
       reason: 'env_disabled',
     });
     db.close();
   });
 
-  it('auto with no usable remote is no_backend; with a github remote it is enabled', () => {
+  it('auto with no usable remote is no_backend; with a github remote it is enabled', async () => {
     const db = tempDB();
     setIssueSync(db, 'auto');
     const { _spawnFn } = makeSpawnFn();
-    assert.deepEqual(remoteSyncGate(db, { repoRemotes: null, spawnFn: _spawnFn }), { enabled: false, reason: 'no_backend' });
-    assert.deepEqual(remoteSyncGate(db, { repoRemotes: { github: true, gitlab: false }, spawnFn: _spawnFn }), { enabled: true });
+    assert.deepEqual(await remoteSyncGate(db, { repoRemotes: null, spawnFn: _spawnFn }), { enabled: false, reason: 'no_backend' });
+    assert.deepEqual(await remoteSyncGate(db, { repoRemotes: { github: true, gitlab: false }, spawnFn: _spawnFn }), { enabled: true });
     db.close();
   });
 });
@@ -227,8 +232,57 @@ describe('issue_close remote sync gate', () => {
   });
 });
 
-describe('bro_atomic_close and task_recover consult the gate', () => {
-  it("bro_atomic_close close_issue_if_last_task with issue_sync='off': no spawn, skip audited", async () => {
+async function atomicClose(
+  db: TrajectoryDB,
+  taskId: number,
+  _spawnFn: ReturnType<typeof makeSpawnFn>['_spawnFn'],
+  closeIssueIfLast = true,
+): Promise<Record<string, unknown>> {
+  const r = await call(compositeTools(db, DB_PATH).handlers, 'bro_atomic_close', {
+    agent: 'bro', task_id: String(taskId), commit_sha: 'abc1234', verification_summary: 'ok',
+    close_issue_if_last_task: closeIssueIfLast, waive_scope_gate: true, scope_waiver_reason: 'test fixture: scope not under test', _spawnFn,
+  });
+  assert.ok(!r.isError, JSON.stringify(parse(r)));
+  return parse(r);
+}
+
+async function recover(
+  db: TrajectoryDB,
+  taskId: number,
+  _spawnFn: ReturnType<typeof makeSpawnFn>['_spawnFn'],
+): Promise<Record<string, unknown>> {
+  const r = await call(compositeTools(db, DB_PATH).handlers, 'task_recover', {
+    agent: 'bro', task_id: String(taskId), commit_sha: 'abc1234', close_issue_if_last_task: true, _spawnFn,
+  });
+  assert.ok(!r.isError, JSON.stringify(parse(r)));
+  return parse(r);
+}
+
+function localIssueStatus(db: TrajectoryDB, issueId: number): string {
+  return db.get<{ status: string }>('SELECT status FROM issues WHERE id = ?', [issueId])!.status;
+}
+
+describe('bro_atomic_close and task_recover close neither the issue nor its remote twin (GH 3115, GH 3234)', () => {
+  it("bro_atomic_close with issue_sync='auto' + a github remote: issue stays open, deferred to merge, no remote spawn", async () => {
+    const db = tempDB();
+    registerRepo(db, ['github']);
+    setIssueSync(db, 'auto');
+    const issueId = seedLinkedIssue(db, { gh: 42 });
+    const taskId = seedClosableTask(db, issueId, 'completed');
+    const { spawned, _spawnFn } = makeSpawnFn();
+
+    const out = await atomicClose(db, taskId, _spawnFn);
+    assert.equal(out['issue_closed'], false);
+    assert.equal(out['issue_close_deferred'], 'merge');
+    assert.equal(localIssueStatus(db, issueId), 'open');
+    assert.equal('remote' in out, false);
+    assert.deepEqual(remoteCloses(spawned), []);
+    assert.equal(spawned.length, 0, 'not even the gate probe runs');
+    assert.equal(skipAudits(db).length, 0);
+    db.close();
+  });
+
+  it("bro_atomic_close with issue_sync='off': same deferral, no skip audit", async () => {
     const db = tempDB();
     registerRepo(db);
     setIssueSync(db, 'off');
@@ -236,19 +290,48 @@ describe('bro_atomic_close and task_recover consult the gate', () => {
     const taskId = seedClosableTask(db, issueId, 'completed');
     const { spawned, _spawnFn } = makeSpawnFn();
 
-    const r = await call(compositeTools(db, DB_PATH).handlers, 'bro_atomic_close', {
-      agent: 'bro', task_id: String(taskId), commit_sha: 'abc1234', verification_summary: 'ok',
-      close_issue_if_last_task: true, waive_scope_gate: true, scope_waiver_reason: 'test fixture: scope not under test', _spawnFn,
-    });
-    assert.ok(!r.isError, JSON.stringify(parse(r)));
-    assert.equal(parse(r)['issue_closed'], true);
-    assert.equal((parse(r)['remote'] as Record<string, unknown>)['skipped'], 'issue_sync_off');
+    const out = await atomicClose(db, taskId, _spawnFn);
+    assert.equal(out['issue_closed'], false);
+    assert.equal(out['issue_close_deferred'], 'merge');
+    assert.equal(localIssueStatus(db, issueId), 'open');
     assert.equal(spawned.length, 0);
-    assert.equal(skipAudits(db).length, 1);
+    assert.equal(skipAudits(db).length, 0);
     db.close();
   });
 
-  it("task_recover close_issue_if_last_task with issue_sync='auto' + mocked spawn: one gh issue close", async () => {
+  it('bro_atomic_close on an unlinked issue defers to merge the same way', async () => {
+    const db = tempDB();
+    registerRepo(db, ['github']);
+    setIssueSync(db, 'auto');
+    const issueId = seedLinkedIssue(db, {});
+    const taskId = seedClosableTask(db, issueId, 'completed');
+    const { spawned, _spawnFn } = makeSpawnFn();
+
+    const out = await atomicClose(db, taskId, _spawnFn);
+    assert.equal(out['issue_closed'], false);
+    assert.equal(out['issue_close_deferred'], 'merge');
+    assert.equal(localIssueStatus(db, issueId), 'open');
+    assert.equal(spawned.length, 0);
+    db.close();
+  });
+
+  it('bro_atomic_close without close_issue_if_last_task reports no readiness and returns no remote key', async () => {
+    const db = tempDB();
+    registerRepo(db, ['github']);
+    setIssueSync(db, 'auto');
+    const issueId = seedLinkedIssue(db, { gh: 42 });
+    const taskId = seedClosableTask(db, issueId, 'completed');
+    const { spawned, _spawnFn } = makeSpawnFn();
+
+    const out = await atomicClose(db, taskId, _spawnFn, false);
+    assert.equal(out['issue_closed'], false);
+    assert.equal('issue_close_deferred' in out, false);
+    assert.equal('remote' in out, false);
+    assert.equal(spawned.length, 0);
+    db.close();
+  });
+
+  it("task_recover with issue_sync='auto' + a github remote: issue stays open, deferred to merge, no remote spawn", async () => {
     const db = tempDB();
     registerRepo(db, ['github']);
     setIssueSync(db, 'auto');
@@ -256,18 +339,17 @@ describe('bro_atomic_close and task_recover consult the gate', () => {
     const taskId = seedClosableTask(db, issueId, 'pending');
     const { spawned, _spawnFn } = makeSpawnFn();
 
-    const r = await call(compositeTools(db, DB_PATH).handlers, 'task_recover', {
-      agent: 'bro', task_id: String(taskId), commit_sha: 'abc1234', close_issue_if_last_task: true, _spawnFn,
-    });
-    assert.ok(!r.isError, JSON.stringify(parse(r)));
-    const out = parse(r);
-    assert.equal(out['issue_closed'], true);
-    assert.equal((out['remote'] as Record<string, unknown>)['synced'], true);
-    assert.deepEqual(remoteCloses(spawned), [{ cmd: 'gh', args: ['issue', 'close', '42', '--repo', 'github.com/owner/repo'] }]);
+    const out = await recover(db, taskId, _spawnFn);
+    assert.equal(out['issue_closed'], false);
+    assert.equal(out['issue_close_deferred'], 'merge');
+    assert.equal(localIssueStatus(db, issueId), 'open');
+    assert.equal('remote' in out, false);
+    assert.deepEqual(remoteCloses(spawned), []);
+    assert.equal(skipAudits(db).length, 0);
     db.close();
   });
 
-  it('task_recover with TMB_DISABLE_REMOTE_SYNC=1: no spawn, env_disabled audited', async () => {
+  it('task_recover with TMB_DISABLE_REMOTE_SYNC=1: same deferral, no skip audit', async () => {
     const db = tempDB();
     registerRepo(db, ['github']);
     setIssueSync(db, 'auto');
@@ -276,13 +358,104 @@ describe('bro_atomic_close and task_recover consult the gate', () => {
     const taskId = seedClosableTask(db, issueId, 'pending');
     const { spawned, _spawnFn } = makeSpawnFn();
 
-    const r = await call(compositeTools(db, DB_PATH).handlers, 'task_recover', {
-      agent: 'bro', task_id: String(taskId), commit_sha: 'abc1234', close_issue_if_last_task: true, _spawnFn,
-    });
-    assert.ok(!r.isError, JSON.stringify(parse(r)));
-    assert.equal((parse(r)['remote'] as Record<string, unknown>)['skipped'], 'env_disabled');
+    const out = await recover(db, taskId, _spawnFn);
+    assert.equal(out['issue_close_deferred'], 'merge');
+    assert.equal(localIssueStatus(db, issueId), 'open');
     assert.equal(spawned.length, 0);
-    assert.equal(skipAudits(db)[0]!.content['reason'], 'env_disabled');
+    assert.equal(skipAudits(db).length, 0);
+    db.close();
+  });
+});
+
+describe('remote close follows the onboard Remote choice (GH 1590)', () => {
+  it('github chosen, gitlab not: only the gh twin closes, the gl twin is skipped not_synced', async () => {
+    const db = tempDB();
+    registerRepo(db, ['github', 'gitlab'], ['github']);
+    setIssueSync(db, 'auto');
+    const issueId = seedLinkedIssue(db, { gh: 42, gl: 7 });
+    const { spawned, _spawnFn } = makeSpawnFn();
+
+    const r = await call(issueTools(db, DB_PATH).handlers, 'issue_close', { agent: 'bro', issue_id: String(issueId), _spawnFn });
+    assert.ok(!r.isError, JSON.stringify(parse(r)));
+    assert.deepEqual(parse(r)['remote'], {
+      synced: true,
+      remotes: [
+        { remote_kind: 'github', remote_iid: 42, closed: true },
+        { remote_kind: 'gitlab', remote_iid: 7, closed: false, skipped: 'not_synced' },
+      ],
+    });
+    assert.deepEqual(remoteCloses(spawned), [
+      { cmd: 'gh', args: ['issue', 'close', '42', '--repo', 'github.com/owner/repo'] },
+    ]);
+    assert.deepEqual(spawned.filter((s) => s.cmd === 'glab').map((s) => s.args), [['auth', 'status']], 'only the auto availability probe');
+    db.close();
+  });
+
+  it('an issue linked only to the unchosen provider spawns nothing and is not synced', async () => {
+    const db = tempDB();
+    registerRepo(db, ['github', 'gitlab'], ['github']);
+    setIssueSync(db, 'both');
+    const issueId = seedLinkedIssue(db, { gl: 7 });
+    const { spawned, _spawnFn } = makeSpawnFn();
+
+    const out = await syncIssueCloseRemotes(db, DB_PATH, issueId, _spawnFn);
+    assert.deepEqual(out, {
+      synced: false,
+      remotes: [{ remote_kind: 'gitlab', remote_iid: 7, closed: false, skipped: 'not_synced' }],
+    });
+    assert.equal(remoteCloses(spawned).length, 0);
+    db.close();
+  });
+
+  it('bro_atomic_close closes neither twin and defers the close to merge', async () => {
+    const db = tempDB();
+    registerRepo(db, ['github', 'gitlab'], ['github']);
+    setIssueSync(db, 'auto');
+    const issueId = seedLinkedIssue(db, { gh: 42, gl: 7 });
+    const taskId = seedClosableTask(db, issueId, 'completed');
+    const { spawned, _spawnFn } = makeSpawnFn();
+
+    const out = await atomicClose(db, taskId, _spawnFn);
+    assert.equal(out['issue_closed'], false);
+    assert.equal(out['issue_close_deferred'], 'merge');
+    assert.equal('remote' in out, false);
+    assert.deepEqual(remoteCloses(spawned), []);
+    db.close();
+  });
+
+  it('task_recover closes neither twin and defers the close to merge', async () => {
+    const db = tempDB();
+    registerRepo(db, ['github', 'gitlab'], ['gitlab']);
+    setIssueSync(db, 'auto');
+    const issueId = seedLinkedIssue(db, { gh: 42, gl: 7 });
+    const taskId = seedClosableTask(db, issueId, 'pending');
+    const { spawned, _spawnFn } = makeSpawnFn();
+
+    const out = await recover(db, taskId, _spawnFn);
+    assert.equal(out['issue_close_deferred'], 'merge');
+    assert.equal('remote' in out, false);
+    assert.deepEqual(remoteCloses(spawned), []);
+    db.close();
+  });
+});
+
+describe('remote close skip reasons (GH 1601)', () => {
+  it("an issue whose repo is unresolvable under explicit issue_sync='gh' reports repo_unresolved, not not_synced", async () => {
+    const db = tempDB();
+    registerRepo(db, ['github']);
+    db.run(`INSERT INTO repos (name, path) VALUES ('lib', '/tmp/lib')`);
+    setIssueSync(db, 'gh');
+    const issueId = seedLinkedIssue(db, { gh: 42 });
+    db.run(`UPDATE issues SET repo = NULL WHERE id = ?`, [issueId]);
+    const { spawned, _spawnFn } = makeSpawnFn();
+
+    const r = await call(issueTools(db, DB_PATH).handlers, 'issue_close', { agent: 'bro', issue_id: String(issueId), _spawnFn });
+    assert.ok(!r.isError, JSON.stringify(parse(r)));
+    assert.deepEqual(parse(r)['remote'], {
+      synced: false,
+      remotes: [{ remote_kind: 'github', remote_iid: 42, closed: false, skipped: 'repo_unresolved' }],
+    });
+    assert.equal(remoteCloses(spawned).length, 0);
     db.close();
   });
 });

@@ -16,7 +16,7 @@
 #     .
 #
 # OR via wrapper:
-#   bash tests/l0-install/run-release-canary.sh
+#   node --experimental-strip-types tests/l0-install/run-docker.ts canary
 #
 # Build success = release shippable AND workflow doctrine intact.
 
@@ -31,11 +31,12 @@ RUN apt-get update \
       curl unzip git ca-certificates sqlite3 jq coreutils \
  && rm -rf /var/lib/apt/lists/*
 
-# Pin bun so the install layer's cache key tracks the version: the canary must
-# never validate the committed bun.lock with a cache-stale bun. Declared right
-# before the install RUN so changing BUN_VERSION invalidates this layer.
-ARG BUN_VERSION=1.3.4
-RUN curl -fsSL https://bun.sh/install | bash -s "bun-v${BUN_VERSION}"
+# Pin bun to .bun-version, the one source every workflow reads, so the install
+# layer's cache key tracks it: the canary must never validate the committed
+# bun.lock with a cache-stale bun. Copied right before the install RUN so
+# changing .bun-version invalidates this layer.
+COPY .bun-version /tmp/.bun-version
+RUN curl -fsSL https://bun.sh/install | bash -s "bun-v$(tr -d '[:space:]' < /tmp/.bun-version)"
 ENV PATH="/root/.bun/bin:${PATH}"
 
 # 2. Marketplace install simulation. Place the plugin tree where CC's
@@ -81,7 +82,7 @@ USER node
 WORKDIR /plugin
 ENV TMB_DEBUG_TRAJECTORY=1
 ENV HOME=/home/node
-# Default 180s is too tight for code-touching flows that spawn SWE
+# Default 180s is too tight for code task flows that spawn SWE
 # (the full planning + SWE chain runs ~190s locally even on a clean path;
 # v0.5.0-rc.2 had 3 flows fail because runs hit the 180s cap mid-SWE).
 # 600s gives headroom without ballooning total CI time.
@@ -92,7 +93,7 @@ ENV TMB_CLAUDE_TIMEOUT=600
 RUN --mount=type=secret,id=cc_token,uid=1000 \
     if [ -f /run/secrets/cc_token ]; then \
       export CLAUDE_CODE_OAUTH_TOKEN="$(cat /run/secrets/cc_token)"; \
-      bash tests/l5-l6/run-l5.sh \
+      node --experimental-strip-types --experimental-sqlite tests/l5-l6/run-l5.ts \
         || (echo "❌ FAIL: L5 flows failed against marketplace-installed plugin" && exit 1); \
     else \
       echo "⊘ skip: cc_token secret not provided — install-only smoke (L0 piece passed); L5 piece needs CLAUDE_CODE_OAUTH_TOKEN."; \

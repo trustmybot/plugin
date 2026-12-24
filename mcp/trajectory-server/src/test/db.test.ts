@@ -12,7 +12,7 @@ import {
 } from '../db.js';
 
 describe('TrajectoryDB', () => {
-  it('opens an in-memory DB and verifies all prod tables exist with schema_version=40 (skills folded into cheatcodes #101; world model in kuzu)', () => {
+  it('opens an in-memory DB and verifies all prod tables exist with schema_version=76 (skills folded into cheatcodes #101; world model in wm_ tables, GH 1632)', () => {
     const db = tempDB();
 
     const expectedTables = [
@@ -27,21 +27,59 @@ describe('TrajectoryDB', () => {
       'plugin_meta',
       'plugin_config',
       'agent_runs',
+      'agent_run_tool_output',
+      'session_handoffs',
+      // GH 3020 — the issues a session's lane owns
+      'lanes',
+      'lane_issues',
       'pr_review_runs',
+      // GH 2513 — synced GitHub PRs and the issues they close
+      'prs',
+      'pr_closes',
       'repos',
       // GH 1225 — a repo's git remotes
       'repo_remotes',
+      // GH 2066 — a repo's toolchain profiles
+      'repo_env',
       // GH 1294 — recorded verification runs
       'verification_runs',
       'verification_run_commands',
+      // GH 2570 — recorded close-lint runs
+      'lint_runs',
+      'lint_run_results',
+      // GH 1737 — review findings ledger
+      'review_findings',
       // #155 repos-centric schema — milestones FK hub
       'milestones',
-      // #2905 FTS5 virtual tables (workflow tables only — directories moved to kuzu)
+      // #2905 FTS5 virtual tables
       'discussions_fts',
       'audit_fts',
-      // #2905 embedding tables (workflow tables only)
+      // #2905 embedding tables
       'discussions_embeddings',
       'audit_embeddings',
+      // GH 1632 world model
+      'wm_directories',
+      'wm_files',
+      'wm_directories_fts',
+      'wm_files_fts',
+      'wm_directories_embeddings',
+      'wm_files_embeddings',
+      // GH 1680 L1 symbol index
+      'wm_symbols',
+      'wm_edges',
+      'wm_symbols_fts',
+      // GH 2957 per-task overlay
+      'wm_overlays',
+      'wm_overlay_files',
+      'wm_overlay_symbols',
+      'wm_overlay_edges',
+      // GH 1680 L2 concept layer
+      'wm_concepts',
+      'wm_concept_steps',
+      'wm_concept_claims',
+      'wm_concepts_fts',
+      // GH 2584 world-model freshness
+      'wm_freshness',
       // #659 cheatcode install stage
       'cheatcodes',
       'cheatcode_attachments',
@@ -59,7 +97,7 @@ describe('TrajectoryDB', () => {
       'SELECT schema_version FROM plugin_meta LIMIT 1',
     );
     assert.ok(meta !== undefined, 'plugin_meta should have a row');
-    assert.equal(meta.schema_version, 40);
+    assert.equal(meta.schema_version, 76);
 
     db.close();
   });

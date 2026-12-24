@@ -1,17 +1,17 @@
 # Benchmark Measurement Harness
 
-Tools for measuring token burn, cache health, Claude Code subagent behaviour, and Codex Agent materialization latency.
+Tools for measuring token burn, cache health, and Claude Code subagent behaviour.
 
-**Dependencies:** the legacy transcript tools use `bash` and `python3` (stdlib only); the Codex materialization harness uses Node.js 22 or newer. `jq` is not required. `selftest.sh` runs each available toolchain independently and prints a warning for a missing optional runtime.
+**Dependencies:** every tool runs on Node.js 22 or newer with the standard library only; neither `bash`, Python nor `jq` is required. The transcript tools (`replay-session`, `tokens-per-turn`, `cache-stability`, `spawn-reads`) share `python-compat.mjs`, which keeps the output byte-identical to the Python scripts they replaced; `fixtures/golden/` holds that output and `selftest.test.mjs` asserts it.
 
 ## Tools
 
-### replay-session.sh
+### replay-session.mjs
 
 Parse a raw CC session JSONL file and emit per-turn metrics.
 
 ```
-bash tests/benchmarks/replay-session.sh <session.jsonl> [--jsonl | --table]
+node tests/benchmarks/replay-session.mjs <session.jsonl> [--jsonl | --table]
 ```
 
 **Output fields per turn:**
@@ -29,25 +29,25 @@ bash tests/benchmarks/replay-session.sh <session.jsonl> [--jsonl | --table]
 
 Default output is JSONL (one object per turn). Pass `--table` for a human-readable ASCII table.
 
-### tokens-per-turn.sh
+### tokens-per-turn.mjs
 
 Compute aggregate token statistics over a replay-session output.
 
 ```
-bash tests/benchmarks/replay-session.sh session.jsonl > replay.jsonl
-bash tests/benchmarks/tokens-per-turn.sh replay.jsonl
+node tests/benchmarks/replay-session.mjs session.jsonl > replay.jsonl
+node tests/benchmarks/tokens-per-turn.mjs replay.jsonl
 ```
 
 Output: `avg=N p50=N p95=N (over M turns)`
 
 Tokens counted: `input_tokens + output_tokens` per turn. Cache tokens are excluded — they represent context re-read, not new model computation, so they belong in a separate cache-hit analysis.
 
-### cache-stability.sh
+### cache-stability.mjs
 
 Compare two replay-session outputs of the same session run at different times to assess cache prefix stability.
 
 ```
-bash tests/benchmarks/cache-stability.sh replay-run1.jsonl replay-run2.jsonl
+node tests/benchmarks/cache-stability.mjs replay-run1.jsonl replay-run2.jsonl
 ```
 
 **Output columns:**
@@ -60,33 +60,63 @@ bash tests/benchmarks/cache-stability.sh replay-run1.jsonl replay-run2.jsonl
 
 A healthy, stable session has high `SHARED_PFX` and low `DRIFT`. High `DRIFT` signals that hook injections or system-reminder content changed between runs, breaking the cache prefix.
 
-### spawn-reads.sh
+### spawn-reads.mjs
 
 Count subagent spawns (TaskCreate tool calls) and Read tool calls in a raw session JSONL, and compute mean reads per spawn.
 
 ```
-bash tests/benchmarks/spawn-reads.sh session.jsonl
+node tests/benchmarks/spawn-reads.mjs session.jsonl
 ```
 
 Output: `spawns=N reads=M mean_reads_per_spawn=X.XX`
 
 High reads-per-spawn is a signal that subagents are doing expensive cold-start file exploration rather than relying on the world model.
 
-### codex-agent-materialization.mjs
+### bro-provision-reads.mjs
 
-Measure `agent_materialization_get` against a copied installed plugin artifact and three disposable Git projects: `absent`, `current`, and `conflict`.
+Count the code reads bro makes before each `task_provision` call, to show whether bro scopes a task from the world model or from source files.
 
 ```bash
-node tests/benchmarks/codex-agent-materialization.mjs \
-  --installed-plugin-root /absolute/path/to/fixed-sha-installed-artifact \
-  --output-dir /absolute/path/to/new-evidence-directory
+node tests/benchmarks/bro-provision-reads.mjs [--json] <session.jsonl | dir> [...]
 ```
 
-The copied artifact must contain `.tmb-artifact-provenance.json`. Its only field is `source_sha`, set to the 40-character lowercase commit SHA used to build the artifact. Run the harness from a clean checkout of that commit. Before sampling, the harness compares the artifact with the checkout, including tracked files, file types, executable bits, and in-repository symlink targets. It rejects `.git`, `node_modules`, broken symlinks, and symlinks that leave the artifact. The artifact hash covers every file, directory, mode, symlink target, and the provenance file.
+A directory argument reads every `*.jsonl` directly inside it. Subagent lines (`isSidechain: true`) are skipped, and tool names match on their suffix, so `mcp__plugin_tmb_trajectory-server__task_provision` counts as `task_provision`.
 
-The harness starts one fresh measurement MCP process per state, takes one cold sample, discards 10 warm-up calls, and records 100 warm samples. Preparing the `current` fixture uses one separate installed-cache MCP process before its measurement process starts. A JSON-RPC request that receives no response within 10 seconds fails the run and triggers bounded process cleanup; this timeout is not part of the latency samples. The harness verifies every response matches the intended state, then writes one JSONL sample file and one JSON summary. The summary uses nearest-rank p50 and p95 values and reports `pass` when every warm p95 is at or below 100 ms. A slower result reports `investigate` but still exits zero so machine-specific latency remains an advisory signal; protocol, fixture, or output failures exit non-zero.
+**Window rule:** each `task_provision` tool_use closes a window that starts after the previous `task_provision` in the same session, or at the session start. Calls after the last `task_provision` are not counted.
 
-The output directory must not exist and its canonical parent must be outside the installed artifact; symlinked-parent escapes are rejected. Benchmark Git commands discard inherited `GIT_*` overrides, disable hooks and fsmonitor, and ignore global/system Git configuration. The harness leaves the disposable projects and evidence in place for inspection.
+**Fields per provision:**
+
+| Field | Description |
+|---|---|
+| `session` | Session file name without `.jsonl` |
+| `timestamp` | Timestamp of the assistant message carrying the `task_provision` call |
+| `task_id`, `branch_id` | Parsed from the `task_provision` tool_result JSON; `null` when there is no result |
+| `reads` | Read, Grep and Glob calls, plus Bash calls where any pipeline/`&&`/`;` segment starts with `cat`, `head`, `tail`, `sed`, `awk`, `grep`, `rg`, `find`, `ls`, `wc` or `git show\|diff\|log\|grep` |
+| `source_reads` | Reads that name a file outside `*.md` (best effort: Read uses `file_path`, Bash looks for path-like arguments, Grep and Glob always count) |
+| `read_result_chars` | Summed length of the reads' tool_result content |
+| `est_read_tokens` | `ceil(read_result_chars / 4)` |
+| `wm_calls` | Calls to `world_model_*`, `task_brief` or `scope_suggest` |
+
+The default output is a table plus a totals line. `--json` prints `{provisions: [...], totals: {provisions, reads, source_reads, est_read_tokens, mean_source_reads_per_provision}}`; the mean is `null` when there are no provisions. Unreadable input exits 1. The GH 1352 target is zero `source_reads` on ordinary tasks.
+
+### hot-path.bench (trajectory-server)
+
+Time the hot path as Claude Code pays for it (GH 3232): hook wall time per event, with every registered hook process for the event spawned at once, and MCP tool latency while another tool waits on a `gh` call. It runs against a temp project and a fake `gh`, so it reaches no remote. Build the trajectory-server first, then from `mcp/trajectory-server`:
+
+```bash
+node --experimental-sqlite dist/test/hot-path.bench.js [--rounds 10] [--gh-delay-ms 1000] [--json <out.json>] [--baseline <before.json>]
+```
+
+| Flag | Meaning |
+|---|---|
+| `--rounds N` | Timed rounds per measurement after one warm-up (default 10) |
+| `--gh-delay-ms N` | How long the fake `gh` sleeps per call (default 1000) |
+| `--json <path>` | Write the result as JSON |
+| `--baseline <path>` | Compare to an earlier `--json` result: print each row's delta, exit 1 when a hook scenario's p50 or the cheap tool's latency during the `gh` call is worse by more than max(20%, 15 ms) |
+
+At a 1-minute load of 30 or more it prints `skipped: load <n>` and exits 0. Timing is noisy, so the bench is not part of `tests/run-all.ts`.
+
+**Before/after in a PR:** run it with `--json before.json` on the base branch, then with `--baseline before.json` on the PR branch, and paste both tables and the delta lines into the PR description. A non-zero exit is a regression and blocks the merge.
 
 ## Session JSONL Format
 
@@ -117,28 +147,31 @@ Other types (`last-prompt`, `permission-mode`, `file-history-snapshot`, `ai-titl
 
 ## Fixtures
 
-`fixtures/sessions/` contains two synthesized minimal fixtures. They are hand-built with shape-accurate field names from the actual CC transcript format — no real user content.
+`fixtures/sessions/` contains synthesized minimal fixtures. They are hand-built with shape-accurate field names from the actual CC transcript format — no real user content.
 
 | Fixture | Description |
 |---|---|
 | `bro-5turn.jsonl` | 5-turn bro session: task_list, task_brief, task_update_status calls with realistic usage fields and hook-injected system-reminders |
-| `bro-with-spawn.jsonl` | Session with two TaskCreate subagent spawns (swe + pr-reviewer) |
+| `bro-with-spawn.jsonl` | Session with two TaskCreate subagent spawns (swe + code-reviewer) |
+| `bro-provision-reads.jsonl` | Two `task_provision` windows with Read/Grep/Glob, reading and non-reading Bash, world-model calls, an MCP-prefixed tool name and a sidechain read |
+| `edge-python-semantics.jsonl` | Malformed, blank and CR-separated lines, non-ASCII and astral text, empty usage, string content, and tie-valued totals (2.5 average, 1/8 reads per spawn) |
+| `edge-null-usage.jsonl` | A present `null` usage key and float token values |
 
 ## Acceptance Criteria (token-burn issues)
 
 A token-burn issue is considered resolved when:
 
-1. `replay-session.sh` on a representative session shows `cache_read_tokens` increasing monotonically across turns (cache prefix is stable).
-2. `tokens-per-turn.sh` p95 falls within the target bound for the session type (set per issue).
-3. `cache-stability.sh` between two identical runs shows `DRIFT < 500` tokens per turn (hook injection is deterministic and not re-creating the cache prefix).
-4. `spawn-reads.sh` shows `mean_reads_per_spawn <= 3` for a mature bro session (subagents lean on world model, not cold-start reads).
+1. `replay-session.mjs` on a representative session shows `cache_read_tokens` increasing monotonically across turns (cache prefix is stable).
+2. `tokens-per-turn.mjs` p95 falls within the target bound for the session type (set per issue).
+3. `cache-stability.mjs` between two identical runs shows `DRIFT < 500` tokens per turn (hook injection is deterministic and not re-creating the cache prefix).
+4. `spawn-reads.mjs` shows `mean_reads_per_spawn <= 3` for a mature bro session (subagents lean on world model, not cold-start reads).
 
 ## Running
 
 ```bash
 # All benchmark selftests (fast, deterministic — no live services)
-bash tests/benchmarks/selftest.sh
+node --test tests/benchmarks/selftest.test.mjs
 
 # As part of the full test suite (wired into L1-adjacent section)
-bash tests/run-all.sh
+node --experimental-strip-types tests/run-all.ts
 ```

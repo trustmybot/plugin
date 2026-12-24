@@ -2,22 +2,20 @@ import type { Readable } from 'node:stream';
 
 export interface ShutdownDeps {
   closeDb: () => void;
-  closeGraph: () => void;
   log: (signal: string) => void;
   exit: (code: number) => void;
   pid: number;
+  flushStdout?: (done: (error?: Error | null) => void) => void;
+  flushTimeoutMs?: number;
 }
 
 /**
  * Builds an idempotent shutdown() and wires the signal + stdin-EOF watchdog.
  *
- * The kuzu world-model graph is a single-writer store: the server holds an
- * exclusive lock on `world-model.kuzu` for its whole lifetime. A graceful exit
- * releases it via closeGraph(). But when the parent `claude` process dies
- * ungracefully (terminal close, Force-Quit, `kill -9`, crash, OOM) no
- * SIGINT/SIGTERM reaches this stdio child — it reparents to launchd and would
- * hold the lock forever, so later servers fail to open the graph
- * (`Could not set lock on file`) and fall back to world-model-empty.
+ * A graceful exit closes the trajectory DB via closeDb(). But when the parent
+ * `claude` process dies ungracefully (terminal close, Force-Quit, `kill -9`,
+ * crash, OOM) no SIGINT/SIGTERM reaches this stdio child — it reparents to
+ * launchd and would linger as an orphan holding its DB handle open.
  *
  * The portable fix: when the parent dies for ANY reason the OS closes the
  * child's stdin write-end, so the child sees EOF. Listening for stdin
@@ -28,6 +26,10 @@ export interface ShutdownDeps {
  *
  * shutdown() is idempotent (the `shuttingDown` guard) so SIGINT, SIGTERM, and
  * the two stdin events may all fire without a double-close.
+ *
+ * Exit waits for stdout writes already queued: pipe output is asynchronous and
+ * process.exit would truncate large JSON-RPC responses (GH 2161). It does not
+ * wait for unfinished handlers.
  */
 export function createShutdown(deps: ShutdownDeps): (signal: string) => void {
   let shuttingDown = false;
@@ -36,8 +38,32 @@ export function createShutdown(deps: ShutdownDeps): (signal: string) => void {
     shuttingDown = true;
     deps.log(signal);
     deps.closeDb();
-    deps.closeGraph();
-    deps.exit(0);
+    let finished = false;
+    const finish = (error?: Error | null) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(deadline);
+      if (error) {
+        const code = (error as NodeJS.ErrnoException).code ?? error.message;
+        deps.log(`stdout-drain-error:${code}`);
+        process.stderr.write(`stdout drain failed: ${code}\n`);
+      }
+      deps.exit(error ? 1 : 0);
+    };
+    // A reader that never consumes output must not keep an orphan alive.
+    const deadline = setTimeout(
+      () => finish(Object.assign(new Error('stdout drain timed out'), { code: 'ETIMEDOUT' })),
+      deps.flushTimeoutMs ?? 5000,
+    );
+    deadline.unref();
+    const flushStdout = deps.flushStdout ?? ((done: (error?: Error | null) => void) => {
+      process.stdout.write('', done);
+    });
+    try {
+      flushStdout(finish);
+    } catch (error) {
+      finish(error as Error);
+    }
   };
 }
 

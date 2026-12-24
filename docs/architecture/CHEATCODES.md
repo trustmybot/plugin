@@ -1,75 +1,95 @@
-# Cheatcode Integration (introduced v0.10.0)
+# Cheatcode integration
 
-Architecture-of-record for the discover → vet → install → hot-load pipeline that lets bro acquire cheatcodes (skills, MCP toolkits, plugins) on demand. Each stage names the [DETERMINISM.md](../prompt-engineering/DETERMINISM.md) mechanism it lands in.
+How bro acquires cheatcodes (published skills, MCP toolkits and plugins) on demand, and the trust and approval gates on the way. [FLOWS.md](./FLOWS.md) shows where acquiring a capability fits among TMB's other workflows; this page holds the design decisions behind it.
+
+Planned (GH 3360): cheatcodes are cut. The skill creator's attach step also takes a skill the Human downloaded, so a skill still reaches the agent that needs it.
 
 ## Principle
 
-The mechanical pipeline (search → record → vet-signals → install → activate) is **deterministic tools + hooks**. Only the genuinely judgment-bound decisions stay prose:
+The mechanical pipeline (search, record, vet, install, activate) is deterministic: tools and hooks, not a checklist in a prompt. Only three decisions stay with bro's judgment:
 
-- **"Do I lack a capability this task needs?"** — classify.
-- **"Is this candidate trustworthy enough to install?"** — weigh signals + AskUserQuestion.
-- **"Which agent consumes it?"** — resolve a target (or infer by domain).
+- **Do I lack a capability this task needs?** A classification.
+- **Is this candidate trustworthy enough to install?** Weigh the signals and ask the Human.
+- **Which agent consumes it?** The one the Human named, or one inferred from the domain.
 
-Everything between those judgments is a tool call, not a checklist.
+Everything else is deterministic code; [DETERMINISTIC_LAYER.md](../prompt-engineering/DETERMINISTIC_LAYER.md) explains how TMB decides what a prompt judges and what code enforces.
 
-## Stage map
+## Lifecycle
 
-| Stage | Deterministic layer |
+Every case of flow 4.1 in [FLOWS.md](FLOWS.md).
+
+```mermaid
+flowchart TD
+    A[Capability gap, the Human says cheatcode, or a reuse check] --> S[Search registries]
+    S --> F{A candidate fits?}
+    F -- no --> B[bro builds the capability instead]
+    F -- yes --> V[Vet: trust tier and capabilities]
+    V --> H{Human approves?}
+    H -- no --> Z[Stop]
+    H -- yes --> T{Consuming agent resolved?}
+    T -- no, and it is a skill --> X[Install refused: no orphan skill]
+    T -- yes, or a pure server tool --> I[Install in one transaction]
+    I -- the external install fails --> N[Nothing recorded; bro reports the error]
+    I -- the artifact landed but its attachment or record failed --> O[Entry recorded as broken; the next reconcile reports it]
+    I --> K{Kind}
+    K -- standalone skill --> U[Usable now]
+    K -- plugin or MCP server --> R[Loads at the next restart]
+    U --> C[Reconcile at each server start and scan]
+    R --> C
+    C --> D{Human confirms uninstall?}
+    D -- yes --> E{Teardown clean?}
+    E -- yes --> G[Removed, attachments reversed, audited]
+    E -- no --> M[Entry kept, marked broken, reported]
+```
+
+| Stage | What it guarantees |
 |---|---|
-| **Detect gap** | bro spots "task needs capability X I don't have" → grab a cheatcode (`tmb_cheatcode` skill) instead of grinding it out. |
-| **Search/rank** | `cheatcode_search` forks `scripts/cheatcode-search.sh` (query tiered registries → parse → deterministic rank), returns ranked candidates + an audit row. One call, like `scan_run`→`scan.sh`. |
-| **Vet** | `cheatcode_vet` gathers reputation/security **signals** atomically (tier, relevance, install-surface) + a deterministic `trust_tier`; never decides. |
-| **Approve** | `cheatcode_approve` records the per-candidate Human approval. A PreToolUse gate fails closed until that row exists. |
-| **Install + materialize** | `cheatcode_install` composite (marketplace/MCP path, no seeding) records the `cheatcodes` row + attachment rows + audit rows in one transaction; idempotent on (name, source_url). With `target=<bro\|swe\|pr-reviewer\|consultant>` it **materializes** the consuming agent (see Attachment). A skill install requires a target; without one it is hard-rejected. |
-| **Hot-load** | `cheatcode_activate` returns a deterministic verdict: skills are usable in-session; plugin/MCP kinds load on the next cold start (`restart_required`). |
-| **Inspect** | `cheatcode_list` is the read-only registry surface — every builtin + installed capability with its `status`, `kind`, `origin`, `scope`, `trust_tier`. |
-| **Uninstall** | `cheatcode_uninstall` reverses one install by `cheatcode_id` in a single transaction (Human-confirmed, not gated). See [Teardown](#teardown--uninstall). |
+| Search | ranked candidates; when none fits, bro builds the capability instead |
+| Vet | a trust tier and the candidate's capabilities; vetting never decides |
+| Approve | the Human approves before anything installs |
+| Target | the consuming agent: the one the Human named, one inferred from the domain, or the Human's answer when it is ambiguous; a pure server tool needs none |
+| Install | the external install runs first, and its failure records nothing; then one transaction holds the registry entry, its attachments to the consuming agent, and the audit; idempotent on name and source |
+| Activate | when the cheatcode becomes usable ([Hot-load](#hot-load)) |
+| Reconcile | each server start and scan checks the registry against what is on disk and audits drift |
+| Uninstall | Human-confirmed; reverses the install and its attachments ([Teardown](#teardown)) |
 
-## Scan-side discovery
+## Registries
 
-The pipeline is the *acquisition* path. A passive path keeps the registry honest: `scan_run` (`scripts/scan.sh`) reconciles **locally-present** capabilities into `cheatcodes` after its repo/file walk — project-local skills (`.claude/skills/<name>/SKILL.md`), enabled plugins (`claude plugin list`), and configured MCP servers (`claude mcp list`). Each not already tracked by `(name, kind)` is inserted with `origin='installed'`, `status='installed'`, `source_url='scan_discovered'`, emitting a `scan_discovered` audit row. Best-effort and bounded: CLI calls run under a short timeout; a missing `claude` binary degrades to the skills-only walk.
+Discovery queries real, reputable registries, never a self-built index. Each source has a tier, which also shows how far to trust it, and official sources always rank above curated ones:
 
-## Registries (tiered)
+- **Tier 1, official:** the MCP registry and the Anthropic plugin marketplace.
+- **Tier 2, curated:** PulseMCP.
 
-Discovery queries real, reputable registries — no self-built index. Each source carries a **tier** that doubles as its reputation signal; `cheatcode-search.sh` merges normalized candidates, dedupes by `source_url` (keeping the lowest tier number), and ranks.
+A registry that fails does not stop the search: it adds no candidates and the search goes on. So an environment without web access gets an empty result, never a crash.
 
-- **Tier 1 — official:** the MCP registry and the Anthropic plugin marketplace.
-- **Tier 2 — curated (best-effort):** PulseMCP, and Smithery only if a stable key-free endpoint is reachable.
+A passive path keeps the registry honest too: each scan records capabilities already present in the project (local skills, enabled plugins, configured MCP servers) that TMB does not track yet.
 
-Every adapter is best-effort: a short `curl --max-time`, and on any failure (network denied, non-200, bad JSON) it contributes zero candidates and the script continues — a web-denied environment degrades to an empty set, never a crash. Tests stub the merge via `TMB_CHEATCODE_SEARCH_FIXTURE`.
+## Safety invariants
 
-**Reputation = registry tier.** Score = `(tier == 1 ? 200 : 100) + relevance * 10`, where `relevance` is the count of unique query tokens in name + description. Sort by score desc, then name asc — official always outranks curated.
+- **Human-approved, never silent.** Approval is per candidate, and the install gate fails closed without it. An approval is for one source at one version and is used up by one install, so a reinstall or a new version asks again, and a decline is audited with the candidate (planned, GH 3260; today an approval for a source stands for good).
+- **Marketplace path only.** Plugins install through the marketplace, never by copying files or loading a plugin directory.
+- **Web posture respected.** Discovery obeys any rule that denies web access, and the Human sees the sources before install.
+- **The user project only.** Materialization writes the user project's `.claude/`, never the plugin repo, and never bypasses the Human review of prompt files.
 
-## Permission & safety invariants
+## Attachment
 
-- Installs are **human-approved, never silent** — the PreToolUse gate fails closed without an approval record.
-- Plugin installs use the **marketplace-install path only** (no seed/copy/`--plugin-dir`).
-- Web discovery respects any web-deny posture; sources are surfaced to the Human before install.
-- Approval is per-candidate and per-session.
-
-## Attachment — which agent gets the capability
-
-Hot-load loads a cheatcode into the session; *attachment* decides which agent can use it. It is kind-dependent and never violates the prompt-surface review policy (agent/skill/command/CLAUDE.md edits are Human-reviewed, never silently merged upstream). Materialization writes the **user project's `.claude/` only — never the plugin repo**.
+Installing loads a cheatcode; attachment decides which agent can use it, and depends on the kind:
 
 | Kind | Attachment |
 |---|---|
-| **plugin (skill-contributing)** | the marketplace install loads its skills via the manifest — available to an unrestricted agent with no edit. For a restricted `target`, the cheatcode name is added to that agent's `skills:` so its allowlist can load the skill. |
-| **plugin (tool-contributing)** | a plugin providing a built-in tool (an LSP plugin provides `LSP`, detected from its cache manifest `.claude-plugin/plugin.json`) grants that tool to the consuming agent's `tools:` allowlist. Writing the name to `skills:` would be inert. |
-| **MCP toolkit** | register the server (config); its tools register globally, callable by any agent — no per-agent grant. |
-| **standalone skill** | added to a consuming agent's `skills:` frontmatter. For a non-bro target the install copies the global `agents/<target>.md` into `.claude/agents/<target>.md` (if absent) and adds the entry; `target=bro` writes a `.claude/CLAUDE.md` reference instead. |
+| Plugin contributing skills | The install loads its skills; an agent with a restricted skill list gets the name added. |
+| Plugin contributing a tool | The tool is added to the consuming agent's allowed tools. |
+| MCP toolkit | Registering the server is the attachment: any agent can call it. Planned (GH 3260): today an MCP candidate is refused at install with nothing recorded, and bro tells the Human to register the server by hand. |
+| Standalone skill | Added to the consuming agent's skills through a project-local copy of its prompt file; for bro, a reference in the project's `CLAUDE.md`. The skill's file is fetched from its source into the project's skills folder as part of the install, and an install that cannot fetch it is refused (planned, GH 3260; today only the name is attached). |
 
-Default-prefer **plugin / MCP** kinds. Every attachment writes an **attachment record** (kind, target, artifact) to the trajectory DB so `cheatcode_uninstall` can reverse exactly what was wired.
+Plugin and MCP kinds are preferred. Every attachment is recorded so an uninstall reverses exactly what was wired, and a skill with no consuming agent is refused.
 
-## Teardown — uninstall
+## Hot-load
 
-Acquisition must be reversible. `cheatcode_uninstall` reverses an install in one transaction:
+A cheatcode's kind decides whether it works in the current session; nothing is guessed. A standalone skill is usable at once. Plugins and MCP servers load at the next restart, so their install reports that a restart is needed.
 
-- Reads the install + its attachment records, reverses each attachment (de-materializes the `skills:`/`tools:` entry or the CLAUDE.md reference), removes the artifact via the marketplace/MCP uninstall path (no manual file deletion), deletes the rows, and emits a `cheatcode_uninstalled` audit row.
-- **Idempotent:** removes whatever is present, no-ops on what isn't.
-- **Honesty gate:** if teardown fails, keep the row, flip `status → broken`, and report `uninstalled:false` rather than claim a clean removal.
+## Teardown
 
-Removal is safer than addition, so uninstall is **bro-proposed + Human-confirmed** (AskUserQuestion), not PreToolUse-gated. If an open task declares a dependency on the cheatcode, surface that before removing.
+Acquisition must be reversible. An uninstall reverses each recorded attachment, removes the artifact through the marketplace or MCP uninstall path, and audits the removal, in one transaction. It is idempotent, and honest: when teardown fails, the entry stays, marked broken, and the result says so instead of claiming a clean removal.
 
-## Testing mandate
-
-Each capability ships, before merge, with: **L1** lint (shellcheck on new scripts; tsc on new MCP tools); **L2** unit tests per MCP tool handler; **L3** integration tests for new hooks and the forked search/install scripts; **L4** workflow-sim for the composites; **L5/L6** a journey row under `tests/l5-l6/rows/` exercising the real flow, wired into the L6 chain manifest. Discovery/install rows stub the network/registry deterministically — assert audit rows + approval-gate behavior, never live results.
+Removing is safer than adding, so bro proposes an uninstall and the Human confirms it; no hook gates it. When an open task depends on the cheatcode, bro says so before removing it. Uninstalling a standalone skill removes its file and its name from every agent it was attached to (planned, GH 3260).

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { mkdirSync, existsSync, readFileSync, rmSync } from 'node:fs';
 import { TrajectoryDB } from '../db.js';
 import { tempDB } from './helpers.js';
-import { discussionTools } from '../tools/discussions.js';
+import { discussionTools, HUMAN_AUTHOR_REFUSED } from '../tools/discussions.js';
 import { issueTools } from '../tools/issues.js';
 import { taskTools } from '../tools/tasks.js';
 import { reportTools } from '../tools/reports.js';
@@ -349,7 +349,7 @@ describe('discussions + snapshot integration', () => {
     const sha = 'deadbeefcafe1234567890abcdef0123456789ab';
 
     const result = await call(reports.handlers, 'issue_snapshot_md', {
-      agent: 'pr-reviewer',
+      agent: 'code-reviewer',
       issue_id: issueId,
     });
     const data = parseResult(result);
@@ -380,7 +380,7 @@ describe('discussions + snapshot integration', () => {
     const issueId = (globalThis as Record<string, unknown>)['testIssueId'] as string;
 
     const result = await call(reports.handlers, 'issue_snapshot_md', {
-      agent: 'pr-reviewer',
+      agent: 'code-reviewer',
       issue_id: issueId,
       output_path: '/tmp/dangerous-path.md',
     });
@@ -394,7 +394,7 @@ describe('discussions + snapshot integration', () => {
     const issueId = (globalThis as Record<string, unknown>)['testIssueId'] as string;
 
     const result = await call(reports.handlers, 'issue_snapshot_md', {
-      agent: 'pr-reviewer',
+      agent: 'code-reviewer',
       issue_id: issueId,
       output_path: 'docs/trustmybot/../../../etc/passwd',
     });
@@ -452,7 +452,7 @@ describe('discussions + snapshot integration', () => {
   });
 });
 
-describe('discussion_append verified_human gate (#145)', () => {
+describe('discussion_append refuses author="human" (#145, GH 2148)', () => {
   let db: TrajectoryDB;
   let issueId: string;
 
@@ -472,7 +472,7 @@ describe('discussion_append verified_human gate (#145)', () => {
     const result = await call(issues.handlers, 'issue_create', {
       labels: ['Bug', 'Priority: High'],
       agent: 'bro',
-      objective: 'verified_human gate test issue',
+      objective: 'human author gate test issue',
       description: 'Isolated issue for gate tests.',
     });
     const created = JSON.parse((result as RawResult).content[0].text);
@@ -493,45 +493,43 @@ describe('discussion_append verified_human gate (#145)', () => {
     return handler(args) as unknown as RawResult;
   }
 
-  it('rejects author="human" without verified_human', async () => {
+  it('SC3: refuses author="human" for every caller, whatever other arguments it gets, and writes no row', async () => {
     const disc = discussionTools(db);
-
-    const result = await call(disc.handlers, 'discussion_append', {
-      agent: 'bro',
-      issue_id: issueId,
-      author: 'human',
-      kind: 'intent',
-      body: 'This should be rejected',
-    });
-    assert.ok(result.isError, 'Should be error when author="human" without verified_human');
-    const data = parseResult(result);
-    assert.ok(
-      data.error.includes('precondition_failed'),
-      `Error must cite precondition_failed: ${data.error}`,
-    );
-    assert.ok(
-      data.error.includes('verified_human=true'),
-      `Error must mention verified_human=true: ${data.error}`,
-    );
+    const humanRows = (): number =>
+      db.get<{ n: number }>("SELECT COUNT(*) AS n FROM discussions WHERE lower(trim(author)) = 'human'")!.n;
+    const extras: Array<Record<string, unknown>> = [
+      {},
+      { verified_human: true },
+      { verified_human: 'true', kind: 'decision' },
+      { kind: 'decision', task_id: '1', supersedes: '1' },
+      { issue_id: undefined },
+    ];
+    for (const agent of ['bro', 'swe', 'code-reviewer', 'security']) {
+      for (const author of ['human', 'Human', ' HUMAN ']) {
+        for (const extra of extras) {
+          const result = await call(disc.handlers, 'discussion_append', {
+            agent,
+            issue_id: issueId,
+            author,
+            kind: 'intent',
+            body: 'ship it',
+            ...extra,
+          });
+          assert.equal(result.isError, true, `${agent} / ${JSON.stringify(author)} / ${JSON.stringify(extra)}`);
+          assert.equal(parseResult(result).error, HUMAN_AUTHOR_REFUSED);
+        }
+      }
+    }
+    assert.equal(humanRows(), 0);
   });
 
-  it('accepts author="human" with verified_human=true', async () => {
-    const disc = discussionTools(db);
-
-    const result = await call(disc.handlers, 'discussion_append', {
-      agent: 'bro',
-      issue_id: issueId,
-      author: 'human',
-      kind: 'intent',
-      body: 'Verified human prompt capture',
-      verified_human: true,
-    });
-    assert.ok(!result.isError, `Expected no error: ${JSON.stringify(parseResult(result))}`);
-    const data = parseResult(result);
-    assert.equal(data.author, 'human');
+  it('the tool schema carries no verified_human argument', () => {
+    const def = discussionTools(db).definitions.find((d) => d.name === 'discussion_append');
+    assert.ok(def);
+    assert.equal('verified_human' in (def.inputSchema.properties as Record<string, unknown>), false);
   });
 
-  it('accepts author="bro" without verified_human', async () => {
+  it('accepts author="bro"', async () => {
     const disc = discussionTools(db);
 
     const result = await call(disc.handlers, 'discussion_append', {
@@ -546,7 +544,7 @@ describe('discussion_append verified_human gate (#145)', () => {
     assert.equal(data.author, 'bro');
   });
 
-  it('accepts consultant authors (ceo, cto, pm) without verified_human', async () => {
+  it('accepts consultant authors (ceo, cto, pm)', async () => {
     const disc = discussionTools(db);
 
     for (const consultantAuthor of ['ceo', 'cto', 'pm']) {
@@ -919,4 +917,187 @@ describe('issue_get_with_discussions compact DESC pagination (#1019)', () => {
       assert.ok(!bodies1.has(b), `page 2 body "${b}" must not repeat page 1`);
     }
   });
+});
+
+describe('discussion_append supersedes: only bro or the row author (GH 1759)', () => {
+  let db: TrajectoryDB;
+  let taskId: number;
+
+  before(() => {
+    db = tempDB();
+    db.run(
+      `INSERT INTO issues (id, objective, description, status, created_at, updated_at)
+       VALUES (77, 'supersedes gate', 'd', 'open', datetime('now'), datetime('now'))`,
+    );
+    db.run(
+      `INSERT INTO tasks (issue_id, branch_id, title, description, status, spec_body, created_at, updated_at)
+       VALUES (77, 'fix/77-gate', 't', 'd', 'pending', 's', datetime('now'), datetime('now'))`,
+    );
+    taskId = db.get<{ id: number }>('SELECT last_insert_rowid() AS id')!.id;
+  });
+
+  after(() => {
+    db.close();
+  });
+
+  const append = async (args: Record<string, unknown>): Promise<RawResult> =>
+    call(discussionTools(db).handlers, 'discussion_append', { issue_id: '77', kind: 'decision', body: 'b', ...args });
+  const rowCount = (): number => db.get<{ n: number }>('SELECT COUNT(*) AS n FROM discussions WHERE issue_id = 77')!.n;
+  const seed = async (author: string): Promise<number> => {
+    const r = await append({ agent: author, author });
+    assert.ok(!r.isError, JSON.stringify(parseResult(r)));
+    return parseResult(r).id as number;
+  };
+
+  it('SC1: swe superseding a bro decision is rejected and writes no row', async () => {
+    const broRow = await seed('bro');
+    const before = rowCount();
+    const r = await append({ agent: 'swe', author: 'swe', supersedes: String(broRow) });
+    assert.equal(r.isError, true);
+    assert.equal(
+      parseResult(r).error,
+      `supersedes_forbidden: only bro or the row's author (bro) may supersede discussion ${broRow}`,
+    );
+    assert.equal(rowCount(), before);
+  });
+
+  it('a consultant superseding a human row is rejected', async () => {
+    const humanRow = Number(
+      db.run("INSERT INTO discussions (issue_id, author, kind, body, created_at) VALUES (77, 'human', 'decision', 'b', datetime('now'))")
+        .lastInsertRowid,
+    );
+    const before = rowCount();
+    const r = await append({ agent: 'security', author: 'security', supersedes: String(humanRow) });
+    assert.equal(r.isError, true);
+    assert.match(parseResult(r).error, /^supersedes_forbidden: .*\(human\)/);
+    assert.equal(rowCount(), before);
+  });
+
+  it('a caller naming the author only in its author arg is still rejected', async () => {
+    const broRow = await seed('bro');
+    const r = await append({ agent: 'swe', author: 'bro', supersedes: String(broRow) });
+    assert.equal(r.isError, true);
+    assert.match(parseResult(r).error, /^supersedes_forbidden/);
+  });
+
+  it('SC2: bro may supersede a swe row', async () => {
+    const sweRow = await seed('swe');
+    const r = await append({ agent: 'bro', author: 'bro', supersedes: String(sweRow) });
+    assert.ok(!r.isError, JSON.stringify(parseResult(r)));
+    assert.equal(parseResult(r).supersedes, sweRow);
+  });
+
+  it('SC2: an author may supersede its own row (swe, a consultant slug, tmb: prefix and case ignored)', async () => {
+    const sweRow = await seed('swe');
+    const own = await append({ agent: 'swe', author: 'swe', supersedes: String(sweRow) });
+    assert.ok(!own.isError, JSON.stringify(parseResult(own)));
+    assert.equal(parseResult(own).supersedes, sweRow);
+
+    const consultantRow = await seed('security');
+    const viaPrefix = await append({ agent: 'tmb:Security', author: 'security', supersedes: consultantRow });
+    assert.ok(!viaPrefix.isError, JSON.stringify(parseResult(viaPrefix)));
+    assert.equal(parseResult(viaPrefix).supersedes, consultantRow);
+  });
+
+  for (const name of ['supersedes', 'task_id'] as const) {
+    it(`SC3: ${name} rejects true, [5], ' 7 ', '7.0', 0, -1 with the positive-integer error`, async () => {
+      const before = rowCount();
+      for (const bad of [true, [5], ' 7 ', '7.0', 0, -1]) {
+        const r = await append({ agent: 'bro', author: 'bro', [name]: bad });
+        assert.equal(r.isError, true, `${name}=${JSON.stringify(bad)} must be rejected`);
+        assert.equal(
+          parseResult(r).error,
+          `${name} must be a positive integer id (got ${JSON.stringify(bad)})`,
+        );
+      }
+      assert.equal(rowCount(), before);
+    });
+  }
+
+  it("SC3: supersedes and task_id accept a number and a digit string; '' and null mean absent", async () => {
+    const prior = await seed('bro');
+    for (const value of [prior, String(prior)]) {
+      const r = await append({ agent: 'bro', author: 'bro', supersedes: value });
+      assert.ok(!r.isError, JSON.stringify(parseResult(r)));
+      assert.equal(parseResult(r).supersedes, prior);
+    }
+    for (const value of [taskId, String(taskId)]) {
+      const r = await append({ agent: 'bro', author: 'bro', task_id: value });
+      assert.ok(!r.isError, JSON.stringify(parseResult(r)));
+      assert.equal(parseResult(r).task_id, taskId);
+    }
+    for (const value of ['', null]) {
+      const r = await append({ agent: 'bro', author: 'bro', task_id: value, supersedes: value });
+      assert.ok(!r.isError, JSON.stringify(parseResult(r)));
+      assert.equal(parseResult(r).task_id, null);
+      assert.equal(parseResult(r).supersedes, null);
+    }
+  });
+});
+
+describe('discussion_append task_id across issues: note and analysis only (GH 1869)', () => {
+  let db: TrajectoryDB;
+  let taskOfA: number;
+
+  before(() => {
+    db = tempDB();
+    db.run(
+      `INSERT INTO issues (id, objective, description, status, created_at, updated_at)
+       VALUES (81, 'issue A', 'd', 'open', datetime('now'), datetime('now')),
+              (82, 'feedback issue B', 'd', 'open', datetime('now'), datetime('now'))`,
+    );
+    db.run(
+      `INSERT INTO tasks (issue_id, branch_id, title, description, status, spec_body, created_at, updated_at)
+       VALUES (81, 'fix/81-a', 't', 'd', 'closed', 's', datetime('now'), datetime('now'))`,
+    );
+    taskOfA = db.get<{ id: number }>('SELECT last_insert_rowid() AS id')!.id;
+  });
+
+  after(() => {
+    db.close();
+  });
+
+  const appendOnB = async (kind: string, taskId: string): Promise<RawResult> =>
+    call(discussionTools(db).handlers, 'discussion_append', {
+      agent: 'swe',
+      author: 'swe',
+      issue_id: '82',
+      kind,
+      body: 'wm_feedback answered: symbol card',
+      task_id: taskId,
+    });
+  const rowsOnB = (): number => db.get<{ n: number }>('SELECT COUNT(*) AS n FROM discussions WHERE issue_id = 82')!.n;
+
+  for (const kind of ['note', 'analysis']) {
+    it(`SC1: a ${kind} row on issue B may name a task of issue A and stores it`, async () => {
+      const r = await appendOnB(kind, String(taskOfA));
+      assert.ok(!r.isError, JSON.stringify(parseResult(r)));
+      const row = parseResult(r);
+      assert.equal(row.issue_id, 82);
+      assert.equal(row.kind, kind);
+      assert.equal(row.task_id, taskOfA);
+      const stored = db.get<{ task_id: number }>('SELECT task_id FROM discussions WHERE id = ?', [row.id]);
+      assert.equal(stored?.task_id, taskOfA);
+    });
+  }
+
+  for (const kind of ['decision', 'intent', 'question', 'answer']) {
+    it(`SC2: a ${kind} row with a cross-issue task_id is refused and writes no row`, async () => {
+      const before = rowsOnB();
+      const r = await appendOnB(kind, String(taskOfA));
+      assert.equal(r.isError, true);
+      assert.equal(parseResult(r).error, `task_id ${taskOfA} belongs to issue 81, not issue 82`);
+      assert.equal(rowsOnB(), before);
+    });
+  }
+
+  for (const kind of ['note', 'decision']) {
+    it(`SC3: a ${kind} row naming a nonexistent task is refused`, async () => {
+      const before = rowsOnB();
+      const r = await appendOnB(kind, '999999');
+      assert.equal(r.isError, true);
+      assert.equal(parseResult(r).error, 'Not found: task 999999');
+      assert.equal(rowsOnB(), before);
+    });
+  }
 });

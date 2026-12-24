@@ -14,6 +14,7 @@ import {
   type AuditEventType,
   type Writer,
 } from '../audit-events.js';
+import { parseResponseFormat, responseFormatSchema, withoutKeys } from './response-format.js';
 
 type Fn = (args: Record<string, unknown>) => Promise<CallToolResult>;
 
@@ -153,7 +154,7 @@ export function auditTools(db: TrajectoryDB): {
     {
       name: 'audit_search',
       description:
-        'Search audit records via keyword (FTS5), semantic (cosine), or hybrid (RRF) ranking. Default mode is hybrid. Returns top-K snippets.',
+        'Search audit records, returning top-K ranked snippets.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -185,7 +186,7 @@ export function auditTools(db: TrajectoryDB): {
     {
       name: 'audit_append',
       description:
-        'Insert an audit lifecycle event. event_type must be in its closed enum and list the calling role among its writers (else audit_event_not_writable_by_role); from_node is set to the calling agent.',
+        'Insert an audit event. event_type must be in the closed enum and list the calling role among its writers (else audit_event_not_writable_by_role); from_node is the calling agent.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -202,7 +203,7 @@ export function auditTools(db: TrajectoryDB): {
     },
     {
       name: 'audit_list',
-      description: 'Paginated fetch of audit records for an issue. Without limit, returns up to 500 rows as a bare array (L4-compatible default). With limit, returns {rows, next_cursor}. Supports optional fields projection: pass fields=[\'id\',\'event_type\',\'summary\'] to return only requested columns (unknown fields return a named error).',
+      description: "An issue's audit records: without limit a bare array of up to 500 rows; with limit {rows, next_cursor}. Concise by default.",
       inputSchema: {
         type: 'object',
         properties: {
@@ -217,6 +218,7 @@ export function auditTools(db: TrajectoryDB): {
             items: { type: 'string' },
             description: 'Optional column projection. Allowed: id, issue_id, branch_id, from_node, event_type, summary, content_json, created_at. Unknown fields return an error. Default: all columns.',
           },
+          response_format: responseFormatSchema('omits content_json'),
         },
         required: ['agent', 'issue_id'],
       },
@@ -389,7 +391,7 @@ export function auditTools(db: TrajectoryDB): {
       return ok(response);
     }),
 
-    audit_append: requireRoles('audit_append', ['bro', 'swe', 'pr-reviewer', 'consultant'], wrapHandler(async (args) => {
+    audit_append: requireRoles('audit_append', ['bro', 'swe', 'code-reviewer', 'consultant'], wrapHandler(async (args) => {
       const agentName = String(requireArg(args, 'agent')).toLowerCase();
       const role = normalizeAgent(agentName) as Exclude<Writer, 'server' | 'hook'>;
       const fromNode = role === 'consultant' ? agentName : role;
@@ -443,6 +445,7 @@ export function auditTools(db: TrajectoryDB): {
       const cursorArg = args['cursor'] as string | undefined;
       const offset = Math.max(0, (args['offset'] as number | undefined) ?? 0);
       const fieldsArg = args['fields'] as string[] | undefined;
+      const concise = parseResponseFormat(args) === 'concise';
 
       const ALLOWED_AUDIT_FIELDS = new Set(['id', 'issue_id', 'branch_id', 'from_node', 'event_type', 'summary', 'content_json', 'created_at']);
 
@@ -454,7 +457,7 @@ export function auditTools(db: TrajectoryDB): {
       }
 
       function projectRow(row: Record<string, unknown>): Record<string, unknown> {
-        if (!fieldsArg) return row;
+        if (!fieldsArg) return concise ? withoutKeys(row, ['content_json']) : row;
         const out: Record<string, unknown> = {};
         for (const f of fieldsArg) out[f] = row[f];
         return out;

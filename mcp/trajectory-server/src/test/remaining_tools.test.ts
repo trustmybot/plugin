@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { seedReviewerObservation, tempDB } from './helpers.js';
+import { TEST_PROBES, seedPassingRun, seedReviewerObservation, tempDB } from './helpers.js';
 import { auditTools } from '../tools/audit.js';
 import { validationTools } from '../tools/validation.js';
 import { skillTools } from '../tools/skills.js';
@@ -194,7 +194,7 @@ describe('validationTools', () => {
     const tools = validationTools(db);
 
     const result = await call(tools.handlers, 'validation_record', {
-      agent: 'pr-reviewer',
+      agent: 'code-reviewer',
       task_id: 1,
       attempt_n: 1,
       verdict: 'maybe',
@@ -215,7 +215,7 @@ describe('validationTools', () => {
     const tools = validationTools(db);
 
     const result = await call(tools.handlers, 'validation_record', {
-      agent: 'pr-reviewer',
+      agent: 'code-reviewer',
       task_id: 'task_abc',
       attempt_n: 1,
       verdict: 'fail',
@@ -238,10 +238,10 @@ describe('validationTools', () => {
     const tools = validationTools(db);
 
     const result = await call(tools.handlers, 'validation_record', {
-      agent: 'pr-reviewer',
+      agent: 'code-reviewer',
       task_id: 9999,
       attempt_n: 1,
-      verdict: 'pass',
+      verdict: 'pass', probes: TEST_PROBES,
       feedback: '# Notes',
       mcp_available: true,
       subagent_session_id: 'test-session-abc',
@@ -269,12 +269,13 @@ describe('validationTools', () => {
       [taskId],
     );
     db.run(`INSERT INTO verification_run_commands (run_id, ordinal, command, exit_code, elapsed_s) VALUES (1, 1, 'npm test', 0, 600)`);
+    db.run(`UPDATE tasks SET commit_sha = 'aaa1111' WHERE id = ?`, [taskId]);
     seedReviewerObservation(db, taskId, 1);
     await call(tools.handlers, 'validation_record', {
-      agent: 'pr-reviewer',
+      agent: 'code-reviewer',
       task_id: taskId,
       attempt_n: 1,
-      verdict: 'pass',
+      verdict: 'pass', probes: TEST_PROBES,
       feedback: '# ok',
       mcp_available: true,
       subagent_session_id: 'session-1',
@@ -284,7 +285,7 @@ describe('validationTools', () => {
       [taskId],
     );
 
-    const rows = parseResult(await call(tools.handlers, 'validation_history', { agent: 'bro', task_id: taskId }));
+    const rows = parseResult(await call(tools.handlers, 'validation_history', { agent: 'bro', task_id: taskId, response_format: 'detailed' }));
     assert.equal(rows.length, 1);
     assert.equal(rows[0].verification_run.run_id, 1, 'a run started after the attempt is not its run');
     assert.equal(rows[0].verification_run.commit_sha, 'aaa1111');
@@ -305,32 +306,35 @@ describe('validationTools', () => {
 
     seedReviewerObservation(db, taskId, 3);
     await call(tools.handlers, 'validation_record', {
-      agent: 'pr-reviewer',
+      agent: 'code-reviewer',
       task_id: taskId,
       attempt_n: 3,
       verdict: 'fail',
       feedback: '# Third attempt',
+      findings: [{ probe_cmd: 'npm test', expected: 'exit 0', observed: 'exit 1' }],
       mcp_available: true,
       subagent_session_id: 'session-3',
     });
 
     seedReviewerObservation(db, taskId, 1);
     await call(tools.handlers, 'validation_record', {
-      agent: 'pr-reviewer',
+      agent: 'code-reviewer',
       task_id: taskId,
       attempt_n: 1,
       verdict: 'fail',
       feedback: '# First attempt',
+      findings: [{ probe_cmd: 'npm test', expected: 'exit 0', observed: 'exit 1' }],
       mcp_available: true,
       subagent_session_id: 'session-1',
     });
 
+    seedPassingRun(db, taskId);
     seedReviewerObservation(db, taskId, 2);
     await call(tools.handlers, 'validation_record', {
-      agent: 'pr-reviewer',
+      agent: 'code-reviewer',
       task_id: taskId,
       attempt_n: 2,
-      verdict: 'pass',
+      verdict: 'pass', probes: TEST_PROBES,
       feedback: '# Second attempt',
       mcp_available: true,
       subagent_session_id: 'session-2',

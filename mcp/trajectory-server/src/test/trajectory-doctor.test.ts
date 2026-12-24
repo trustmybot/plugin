@@ -11,7 +11,11 @@ import { SCHEMA_V28_SQL } from './fixtures/schema-v28.js';
 import type { TrajectoryDB } from '../db.js';
 import { DATA_CONTRACTS, DATA_CONTRACTS_SCHEMA_VERSION, NULLABLE_COLUMNS, dataContractsJson, isSqlContract, type SqlContract } from '../data-contracts.js';
 import { AUDIT_EVENT_TYPES } from '../audit-events.js';
+import { FAILED_SUFFIX, symbolsStamp } from '../symbol-index.js';
+import { embed, resetEmbeddingModelForTests } from '../embeddings/model.js';
+import { recordEmbeddingTransitions } from '../embeddings/health.js';
 import { checkTrajectoryDbFile, runDataContracts, trajectoryDbReader, trajectoryDoctorTools, type ContractReader } from '../tools/trajectory-doctor.js';
+import { taskTools } from '../tools/tasks.js';
 
 type RawResult = { content: Array<{ type: string; text: string }>; isError?: boolean };
 
@@ -47,10 +51,24 @@ function seedTask(db: TrajectoryDB, issueId: number, status: string, updatedAt =
   return db.get<{ id: number }>('SELECT MAX(id) AS id FROM tasks')!.id;
 }
 
+function seedModeTask(db: TrajectoryDB, issueId: number, mode: 'truest' | 'agile' | null, updatedAt: string): number {
+  const id = seedTask(db, issueId, 'closed', updatedAt);
+  db.run('UPDATE tasks SET workflow_mode = ? WHERE id = ?', [mode, id]);
+  return id;
+}
+
 function seedAudit(db: TrajectoryDB, eventType: string, content: Record<string, unknown> = {}, createdAt = iso(), fromNode = 'bro'): void {
   db.run(
     `INSERT INTO audit (issue_id, from_node, event_type, summary, content_json, created_at) VALUES (-1, ?, ?, 's', ?, ?)`,
     [fromNode, eventType, JSON.stringify(content), createdAt],
+  );
+}
+
+function seedRemoteClosedLocalOpen(db: TrajectoryDB, issueId: number, blocking: number[], remoteIid = 42): void {
+  db.run(
+    `INSERT INTO audit (issue_id, from_node, event_type, summary, content_json, created_at)
+     VALUES (?, 'bro', 'issue_remote_closed_local_open', 's', ?, ?)`,
+    [issueId, JSON.stringify({ remote_kind: 'github', remote_iid: remoteIid, blocking_task_ids: blocking }), iso()],
   );
 }
 
@@ -65,6 +83,14 @@ function seedVerifiedClose(db: TrajectoryDB, sha: string, updatedAt = iso(), ver
   const id = seedTask(db, seedIssue(db), 'closed', updatedAt);
   db.run('UPDATE tasks SET commit_sha = ?, verification = ? WHERE id = ?', [sha, verification, id]);
   return id;
+}
+
+function seedFinding(db: TrajectoryDB, taskId: number, n: number, status: string, resolvedAt: string | null): void {
+  db.run(
+    `INSERT INTO review_findings (id, task_id, attempt_n, probe_cmd, expected, observed, status, created_at, resolved_at)
+     VALUES (?, ?, 1, 'npm test', 'exit 0', 'exit 1', ?, ?, ?)`,
+    [`F${taskId}-${n}`, taskId, status, iso(-HOUR), resolvedAt],
+  );
 }
 
 function seedVerificationRun(db: TrajectoryDB, taskId: number, sha: string, startedAt = iso(-HOUR), finishedAt: string | null = iso()): void {
@@ -129,6 +155,56 @@ function seedLegacyBroRun(db: TrajectoryDB, taskId: number): void {
   seedRun(db, { agentType: 'bro', taskId, tokens: 0, sessionId: null, model: null, rootDir: null, usageSource: 'unmeasured', effort: null });
 }
 
+function seedConcept(db: TrajectoryDB, repo: string, name: string, status: string): void {
+  db.run(`INSERT INTO wm_concepts (repo, kind, name, status, created_at, updated_at) VALUES (?, 'flow', ?, ?, ?, ?)`, [repo, name, status, iso(), iso()]);
+}
+
+function seedSymbols(db: TrajectoryDB, repo: string, n: number): void {
+  for (let i = 0; i < n; i++) {
+    db.run(`INSERT INTO wm_symbols (repo, path, kind, qualified_name, body_hash) VALUES (?, 'src/a.ts', 'function', ?, 'h')`, [repo, `f${i}`]);
+  }
+}
+
+function seedSymbol(db: TrajectoryDB, repo: string, path: string, name: string): number {
+  db.run(`INSERT OR IGNORE INTO wm_symbols (repo, path, kind, qualified_name, body_hash) VALUES (?, ?, 'function', ?, 'h')`, [repo, path, name]);
+  return db.get<{ id: number }>('SELECT id FROM wm_symbols WHERE repo = ? AND path = ? AND qualified_name = ?', [repo, path, name])!.id;
+}
+
+function seedCalls(db: TrajectoryDB, from: string, to: string, n: number, repo = 'r'): void {
+  const src = seedSymbol(db, repo, from, 'caller');
+  const dst = seedSymbol(db, repo, to, 'callee');
+  for (let i = 0; i < n; i++) {
+    db.run(`INSERT INTO wm_edges (src_id, dst_id, dst_name, kind, resolution) VALUES (?, ?, 'callee', 'calls', 'exact')`, [src, dst]);
+  }
+}
+
+function seedConceptStep(db: TrajectoryDB, repo: string, name: string, status: string, path: string): void {
+  seedConcept(db, repo, name, status);
+  const id = db.get<{ id: number }>('SELECT id FROM wm_concepts WHERE repo = ? AND name = ?', [repo, name])!.id;
+  db.run(`INSERT INTO wm_concept_steps (concept_id, ordinal, repo, path, description, hash_at_verify) VALUES (?, 1, ?, ?, 'd', 'h')`, [id, repo, path]);
+}
+
+function seedWmFile(db: TrajectoryDB, path: string, symbolsMd5: string | null): void {
+  db.run(`INSERT INTO wm_files (repo, path, dir, content_md5, updated_at, symbols_md5) VALUES ('r', ?, '', 'abc', ?, ?)`, [path, iso(), symbolsMd5]);
+}
+
+function seedProposingTask(db: TrajectoryDB, closedAt: string, opts: { reviewed: boolean; report: string }): number {
+  const id = seedTask(db, seedIssue(db), 'closed', closedAt);
+  db.run('UPDATE tasks SET commit_sha = ?, completion_report = ? WHERE id = ?', ['abc1234', opts.report, id]);
+  if (opts.reviewed) {
+    const closed = Date.parse(closedAt);
+    seedAudit(db, 'bro_verification_pass', { task_id: id, commit_sha: 'abc1234' }, new Date(closed - 2 * HOUR).toISOString());
+    db.run(`INSERT INTO validation_attempts (task_id, attempt_n, verdict, mcp_available, created_at) VALUES (?, 1, 'pass', 1, ?)`, [
+      id,
+      new Date(closed - HOUR).toISOString(),
+    ]);
+  }
+  return id;
+}
+
+const proposalReport = (...names: string[]): string =>
+  JSON.stringify({ criteria: [], concepts: names.map((name) => ({ name, steps: [{ path: 'src/a.ts', description: 'd' }] })) });
+
 // One violating and one passing fixture per contract id.
 // populated_tasks_prompt_bearing has no violating row: the column is NOT NULL,
 // so its violation is shown through a reader that reports a drifted DB.
@@ -183,6 +259,26 @@ const FIXTURES: Record<string, { violate?: (db: TrajectoryDB) => void; pass: (db
       const mergeBypassed = seedTask(db, issue, 'closed', iso(-25 * HOUR));
       seedAudit(db, 'review_gate_bypassed', { task_id: mergeBypassed }, iso(), 'hook:close-issue-on-merge');
       seedTask(db, issue, 'closed', iso(-31 * DAY));
+      seedModeTask(db, issue, 'agile', iso(-25 * HOUR));
+    },
+  },
+  agile_review_queued: {
+    violate: (db) => {
+      seedModeTask(db, seedIssue(db), 'agile', iso(-25 * HOUR));
+    },
+    pass: (db) => {
+      const issue = seedIssue(db);
+      seedModeTask(db, issue, 'agile', iso(-HOUR));
+      const reviewed = seedModeTask(db, issue, 'agile', iso(-25 * HOUR));
+      db.run(
+        `INSERT INTO validation_attempts (task_id, attempt_n, verdict, mcp_available, created_at) VALUES (?, 1, 'pass', 1, ?)`,
+        [reviewed, iso()],
+      );
+      const waived = seedModeTask(db, issue, 'agile', iso(-25 * HOUR));
+      seedAudit(db, 'review_gate_waived', { task_id: waived });
+      seedModeTask(db, issue, 'agile', iso(-31 * DAY));
+      seedModeTask(db, issue, 'truest', iso(-25 * HOUR));
+      seedModeTask(db, issue, null, iso(-25 * HOUR));
     },
   },
   no_stale_running: {
@@ -267,6 +363,18 @@ const FIXTURES: Record<string, { violate?: (db: TrajectoryDB) => void; pass: (db
       const task = seedVerifiedClose(db, 'abc1234');
       seedVerificationRun(db, task, 'abc1234', iso(-30 * 60_000), null);
       seedVerificationRun(db, task, 'abc1234', iso(-3 * HOUR), iso(-3 * HOUR + 60_000));
+    },
+  },
+  review_findings_resolved_at_matches_status: {
+    violate: (db) => {
+      const task = seedTask(db, seedIssue(db), 'running');
+      seedFinding(db, task, 1, 'fixed', null);
+    },
+    pass: (db) => {
+      const task = seedTask(db, seedIssue(db), 'running');
+      seedFinding(db, task, 1, 'open', null);
+      seedFinding(db, task, 2, 'fixed', iso());
+      seedFinding(db, task, 3, 'wontfix', null);
     },
   },
   embeddings_not_degraded: {
@@ -363,6 +471,72 @@ const FIXTURES: Record<string, { violate?: (db: TrajectoryDB) => void; pass: (db
       seedTask(db, seedIssue(db, 'open'), 'running');
     },
   },
+  issues_open_after_remote_close: {
+    violate: (db) => {
+      const issue = seedIssue(db, 'open');
+      seedRemoteClosedLocalOpen(db, issue, [seedTask(db, issue, 'running')]);
+    },
+    pass: (db) => {
+      const closed = seedIssue(db, 'closed');
+      seedRemoteClosedLocalOpen(db, closed, [seedTask(db, closed, 'closed')]);
+      seedTask(db, seedIssue(db, 'open'), 'running');
+    },
+  },
+  concepts_trusted: {
+    violate: (db) => seedConcept(db, 'r', 'drifted flow', 'suspect'),
+    pass: (db) => {
+      seedConcept(db, 'r', 'live flow', 'verified');
+      seedConcept(db, 'r', 'old flow', 'retired');
+    },
+  },
+  concepts_cover_hot_areas: {
+    violate: (db) => seedCalls(db, 'src/cli/main.ts', 'src/hot/a.ts', 50),
+    pass: (db) => {
+      seedCalls(db, 'src/cli/main.ts', 'src/hot/a.ts', 50);
+      seedConceptStep(db, 'r', 'hot flow', 'verified', 'src/hot/b.ts');
+      seedCalls(db, 'src/cli/main.ts', 'src/cold/a.ts', 49);
+    },
+  },
+  concept_proposals_not_stale: {
+    violate: (db) => {
+      seedProposingTask(db, iso(-8 * DAY), { reviewed: true, report: proposalReport('run flow') });
+    },
+    pass: (db) => {
+      const applied = seedProposingTask(db, iso(-8 * DAY), { reviewed: true, report: proposalReport('run flow') });
+      seedAudit(db, 'concept_proposal_applied', { task_id: applied, concept_id: 1, name: 'run flow' });
+      const rejected = seedProposingTask(db, iso(-20 * DAY), { reviewed: true, report: proposalReport('bad flow') });
+      seedAudit(db, 'concept_proposal_rejected', { task_id: rejected, name: 'bad flow', error: 'anchor not found' });
+      seedProposingTask(db, iso(-2 * DAY), { reviewed: true, report: proposalReport('fresh flow') });
+      seedProposingTask(db, iso(-8 * DAY), { reviewed: false, report: proposalReport('unreviewed flow') });
+      seedProposingTask(db, iso(-8 * DAY), { reviewed: true, report: JSON.stringify({ criteria: [] }) });
+      seedProposingTask(db, iso(-8 * DAY), { reviewed: true, report: 'not json' });
+    },
+  },
+  concept_proposals_not_rejected: {
+    violate: (db) => seedAudit(db, 'concept_proposal_rejected', { task_id: 1, name: 'bad flow', error: 'anchor not found' }),
+    pass: (db) => {
+      seedAudit(db, 'concept_proposal_rejected', { task_id: 1, name: 'bad flow', error: 'anchor not found' }, iso(-31 * DAY));
+      seedAudit(db, 'concept_proposal_applied', { task_id: 2, concept_id: 1, name: 'run flow' });
+    },
+  },
+  concepts_cover_indexed_repos: {
+    violate: (db) => seedSymbols(db, 'r', 100),
+    pass: (db) => {
+      seedSymbols(db, 'r', 100);
+      seedConcept(db, 'r', 'run flow', 'verified');
+      seedSymbols(db, 's', 99);
+    },
+  },
+  wm_files_symbols_indexed: {
+    violate: (db) => seedWmFile(db, 'src/a.ts', `${symbolsStamp('abc')}${FAILED_SUFFIX}`),
+    pass: (db) => {
+      seedWmFile(db, 'src/a.ts', symbolsStamp('abc'));
+      seedWmFile(db, 'dist/a.js', null);
+      seedWmFile(db, 'pkg/node_modules/x/index.js', null);
+      seedWmFile(db, 'src/a.js.map', 'abc');
+      seedWmFile(db, 'bun.lockb', null);
+    },
+  },
 };
 
 describe('data contracts', () => {
@@ -370,7 +544,7 @@ describe('data contracts', () => {
     const db = tempDB();
     const report = runDataContracts(trajectoryDbReader(db), DB_CONTRACTS, { env: {} });
     assert.deepEqual(report.violations, []);
-    assert.deepEqual(report.skipped, [{ id: 'verification_recorded_for_closed_tasks', reason: 'no_v36_timestamp' }]);
+    assert.deepEqual(report.skipped, [{ id: 'verification_recorded_for_closed_tasks', reason: 'no_verification_runs_recorded' }]);
     assert.equal(report.healthy, true);
   });
 
@@ -391,13 +565,29 @@ describe('data contracts', () => {
     assert.equal(violated(db, 'verification_recorded_for_closed_tasks'), true);
   });
 
-  it('verification_recorded_for_closed_tasks is skipped with no_v36_timestamp, healthy, while no run is recorded', () => {
+  it('verification_recorded_for_closed_tasks is skipped with no_verification_runs_recorded, healthy, while no run is recorded', () => {
     const db = tempDB();
     seedVerifiedClose(db, 'abc1234');
     const report = runDataContracts(trajectoryDbReader(db), [contract('verification_recorded_for_closed_tasks')], { env: {} });
-    assert.deepEqual(report.skipped, [{ id: 'verification_recorded_for_closed_tasks', reason: 'no_v36_timestamp' }]);
+    assert.deepEqual(report.skipped, [{ id: 'verification_recorded_for_closed_tasks', reason: 'no_verification_runs_recorded' }]);
     assert.deepEqual(report.violations, []);
     assert.equal(report.healthy, true);
+  });
+
+  it('embeddings_not_degraded holds after a healthy start following degraded processes (GH 1592)', async () => {
+    const db = tempDB();
+    seedAudit(db, 'embeddings_degraded', { reason: 'model load failed', consecutive_failures: 1 }, iso(-2 * HOUR), 'trajectory-server');
+    seedAudit(db, 'embeddings_degraded', { reason: 'model load failed', consecutive_failures: 1 }, iso(-HOUR), 'trajectory-server');
+    assert.equal(violated(db, 'embeddings_not_degraded'), true);
+
+    resetEmbeddingModelForTests(async () => async () => ({ data: [1, 0, 0] }));
+    try {
+      recordEmbeddingTransitions(db);
+      assert.ok(await embed('warmup'));
+    } finally {
+      resetEmbeddingModelForTests();
+    }
+    assert.equal(violated(db, 'embeddings_not_degraded'), false);
   });
 
   it('no_unfinished_verification_runs holds on an empty verification_runs table', () => {
@@ -432,6 +622,65 @@ describe('data contracts', () => {
     });
   }
 
+  it('issues_open_after_remote_close counts 0 on a clean DB, 1 with an open issue carrying a row, 0 once it closes (GH 2228)', () => {
+    const db = tempDB();
+    const c = contract('issues_open_after_remote_close');
+    assert.equal(c.severity, 'warn');
+    assert.match(c.description, /issue_reconcile_remote/);
+    const count = (): number => runDataContracts(trajectoryDbReader(db), [c], { env: {} }).violations.find((v) => v.id === c.id)?.actual ?? 0;
+    assert.equal(count(), 0);
+
+    const issue = seedIssue(db, 'open');
+    const task = seedTask(db, issue, 'running');
+    seedRemoteClosedLocalOpen(db, issue, [task], 77);
+    seedRemoteClosedLocalOpen(db, issue, [task], 77);
+    const report = runDataContracts(trajectoryDbReader(db), [c], { env: {} });
+    assert.equal(report.healthy, true, 'warn severity leaves the report healthy');
+    const v = report.violations.find((x) => x.id === c.id);
+    assert.equal(v?.actual, 1);
+    assert.deepEqual(v?.sample.map((s) => ({ ...s })), [{ issue_id: issue, remote_iid: 77, blocking_task_ids: JSON.stringify([task]) }]);
+
+    db.run(`UPDATE issues SET status = 'closed' WHERE id = ?`, [issue]);
+    assert.equal(count(), 0);
+  });
+
+  it('concepts_cover_hot_areas reports uncovered areas at the threshold, suspect concepts do not cover, sample ordered by fan_in (GH 2322)', () => {
+    const db = tempDB();
+    const c = contract('concepts_cover_hot_areas');
+    assert.equal(c.severity, 'warn');
+    assert.deepEqual(c.params, [{ name: 'min_fan_in', env: 'TMB_CONCEPT_AREA_MIN_FAN_IN', default: 50 }]);
+    seedCalls(db, 'src/cli/main.ts', 'src/hot/a.ts', 60);
+    seedCalls(db, 'src/cli/main.ts', 'src/warm/a.ts', 50);
+    seedConceptStep(db, 'r', 'warm flow', 'suspect', 'src/warm/b.ts');
+    seedCalls(db, 'src/cli/main.ts', 'src/cold/a.ts', 49);
+    seedConceptStep(db, 'r', 'nested flow', 'verified', 'src/hot/sub/c.ts');
+    const v = runDataContracts(trajectoryDbReader(db), [c], { env: {} }).violations.find((x) => x.id === c.id);
+    assert.equal(v?.actual, 2);
+    assert.deepEqual(v?.sample.map((s) => ({ ...s })), [
+      { repo: 'r', area: 'src/hot/', fan_in: 60 },
+      { repo: 'r', area: 'src/warm/', fan_in: 50 },
+    ]);
+    const raised = runDataContracts(trajectoryDbReader(db), [c], { env: { TMB_CONCEPT_AREA_MIN_FAN_IN: '55' } }).violations.find((x) => x.id === c.id);
+    assert.equal(raised?.actual, 1);
+  });
+
+  it('concepts_cover_hot_areas ignores same-directory calls, calls from or into test code, and calls across repos (GH 2322)', () => {
+    const db = tempDB();
+    seedCalls(db, 'src/hot/b.ts', 'src/hot/a.ts', 60);
+    seedCalls(db, 'src/test/hot.test.ts', 'src/hot/a.ts', 60);
+    seedCalls(db, 'src/cli/main.test.ts', 'src/hot/a.ts', 60);
+    seedCalls(db, 'src/cli/main.ts', 'src/test/helpers.ts', 60);
+    seedCalls(db, 'src/cli/main.ts', 'src/lib/x.test.ts', 60);
+    const other = seedSymbol(db, 's', 'src/cli/main.ts', 'caller');
+    const hot = seedSymbol(db, 'r', 'src/hot/a.ts', 'callee');
+    for (let i = 0; i < 60; i++) {
+      db.run(`INSERT INTO wm_edges (src_id, dst_id, dst_name, kind, resolution) VALUES (?, ?, 'callee', 'calls', 'exact')`, [other, hot]);
+    }
+    assert.equal(violated(db, 'concepts_cover_hot_areas'), false);
+    seedCalls(db, 'src/cli/main.ts', 'src/hot/a.ts', 50);
+    assert.equal(violated(db, 'concepts_cover_hot_areas'), true);
+  });
+
   it('spec_shape_waived_rows_name_a_task warns on a row naming a real task without gate spec_shape', () => {
     const db = tempDB();
     const task = seedTask(db, seedIssue(db), 'pending');
@@ -442,7 +691,7 @@ describe('data contracts', () => {
   it('closed_tasks_reviewed does not count a review_gate_waived row bro did not write', () => {
     const db = tempDB();
     const task = seedTask(db, seedIssue(db), 'closed', iso(-25 * HOUR));
-    seedAudit(db, 'review_gate_waived', { task_id: task }, iso(), 'pr-reviewer');
+    seedAudit(db, 'review_gate_waived', { task_id: task }, iso(), 'code-reviewer');
     assert.equal(violated(db, 'closed_tasks_reviewed'), true);
   });
 
@@ -451,6 +700,51 @@ describe('data contracts', () => {
     const task = seedTask(db, seedIssue(db), 'closed', iso(-25 * HOUR));
     seedAudit(db, 'review_gate_bypassed', { task_id: task }, iso(), 'hook:other-hook');
     assert.equal(violated(db, 'closed_tasks_reviewed'), true);
+  });
+
+  it('closed_tasks_reviewed skips an unreviewed agile task and still counts a truest or unstamped one', () => {
+    const db = tempDB();
+    const issue = seedIssue(db);
+    seedModeTask(db, issue, 'agile', iso(-25 * HOUR));
+    assert.equal(violated(db, 'closed_tasks_reviewed'), false);
+    for (const mode of ['truest', null] as const) {
+      const fresh = tempDB();
+      seedModeTask(fresh, seedIssue(fresh), mode, iso(-25 * HOUR));
+      assert.equal(violated(fresh, 'closed_tasks_reviewed'), true, String(mode));
+    }
+  });
+
+  it('agile_review_queued reports the unreviewed agile backlog as its observed count', () => {
+    const db = tempDB();
+    const issue = seedIssue(db);
+    seedModeTask(db, issue, 'agile', iso(-25 * HOUR));
+    seedModeTask(db, issue, 'agile', iso(-26 * HOUR));
+    seedModeTask(db, issue, 'truest', iso(-25 * HOUR));
+    seedModeTask(db, issue, null, iso(-25 * HOUR));
+    const report = runDataContracts(trajectoryDbReader(db), [contract('agile_review_queued')], { env: {} });
+    assert.deepEqual(report.skipped, []);
+    const v = report.violations.find((x) => x.id === 'agile_review_queued');
+    assert.ok(v, 'agile_review_queued violated');
+    assert.equal(v.severity, 'warn');
+    assert.equal(v.actual, 2);
+  });
+
+  it('agile_review_queued waits TMB_REVIEW_GRACE_HOURS (default 24) after the close', () => {
+    const db = tempDB();
+    seedModeTask(db, seedIssue(db), 'agile', iso(-20 * HOUR));
+    const c = contract('agile_review_queued');
+    assert.equal(runDataContracts(trajectoryDbReader(db), [c], { env: {} }).violations.length, 0);
+    assert.equal(runDataContracts(trajectoryDbReader(db), [c], { env: { TMB_REVIEW_GRACE_HOURS: '12' } }).violations.length, 1);
+  });
+
+  it('closed_tasks_reviewed and agile_review_queued need schema v66', () => {
+    assert.equal(contract('closed_tasks_reviewed').min_schema, 66);
+    assert.equal(contract('agile_review_queued').min_schema, 66);
+    const db = tempDB();
+    db.run('UPDATE plugin_meta SET schema_version = 65 WHERE id = 1');
+    const report = runDataContracts(trajectoryDbReader(db), [contract('closed_tasks_reviewed'), contract('agile_review_queued')], { env: {} });
+    assert.deepEqual(report.skipped.map((s) => s.id).sort(), ['agile_review_queued', 'closed_tasks_reviewed']);
+    assert.equal(report.violations.length, 0);
   });
 
   it('no_unconsumed_reviewer_observations holds on an empty audit table', () => {
@@ -591,6 +885,18 @@ describe('data contracts', () => {
       db.close();
     });
   }
+
+  it('swe_runs_metered: a swe run failed with no usage through task_update_status raises no violation (GH 1673)', async () => {
+    const db = tempDB();
+    const task = seedTask(db, seedIssue(db), 'running');
+    seedRun(db, { taskId: task, tokens: null, usageSource: null, completedAt: null, startedAt: iso(-16 * HOUR) });
+    const r = (await taskTools(db).handlers['task_update_status']!({ agent: 'bro', task_id: String(task), status: 'failed' })) as RawResult;
+    assert.ok(!r.isError, r.content[0]!.text);
+    const row = db.get<{ exit_reason: string; usage_source: string | null }>('SELECT exit_reason, usage_source FROM agent_runs WHERE task_id = ?', [task])!;
+    assert.deepEqual({ ...row }, { exit_reason: 'failed', usage_source: 'unmeasured' });
+    assert.equal(violated(db, 'swe_runs_metered'), false);
+    db.close();
+  });
 
   it('legacy per-task bro rows with 0 tokens and a NULL model raise no violation', () => {
     const db = tempDB();
@@ -812,6 +1118,66 @@ describe('no_other_trajectory_dbs (GH 1553)', () => {
   });
 });
 
+describe('scratch_no_prose (GH 2089)', () => {
+  const fileContract = DATA_CONTRACTS.find((c) => c.id === 'scratch_no_prose')!;
+
+  function dbWithScratch(base: string): { path: string; scratch: string } {
+    const dir = join(base, '.claude', 'tmb');
+    mkdirSync(dir, { recursive: true });
+    const path = join(dir, 'trajectory.db');
+    tempDB({ path, seedScan: false }).close();
+    return { path, scratch: join(dir, 'scratch') };
+  }
+
+  function withBase(run: (base: string) => void): void {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), 'tmb-scratch-prose-')));
+    try {
+      run(base);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  }
+
+  it('is a warn-severity file contract expecting zero', () => {
+    assert.equal(fileContract.severity, 'warn');
+    assert.equal(fileContract.source, 'files');
+    assert.deepEqual(fileContract.expect, { op: '=', value: 0 });
+  });
+
+  it('counts a .md placed by hand, nested, and samples its path; the report stays healthy', () => {
+    withBase((base) => {
+      const { path, scratch } = dbWithScratch(base);
+      const nested = join(scratch, 'a', 'b');
+      mkdirSync(nested, { recursive: true });
+      writeFileSync(join(nested, 'plan.md'), 'x');
+      writeFileSync(join(scratch, 'q.ts'), 'x');
+      writeFileSync(join(scratch, 'x.log'), 'x');
+      const report = checkTrajectoryDbFile(path, [fileContract], { env: { HOME: join(base, 'home') } });
+      assert.equal(report.healthy, true, 'a warn violation leaves the report healthy');
+      const v = report.violations[0]!;
+      assert.equal(v.id, 'scratch_no_prose');
+      assert.equal(v.actual, 1);
+      assert.deepEqual(v.sample, [{ path: join(nested, 'plan.md') }]);
+    });
+  });
+
+  it('holds with no prose and with no scratch folder', () => {
+    withBase((base) => {
+      const { path, scratch } = dbWithScratch(base);
+      const env = { HOME: join(base, 'home') };
+      assert.deepEqual(checkTrajectoryDbFile(path, [fileContract], { env }).violations, []);
+      mkdirSync(scratch);
+      writeFileSync(join(scratch, 'x.log'), 'x');
+      assert.deepEqual(checkTrajectoryDbFile(path, [fileContract], { env }).violations, []);
+    });
+  });
+
+  it('is skipped with no dbPath', () => {
+    const report = runDataContracts(trajectoryDbReader(tempDB()), [fileContract], { env: {} });
+    assert.equal(report.skipped[0]?.id, 'scratch_no_prose');
+  });
+});
+
 describe('trajectory_doctor tool', () => {
   let projectDir: string | undefined;
   before(() => {
@@ -828,7 +1194,7 @@ describe('trajectory_doctor tool', () => {
 
   it('is bro-only', async () => {
     const db = tempDB();
-    for (const agent of ['swe', 'pr-reviewer', 'architect']) {
+    for (const agent of ['swe', 'code-reviewer', 'architect']) {
       const res = await call(db, { agent });
       assert.equal(res.isError, true);
       assert.equal(JSON.parse(res.content[0]!.text).error, 'forbidden');
@@ -869,6 +1235,18 @@ describe('trajectory_doctor tool', () => {
     const body = JSON.parse((await call(db, { agent: 'bro' })).content[0]!.text);
     assert.ok(['ready', 'degraded', 'loading', 'disabled'].includes(body.embeddings.state));
     assert.equal(typeof body.embeddings.consecutive_failures, 'number');
+  });
+
+  it('counts wm_feedback rows and those naming something missed or wrong (GH 2417)', async () => {
+    const db = tempDB();
+    const empty = JSON.parse((await call(db, { agent: 'bro' })).content[0]!.text);
+    assert.deepEqual(empty.wm_feedback, { reports: 0, missed: 0, wrong: 0 });
+    seedAudit(db, 'wm_feedback', { task_id: 1, agent: 'swe', answered: 'callers', missed: 'a hook reader', wrong: null }, iso(), 'swe');
+    seedAudit(db, 'wm_feedback', { task_id: 1, agent: 'code-reviewer', answered: 'tests', missed: '  ', wrong: 'a stale line range' }, iso(), 'code-reviewer');
+    seedAudit(db, 'wm_feedback', { task_id: 2, agent: 'swe', answered: 'where X lives', missed: null, wrong: null }, iso(), 'swe');
+    seedAudit(db, 'wm_tool_called', { tool: 'world_model_search' }, iso(), 'swe');
+    const body = JSON.parse((await call(db, { agent: 'bro' })).content[0]!.text);
+    assert.deepEqual(body.wm_feedback, { reports: 3, missed: 1, wrong: 1 });
   });
 
   it('ids runs only the named subset', async () => {

@@ -7,8 +7,8 @@
 # v1.0.2 server and hook, boots the current tree's server on the same project so
 # the migration runs, and requires trajectory-doctor to exit 0.
 #
-# Build (the wrapper supplies the v1.0.2 tree as the `v102` build context):
-#   bash tests/l0-install/run-upgrade-smoke.sh
+# Build (the runner supplies the v1.0.2 tree as the `v102` build context):
+#   node --experimental-strip-types tests/l0-install/run-docker.ts upgrade
 #
 # Each RUN is a fail-fast assertion. Build success = the upgrade is clean.
 
@@ -65,6 +65,6 @@ RUN OLD_V=$(sqlite3 "$DB" 'SELECT schema_version FROM plugin_meta'); \
 RUN echo "✓ U3: current server migrated the v1.0.2 DB"
 
 # U4: the upgraded DB passes every data contract.
-RUN bash /plugin/scripts/maintenance/trajectory-doctor.sh --db "$DB" \
+RUN node --experimental-sqlite --no-warnings /plugin/mcp/trajectory-server/dist/cli.js trajectory-doctor --db "$DB" \
  || { echo "❌ FAIL: trajectory-doctor did not exit 0 on the upgraded v1.0.2 DB"; exit 1; }
 RUN echo "✓ Layer 0 upgrade-smoke: v1.0.2 DB upgraded by the current server passes trajectory-doctor"

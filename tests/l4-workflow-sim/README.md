@@ -2,7 +2,7 @@
 
 These tests **drive the real MCP server through scripted tool sequences** to verify that each FLOWS.md flow produces the right state transitions, audit events, and role-enforcement behavior — **without needing Claude Code to be running**.
 
-The harness is `tests/l3-integration/mcp/harness.mjs` (shared with L3). Each test spawns the MCP server in a subprocess, opens an in-memory SQLite DB (`TRAJECTORY_DB_PATH=:memory:`), and walks one flow end-to-end as multiple MCP tool calls — first as bro, then SWE, then pr-reviewer, etc.
+The harness is `tests/l3-integration/mcp/harness.mjs` (shared with L3). Each test spawns the MCP server in a subprocess, opens an in-memory SQLite DB (`TRAJECTORY_DB_PATH=:memory:`), and walks one flow end-to-end as multiple MCP tool calls — first as bro, then SWE, then code-reviewer, etc.
 
 ## Coverage map
 
@@ -15,7 +15,7 @@ Cross-reference: [`docs/architecture/FLOWS.md`](../../docs/architecture/FLOWS.md
 | 3 — Difficult task | `flow-03-difficult-task.test.mjs` | ✅ Q+A discussions + decision record |
 | 4 — Agent-creator | n/a | **L5 only** — pure filesystem write |
 | 5 — Skill creation | n/a | **L5 only** — pure filesystem write |
-| 6 — Push gate | `flow-06-push-gate.test.mjs` | ✅ closed-task + validation_record + retry |
+| 6 — Push gate | `flow-06-push-gate.test.mjs` | ✅ review_handoff + validation_record before close + retry |
 | 7 — Scan + architecture refresh | covered by `mcp/trajectory-server/src/test/scan.test.ts` (unit) | ✅ scan_run + deep_scan_completed audit |
 | 8 — SWE retry / escalation | `flow-08-swe-retry.test.mjs` | ✅ multiple validation_attempts + status='escalated' |
 | 9 — Roundtable | n/a | covered by audit 'roundtable_summary' event in flow-03 + role-matrix |
@@ -44,7 +44,7 @@ If a flow's contract changes (new step, new role enforcement, new audit event), 
 
 ## Running
 
-The canonical runner is `bun test` per file (or the full suite via `run-all.sh`):
+The canonical runner is `bun test` per file (or the full suite via `run-all.ts`):
 
 ```
 bun test tests/l4-workflow-sim/flow-02-simple-task.test.mjs
@@ -54,7 +54,7 @@ bun test tests/l4-workflow-sim/*.test.mjs
 Or via the full suite:
 
 ```
-bash tests/run-all.sh
+node --experimental-strip-types tests/run-all.ts
 ```
 
 Run locally before every push; the release-gate workflow (workflow_dispatch + RC tags) also runs them in CI.

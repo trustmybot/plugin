@@ -64,13 +64,13 @@ export interface Task {
   prompt_bearing: number;
   /**
    * Typed Rails (#673): JSON array of path-like strings — the task's expected
-   * scope at directory granularity. swe-scope-fence.sh / swe-boundary.sh note
+   * scope at directory granularity. swe-scope-fence / swe-boundary note
    * writes outside it; bro_atomic_close judges the task's diff against it.
    */
   files: string;
   /**
    * Typed Rails (#673): JSON array of command strings. The verification gate
-   * (swe-verification-gate.sh) runs each entry in the worktree. An empty array
+   * (swe-verification-gate) runs each entry in the worktree. An empty array
    * means the gate skips with a warning.
    */
   verification: string;
@@ -79,6 +79,14 @@ export interface Task {
   completed_at: string | null;
   /** Reasoning effort swe runs this task at: low | medium | high. */
   effort: string;
+  /** GH 1744: swe's typed completion report (JSON), stored with the move to completed. */
+  completion_report: string | null;
+  /** GH 1744: ≤300 chars of context for the next spawn, set by review_handoff / task_reopen. */
+  spawn_note: string | null;
+  /** GH 1905: swe's checkpoint handback (JSON {done, left, files, commit_sha?, at}), set with status running. */
+  checkpoint: string | null;
+  /** GH 2225: the workflow mode (truest | agile) the shared close path stamped; NULL until closed there. */
+  workflow_mode?: string | null;
 }
 
 export interface Discussion {
@@ -89,6 +97,8 @@ export interface Discussion {
   body: string;
   created_at: string;
   repo?: string | null;
+  task_id?: number | null;
+  supersedes?: number | null;
 }
 
 export interface AuditEventEntry {
@@ -170,6 +180,8 @@ export interface TaskProvisionInput {
   prompt_bearing?: number;
   /** low | medium | high; omitted → plugin_config.swe_default_effort (medium when unset). */
   effort?: string;
+  /** docs | prompts: bro authors the task itself in its worktree (GH 3075); omitted → a code task for swe. */
+  no_code_class?: string | null;
 }
 
 export interface PluginConfigRow {
@@ -187,9 +199,30 @@ export interface ValidationAttempt {
   mcp_available: number;
   subagent_session_id?: string | null;
   reviewer_agent_id?: string | null;
+  reviewed_sha?: string | null;
   created_at: string;
   repo?: string | null;
+  probes_json?: string | null;
 }
+
+/** A review_findings row (schema v47, GH 1737). */
+export interface ReviewFinding {
+  id: string;
+  task_id: number;
+  attempt_n: number;
+  criterion_id: string | null;
+  probe_cmd: string;
+  expected: string;
+  observed: string;
+  status: 'open' | 'fixed' | 'wontfix';
+  created_at: string;
+  resolved_at: string | null;
+  severity: FindingSeverity;
+  class: string | null;
+}
+
+/** review_findings.severity (v57 GH 1955): only 'blocking' fails a verdict and gates the close. */
+export type FindingSeverity = 'blocking' | 'nit' | 'pre_existing';
 
 /** Capability scope — mirrors the cheatcodes.scope CHECK. */
 export type CapabilityScope = 'global' | 'template' | 'project-local';

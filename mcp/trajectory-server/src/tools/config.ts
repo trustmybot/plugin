@@ -1,6 +1,8 @@
 import type { Tool, CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import type { TrajectoryDB } from '../db.js';
-import { requireRoles } from '../middleware/agent-scope.js';
+import { normalizeAgent, requireRoles } from '../middleware/agent-scope.js';
+import { insertAudit } from './audit.js';
+import { DEFAULT_TEST_LANE, isTestLaneConfig, parseTestLaneConfig, type TestLaneConfig } from '../utils/test-paths.js';
 
 type Fn = (args: Record<string, unknown>) => Promise<CallToolResult>;
 
@@ -42,7 +44,7 @@ export const REVIEWER_EFFORT_KEY = 'reviewer_effort';
 
 const EFFORT_DEFAULTS: Readonly<Record<string, Effort>> = {
   [SWE_DEFAULT_EFFORT_KEY]: 'medium',
-  [REVIEWER_EFFORT_KEY]: 'high',
+  [REVIEWER_EFFORT_KEY]: 'medium',
 };
 
 export function isEffort(value: unknown): value is Effort {
@@ -55,9 +57,9 @@ export function effortRank(value: Effort): number {
 
 /**
  * The effort a new swe task runs at when its creator names none, and the
- * effort every pr-reviewer spawn runs at. An unset or unreadable key reads as
- * its default (medium, high). The hooks' twin is tmb_effort_defaults in
- * scripts/hooks/lib/query-task.sh.
+ * effort every code-reviewer spawn runs at. An unset or unreadable key reads as
+ * its default (medium for both). The hooks' twin is effortDefaults in
+ * src/hooks/lib/effort.ts.
  */
 export function resolveEffortDefaults(db: TrajectoryDB): { swe: Effort; reviewer: Effort } {
   const rows = db.all<{ key: string; value_json: string }>(
@@ -100,17 +102,152 @@ export function readHighEffortPaths(db: TrajectoryDB): string[] {
   return [];
 }
 
-function stripTrailingSlash(path: string): string {
-  return path.endsWith('/') ? path.slice(0, -1) : path;
+function pathSegments(path: string): string[] {
+  return path.split('/').filter((s) => s !== '' && s !== '.');
 }
 
-function pathsOverlap(file: string, prefix: string): boolean {
-  const a = stripTrailingSlash(file);
-  const b = stripTrailingSlash(prefix);
-  return a === b || a.startsWith(b + '/') || b.startsWith(a + '/');
+/** Equal paths, or one a path-segment prefix of the other; empty and `.` segments are dropped, so `.` (the repo root) overlaps every path. */
+export function pathsOverlap(file: string, prefix: string): boolean {
+  const a = pathSegments(file);
+  const b = pathSegments(prefix);
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) if (a[i] !== b[i]) return false;
+  return true;
 }
 
-export type EffortReason = 'explicit' | 'default' | 'prompt_bearing' | 'high_effort_paths' | 'rework';
+export const SWE_EFFORT_AB_KEY = 'swe_effort_ab';
+
+export interface EffortAbConfig {
+  readonly label: string;
+  readonly target: number;
+}
+
+export function isEffortAbConfig(value: unknown): value is EffortAbConfig {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const { label, target } = value as Record<string, unknown>;
+  return typeof label === 'string' && label.trim().length > 0 && Number.isInteger(target) && (target as number) > 0;
+}
+
+/** The swe effort A/B (GH 1745); unset, unparseable or malformed reads as off (null). */
+export function readEffortAb(db: Pick<TrajectoryDB, 'get'>): EffortAbConfig | null {
+  const row = db.get<{ value_json: string }>(
+    `SELECT value_json FROM plugin_config WHERE key = ?`,
+    [SWE_EFFORT_AB_KEY],
+  );
+  if (!row) return null;
+  try {
+    const value: unknown = JSON.parse(row.value_json);
+    if (isEffortAbConfig(value)) return { label: value.label, target: value.target };
+  } catch {
+    // An unparseable stored value reads as unset.
+  }
+  return null;
+}
+
+export const REVIEWER_EFFORT_TIERS_KEY = 'reviewer_effort_tiers';
+export const REVIEWER_EFFORT_AB_KEY = 'reviewer_effort_ab';
+
+/** The reviewer effort tiers switch (GH 1955): only a stored `true` is on. */
+export function readReviewerEffortTiers(db: Pick<TrajectoryDB, 'get'>): boolean {
+  const row = db.get<{ value_json: string }>(`SELECT value_json FROM plugin_config WHERE key = ?`, [REVIEWER_EFFORT_TIERS_KEY]);
+  return row?.value_json.trim() === 'true';
+}
+
+/** The reviewer effort A/B (GH 1955); unset, unparseable or malformed reads as off (null). */
+export function readReviewerEffortAb(db: Pick<TrajectoryDB, 'get'>): EffortAbConfig | null {
+  const row = db.get<{ value_json: string }>(`SELECT value_json FROM plugin_config WHERE key = ?`, [REVIEWER_EFFORT_AB_KEY]);
+  if (!row) return null;
+  try {
+    const value: unknown = JSON.parse(row.value_json);
+    if (isEffortAbConfig(value)) return { label: value.label, target: value.target };
+  } catch {
+    // An unparseable stored value reads as unset.
+  }
+  return null;
+}
+
+export const REVIEWER_TIER_SETTINGS_KEY = 'reviewer_tier_settings';
+export const REVIEWER_TIER_REASONS = ['prompt_bearing', 'high_effort_paths', 'docs_tests', 'default'] as const;
+export type ReviewerTierReason = (typeof REVIEWER_TIER_REASONS)[number];
+export const REVIEWER_MODELS = ['opus', 'sonnet', 'haiku', 'fable'] as const;
+export type ReviewerModel = (typeof REVIEWER_MODELS)[number];
+
+export interface ReviewerTierSetting {
+  readonly model?: ReviewerModel;
+  readonly effort?: Effort;
+}
+
+export type ReviewerTierSettings = Readonly<Partial<Record<ReviewerTierReason, ReviewerTierSetting>>>;
+
+export function isReviewerModel(value: unknown): value is ReviewerModel {
+  return typeof value === 'string' && (REVIEWER_MODELS as readonly string[]).includes(value);
+}
+
+function isReviewerTierSetting(value: unknown): value is ReviewerTierSetting {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  return Object.entries(value).every(
+    ([field, v]) => (field === 'model' && isReviewerModel(v)) || (field === 'effort' && isEffort(v)),
+  );
+}
+
+export function isReviewerTierSettings(value: unknown): value is ReviewerTierSettings {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  return Object.entries(value).every(
+    ([reason, setting]) => (REVIEWER_TIER_REASONS as readonly string[]).includes(reason) && isReviewerTierSetting(setting),
+  );
+}
+
+/** The per-tier reviewer model and effort overrides (GH 2932); unset, unparseable or malformed reads as none ({}). */
+export function readReviewerTierSettings(db: Pick<TrajectoryDB, 'get'>): ReviewerTierSettings {
+  const row = db.get<{ value_json: string }>(`SELECT value_json FROM plugin_config WHERE key = ?`, [REVIEWER_TIER_SETTINGS_KEY]);
+  if (!row) return {};
+  try {
+    const value: unknown = JSON.parse(row.value_json);
+    if (isReviewerTierSettings(value)) return value;
+  } catch {
+    // An unparseable stored value reads as unset.
+  }
+  return {};
+}
+
+export const DOWNSTREAM_CONTEXT_AB_KEY = 'downstream_context_ab';
+
+export interface DownstreamContextAbConfig {
+  readonly label: string;
+  readonly target: number;
+  readonly tools_shipped_at: string;
+}
+
+export function isDownstreamContextAbConfig(value: unknown): value is DownstreamContextAbConfig {
+  if (!isEffortAbConfig(value)) return false;
+  const shipped = (value as unknown as Record<string, unknown>)['tools_shipped_at'];
+  return typeof shipped === 'string' && !Number.isNaN(Date.parse(shipped));
+}
+
+function isEmptyObject(value: unknown): boolean {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) && Object.keys(value).length === 0;
+}
+
+/** The downstream-context A/B (GH 1990): a value_json string; null when unset, `{}`, unparseable or malformed. */
+export function parseDownstreamContextAb(valueJson: string | null | undefined): DownstreamContextAbConfig | null {
+  if (!valueJson) return null;
+  try {
+    const value: unknown = JSON.parse(valueJson);
+    if (isDownstreamContextAbConfig(value)) {
+      return { label: value.label, target: value.target, tools_shipped_at: value.tools_shipped_at };
+    }
+  } catch {
+    // An unparseable stored value reads as unset.
+  }
+  return null;
+}
+
+export function readDownstreamContextAb(db: Pick<TrajectoryDB, 'get'>): DownstreamContextAbConfig | null {
+  const row = db.get<{ value_json: string }>(`SELECT value_json FROM plugin_config WHERE key = ?`, [DOWNSTREAM_CONTEXT_AB_KEY]);
+  return parseDownstreamContextAb(row?.value_json);
+}
+
+export type EffortReason = 'explicit' | 'default' | 'prompt_bearing' | 'high_effort_paths' | 'rework' | 'ab_arm';
 
 export interface ComputeEffortInput {
   readonly effort?: unknown;
@@ -141,7 +278,152 @@ export function computeEffort(
   return { effort: base, reason: 'default' };
 }
 
+export const WORKFLOW_MODE_KEY = 'workflow_mode';
+export const WORKFLOW_MODES = ['truest', 'agile'] as const;
+export type WorkflowMode = (typeof WORKFLOW_MODES)[number];
+
+export function isWorkflowMode(value: unknown): value is WorkflowMode {
+  return typeof value === 'string' && (WORKFLOW_MODES as readonly string[]).includes(value);
+}
+
+/**
+ * The project's workflow mode (GH 2225). Unset reads as truest; so does a
+ * stored value that is unparseable or not a known mode.
+ */
+export function readWorkflowMode(db: Pick<TrajectoryDB, 'get'>): WorkflowMode {
+  const row = db.get<{ value_json: string }>(`SELECT value_json FROM plugin_config WHERE key = ?`, [WORKFLOW_MODE_KEY]);
+  return parseWorkflowMode(row?.value_json);
+}
+
+/** A stored workflow_mode value_json as readWorkflowMode reads it; the hooks read it through their own DB reader. */
+export function parseWorkflowMode(valueJson: string | null | undefined): WorkflowMode {
+  if (!valueJson) return 'truest';
+  try {
+    const value: unknown = JSON.parse(valueJson);
+    if (isWorkflowMode(value)) return value;
+  } catch {
+    // An unparseable stored value reads as the default.
+  }
+  return 'truest';
+}
+
+/** Whether session start installs TMB's pre-push hook (GH 3281): only the Human sets it, through /onboard. */
+export const PREPUSH_HOOK_KEY = 'prepush_hook';
+export const PREPUSH_HOOK_SETTINGS = ['on', 'off'] as const;
+export type PrepushHookSetting = (typeof PREPUSH_HOOK_SETTINGS)[number];
+
+export function isPrepushHookSetting(value: unknown): value is PrepushHookSetting {
+  return typeof value === 'string' && (PREPUSH_HOOK_SETTINGS as readonly string[]).includes(value);
+}
+
+/** A stored prepush_hook value_json: only a stored 'off' is off, so unset or unreadable keeps the hook on. */
+export function parsePrepushHook(valueJson: string | null | undefined): PrepushHookSetting {
+  if (!valueJson) return 'on';
+  try {
+    return JSON.parse(valueJson) === 'off' ? 'off' : 'on';
+  } catch {
+    return 'on';
+  }
+}
+
+/** A repo's rules (GH 3279): the workflow modes, plus exempt, under which the git guards stand down. */
+export const REPO_MODES = [...WORKFLOW_MODES, 'exempt'] as const;
+export type RepoMode = (typeof REPO_MODES)[number];
+
+export function isRepoMode(value: unknown): value is RepoMode {
+  return typeof value === 'string' && (REPO_MODES as readonly string[]).includes(value);
+}
+
+/** A repo's effective mode: its stored repos.mode, else the project's workflow_mode. */
+export function effectiveRepoMode(db: Pick<TrajectoryDB, 'get'>, stored: string | null | undefined): RepoMode {
+  return isRepoMode(stored) ? stored : readWorkflowMode(db);
+}
+
+/**
+ * The mode in effect for a task of <repo> (GH 3281): an exempt repo is exempt
+ * before anything else is read, else the repo's truest|agile, else the
+ * project's workflow_mode. A NULL or empty <repo> stands for the sole
+ * registered repo; with none or several, and for a name no row holds, the
+ * project's mode decides.
+ */
+export function resolveWorkflowMode(db: Pick<TrajectoryDB, 'get'>, repo: string | null | undefined): RepoMode {
+  const name = repo ?? '';
+  const row = db.get<{ mode: string | null }>(
+    `SELECT mode FROM repos WHERE name = ? OR (? = '' AND (SELECT COUNT(*) FROM repos) = 1) LIMIT 1`,
+    [name, name],
+  );
+  if (row?.mode === 'exempt') return 'exempt';
+  // The lane step (GH 3025) goes here: after exempt, before the repo's mode.
+  return effectiveRepoMode(db, row?.mode);
+}
+
+export const WORLD_MODEL_TEST_LANE_KEY = 'world_model_test_lane';
+
+/**
+ * The project's test-lane globs (GH 2886). Unset, unparseable or malformed
+ * reads as the defaults only.
+ */
+export function readTestLaneConfig(db: Pick<TrajectoryDB, 'get'>): TestLaneConfig {
+  const row = db.get<{ value_json: string }>(`SELECT value_json FROM plugin_config WHERE key = ?`, [WORLD_MODEL_TEST_LANE_KEY]);
+  if (!row) return DEFAULT_TEST_LANE;
+  try {
+    return parseTestLaneConfig(JSON.parse(row.value_json));
+  } catch {
+    return DEFAULT_TEST_LANE;
+  }
+}
+
+export const BRO_COMPACT_NUDGE_TOKENS_KEY = 'bro_compact_nudge_tokens';
+export const BRO_COMPACT_NUDGE_TOKENS_DEFAULT = 80000;
+
+function isNonNegativeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+/** The bro context, in tokens, past which activation-routine nudges a /compact once per session; 0 is off. Unset or malformed reads as the default. */
+export function parseBroCompactNudgeTokens(valueJson: string | undefined): number {
+  if (valueJson === undefined || valueJson === '') return BRO_COMPACT_NUDGE_TOKENS_DEFAULT;
+  try {
+    const value: unknown = JSON.parse(valueJson);
+    if (isNonNegativeInteger(value)) return value;
+  } catch {
+    // An unparseable stored value reads as the default.
+  }
+  return BRO_COMPACT_NUDGE_TOKENS_DEFAULT;
+}
+
+/** Keys config_set refuses: only the Human sets them, through /onboard. */
+const HUMAN_ONLY_CONFIG_KEYS: ReadonlySet<string> = new Set([WORKFLOW_MODE_KEY, PREPUSH_HOOK_KEY]);
+
+export const ISSUE_AREA_LABELS_KEY = 'issue_area_labels';
+export const ISSUE_AREA_PATHS_KEY = 'issue_area_paths';
+
+export function isNonEmptyStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((el) => typeof el === 'string' && el.trim().length > 0);
+}
+
+export function isAreaPathMap(value: unknown): value is Record<string, string> {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    !Array.isArray(value) &&
+    Object.entries(value).every(
+      ([prefix, area]) => prefix.trim().length > 0 && typeof area === 'string' && area.trim().length > 0,
+    )
+  );
+}
+
 function validateKnownConfigValue(key: string, value: unknown): void {
+  if (key === ISSUE_AREA_LABELS_KEY && !isNonEmptyStringArray(value)) {
+    throw new Error(
+      `typed_field_violation: config key ${JSON.stringify(key)} must be an array of non-empty strings, got ${JSON.stringify(value)}.`,
+    );
+  }
+  if (key === ISSUE_AREA_PATHS_KEY && !isAreaPathMap(value)) {
+    throw new Error(
+      `typed_field_violation: config key ${JSON.stringify(key)} must be an object mapping non-empty path prefixes to non-empty area labels, got ${JSON.stringify(value)}.`,
+    );
+  }
   if (key === HIGH_EFFORT_PATHS_KEY) {
     if (!Array.isArray(value) || value.some((el) => typeof el !== 'string' || el.trim().length === 0)) {
       throw new Error(
@@ -149,6 +431,46 @@ function validateKnownConfigValue(key: string, value: unknown): void {
       );
     }
     return;
+  }
+  if (key === REVIEWER_EFFORT_TIERS_KEY && typeof value !== 'boolean') {
+    throw new Error(
+      `typed_field_violation: config key ${JSON.stringify(key)} must be a boolean, got ${JSON.stringify(value)}.`,
+    );
+  }
+  if ((key === SWE_EFFORT_AB_KEY || key === REVIEWER_EFFORT_AB_KEY) && !isEffortAbConfig(value)) {
+    throw new Error(
+      `typed_field_violation: config key ${JSON.stringify(key)} must be an object {"label": non-empty string, "target": positive integer}, got ${JSON.stringify(value)}.`,
+    );
+  }
+  if (key === REVIEWER_TIER_SETTINGS_KEY && !isReviewerTierSettings(value)) {
+    throw new Error(
+      `typed_field_violation: config key ${JSON.stringify(key)} must be an object keyed by ${REVIEWER_TIER_REASONS.join(', ')}, each value {"model"?: ${REVIEWER_MODELS.join(' | ')}, "effort"?: ${EFFORT_LEVELS.join(' | ')}}, got ${JSON.stringify(value)}.`,
+    );
+  }
+  if (key === DOWNSTREAM_CONTEXT_AB_KEY && !isEmptyObject(value) && !isDownstreamContextAbConfig(value)) {
+    throw new Error(
+      `typed_field_violation: config key ${JSON.stringify(key)} must be {} (off) or an object {"label": non-empty string, "target": positive integer, "tools_shipped_at": ISO timestamp}, got ${JSON.stringify(value)}.`,
+    );
+  }
+  if (key === WORLD_MODEL_TEST_LANE_KEY && !isTestLaneConfig(value)) {
+    throw new Error(
+      `typed_field_violation: config key ${JSON.stringify(key)} must be an object {"extend"?: [glob...], "exclude"?: [glob...]} of non-empty strings, got ${JSON.stringify(value)}.`,
+    );
+  }
+  if (key === BRO_COMPACT_NUDGE_TOKENS_KEY && !isNonNegativeInteger(value)) {
+    throw new Error(
+      `typed_field_violation: config key ${JSON.stringify(key)} must be a non-negative integer (0 turns the nudge off), got ${JSON.stringify(value)}.`,
+    );
+  }
+  if (key === WORKFLOW_MODE_KEY && !isWorkflowMode(value)) {
+    throw new Error(
+      `typed_field_violation: config key ${JSON.stringify(key)} must be one of ${WORKFLOW_MODES.join(', ')}, got ${JSON.stringify(value)}.`,
+    );
+  }
+  if (key === PREPUSH_HOOK_KEY && !isPrepushHookSetting(value)) {
+    throw new Error(
+      `typed_field_violation: config key ${JSON.stringify(key)} must be one of ${PREPUSH_HOOK_SETTINGS.join(', ')}, got ${JSON.stringify(value)}.`,
+    );
   }
   if (Object.hasOwn(EFFORT_DEFAULTS, key) && !isEffort(value)) {
     throw new Error(
@@ -162,26 +484,53 @@ export function storedConfigParseErrorPrefix(key: string): string {
 }
 
 /**
+ * Store one already-serialized plugin-config value. When it differs from the
+ * stored value_json, the upsert and a `config_changed` audit row naming the
+ * key only (a value may hold a secret) commit together; an identical value
+ * writes nothing. Runs no validation: callers own what they store.
+ */
+export function writeConfigValueJson(
+  db: TrajectoryDB,
+  key: string,
+  valueJson: string,
+  fromNode: string,
+): void {
+  db.transaction(() => {
+    const stored = db.get<{ value_json: string }>('SELECT value_json FROM plugin_config WHERE key = ?', [key]);
+    if (stored?.value_json === valueJson) return;
+    db.run(
+      `INSERT INTO plugin_config (key, value_json)
+       VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json`,
+      [key, valueJson],
+    );
+    insertAudit(db, {
+      issue_id: -1,
+      from_node: fromNode,
+      event_type: 'config_changed',
+      summary: `Config changed: ${key}`,
+      content_json: JSON.stringify({ key }),
+    });
+  });
+}
+
+/**
  * Persist one or more shared plugin-config values atomically. Callers remain
- * responsible for exposing only the keys their host contract permits.
+ * responsible for exposing only the keys their host contract permits. Each
+ * key whose stored value changes gets a `config_changed` audit row in the same
+ * transaction (writeConfigValueJson).
  */
 export function setConfigValues(
   db: TrajectoryDB,
   entries: readonly ConfigValueInput[],
+  fromNode = 'bro',
 ): void {
   const serialized = entries.map(({ key, value }) => ({
     key,
     valueJson: serializeConfigValue(key, value),
   }));
   db.transaction(() => {
-    for (const { key, valueJson } of serialized) {
-      db.run(
-        `INSERT INTO plugin_config (key, value_json)
-         VALUES (?, ?)
-         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json`,
-        [key, valueJson],
-      );
-    }
+    for (const { key, valueJson } of serialized) writeConfigValueJson(db, key, valueJson, fromNode);
   });
 }
 
@@ -302,7 +651,12 @@ export function configTools(db: TrajectoryDB): {
   const handlers: Record<string, Fn> = {
     config_set: requireRoles('config_set', ['bro'], wrapHandler(async (args) => {
       const key = args['key'];
-      setConfigValues(db, [{ key: key as string, value: args['value'] }]);
+      if (typeof key === 'string' && HUMAN_ONLY_CONFIG_KEYS.has(key)) {
+        return err(
+          `human_only_config_key: config key ${JSON.stringify(key)} is set by the Human through /onboard, not config_set.`,
+        );
+      }
+      setConfigValues(db, [{ key: key as string, value: args['value'] }], normalizeAgent(args['agent']));
       return ok({ key });
     })),
 

@@ -251,19 +251,19 @@ describe('statsTools — task_stats', () => {
     db.close();
   });
 
-  it('is forbidden for malformed agent names (unknown role)', async () => {
+  it('is a missing argument for malformed agent names (unknown role)', async () => {
     const db = tempDB();
     const tools = statsTools(db);
 
     const result = await call(tools.handlers, 'task_stats', { agent: '!!!malformed', task_id: 1 });
     assert.ok(result.isError);
     const payload = parseResult(result);
-    assert.equal(payload.error, 'forbidden');
+    assert.equal(payload.error, 'missing_argument');
 
     db.close();
   });
 
-  it('is accessible to all allowed roles (swe, bro, consultant agents, pr-reviewer)', async () => {
+  it('is accessible to all allowed roles (swe, bro, consultant agents, code-reviewer)', async () => {
     const db = tempDB();
     const tools = statsTools(db);
 
@@ -279,7 +279,7 @@ describe('statsTools — task_stats', () => {
     );
     const taskId = (db.get<{ id: number }>('SELECT last_insert_rowid() AS id') as { id: number }).id;
 
-    for (const agent of ['bro', 'swe', 'architect', 'cto', 'legal-reviewer', 'pr-reviewer']) {
+    for (const agent of ['bro', 'swe', 'architect', 'cto', 'legal-reviewer', 'code-reviewer']) {
       const result = await call(tools.handlers, 'task_stats', { agent, task_id: taskId });
       assert.ok(!result.isError, `Expected ${agent} to be allowed`);
     }
@@ -307,7 +307,7 @@ describe('statsTools — task_stats cost_estimate', () => {
     };
     run('claude', 'model-a', 1_000_000, 100_000, 2_000_000, 10_000);
     run('claude', 'model-a', 500_000, 0, 0, 0);
-    run('codex', 'model-b', 10_000, 10_000, 0, 0);
+    run('claude', 'model-b', 10_000, 10_000, 0, 0);
     run('claude', null, 7, 3, 0, 0);
     return taskId;
   };
@@ -325,12 +325,12 @@ describe('statsTools — task_stats cost_estimate', () => {
     assert.equal(payload.unpriced_tokens, 20_000 + 10, 'model-b and the model-less row are unpriced');
     assert.deepEqual(payload.cost_groups, [
       { host: 'claude', model: 'model-a', spawn_count: 2, tokens_total: 3_610_000, cost_estimate: 6.6375, unpriced_tokens: 0 },
-      { host: 'codex', model: 'model-b', spawn_count: 1, tokens_total: 20_000, cost_estimate: 0, unpriced_tokens: 20_000 },
+      { host: 'claude', model: 'model-b', spawn_count: 1, tokens_total: 20_000, cost_estimate: 0, unpriced_tokens: 20_000 },
       { host: 'claude', model: null, spawn_count: 1, tokens_total: 10, cost_estimate: 0, unpriced_tokens: 10 },
     ]);
     assert.deepEqual(
       payload.spawns.map((s: { host: string; model: string | null }) => [s.host, s.model]),
-      [['claude', 'model-a'], ['claude', 'model-a'], ['codex', 'model-b'], ['claude', null]],
+      [['claude', 'model-a'], ['claude', 'model-a'], ['claude', 'model-b'], ['claude', null]],
     );
     db.close();
   });
@@ -377,5 +377,174 @@ describe('statsTools — task_stats cost_estimate', () => {
     assert.equal(payload.cost_estimate, 3);
     assert.deepEqual(payload.spawns.map((s: { agent_type: string }) => s.agent_type), ['swe']);
     db.close();
+  });
+
+  describe('rework fields (GH 1738)', () => {
+    const CREATED = '2026-10-25T10:00:00.000Z';
+    const CLOSED = '2026-10-25T11:30:00.000Z';
+
+    function reworkTask(db: ReturnType<typeof tempDB>, status: string): number {
+      db.run("INSERT INTO issues (objective, description, status, created_at, updated_at) VALUES ('i', '', 'open', ?, ?)", [CREATED, CREATED]);
+      const issueId = db.get<{ id: number }>('SELECT last_insert_rowid() AS id')!.id;
+      db.run(
+        "INSERT INTO tasks (issue_id, branch_id, title, description, status, created_at, updated_at) VALUES (?, 'feat/rework', 't', 'd', ?, ?, ?)",
+        [issueId, status, CREATED, CLOSED],
+      );
+      const taskId = db.get<{ id: number }>('SELECT last_insert_rowid() AS id')!.id;
+      const runs: Array<[string, number | null, string | null]> = [
+        ['swe', 1000, 'completed'],
+        ['swe', 2000, 'completed'],
+        ['swe', null, 'swept_orphan'],
+        ['swe', 3000, 'completed'],
+        ['code-reviewer', 500, 'completed'],
+      ];
+      for (const [agentType, cacheRead, exitReason] of runs) {
+        db.run(
+          'INSERT INTO agent_runs (task_id, issue_id, agent_type, cache_read_tokens, exit_reason) VALUES (?, ?, ?, ?, ?)',
+          [taskId, issueId, agentType, cacheRead, exitReason],
+        );
+      }
+      ['fail', 'fail', 'fail', 'pass'].forEach((verdict, i) => {
+        db.run(
+          "INSERT INTO validation_attempts (task_id, attempt_n, agent, verdict, feedback, mcp_available, created_at) VALUES (?, ?, 'code-reviewer', ?, 'f', 1, ?)",
+          [taskId, i + 1, verdict, CREATED],
+        );
+      });
+      return taskId;
+    }
+
+    it('a closed task reports wall clock to its close, FAILs, swe spawns and rework', async () => {
+      const db = tempDB();
+      const taskId = reworkTask(db, 'closed');
+      const payload = parseResult(
+        await call(statsTools(db, () => new Date('2026-10-26T00:00:00.000Z')).handlers, 'task_stats', { agent: 'bro', task_id: taskId }),
+      );
+      assert.equal(payload.wall_clock_ms, 90 * 60_000);
+      assert.equal(payload.review_fail_count, 3);
+      assert.equal(payload.swe_spawn_count, 3);
+      assert.equal(payload.rework_count, 2);
+      assert.equal(payload.aggregate.cache_read_tokens, 6500);
+      for (const key of ['wall_clock_ms', 'review_fail_count', 'swe_spawn_count', 'rework_count']) {
+        assert.equal(typeof payload[key], 'number', `${key} is a number`);
+      }
+      assert.equal(typeof payload.aggregate.cache_read_tokens, 'number');
+      db.close();
+    });
+
+    it('an open task reports wall clock to now', async () => {
+      const db = tempDB();
+      const taskId = reworkTask(db, 'running');
+      const payload = parseResult(
+        await call(statsTools(db, () => new Date('2026-10-25T10:45:00.000Z')).handlers, 'task_stats', { agent: 'bro', task_id: taskId }),
+      );
+      assert.equal(payload.wall_clock_ms, 45 * 60_000);
+      db.close();
+    });
+
+    it('a task with no swe spawn has rework_count 0', async () => {
+      const db = tempDB();
+      db.run("INSERT INTO issues (objective, description, status, created_at, updated_at) VALUES ('i', '', 'open', ?, ?)", [CREATED, CREATED]);
+      const issueId = db.get<{ id: number }>('SELECT last_insert_rowid() AS id')!.id;
+      db.run(
+        "INSERT INTO tasks (issue_id, branch_id, title, description, status, created_at, updated_at) VALUES (?, 'feat/none', 't', 'd', 'pending', ?, ?)",
+        [issueId, CREATED, CREATED],
+      );
+      const taskId = db.get<{ id: number }>('SELECT last_insert_rowid() AS id')!.id;
+      const payload = parseResult(await call(statsTools(db).handlers, 'task_stats', { agent: 'bro', task_id: taskId }));
+      assert.equal(payload.swe_spawn_count, 0);
+      assert.equal(payload.rework_count, 0);
+      assert.equal(payload.review_fail_count, 0);
+      db.close();
+    });
+  });
+});
+
+describe('statsTools — task_stats tool_output (GH 1957)', () => {
+  const T = (hhmm: string): string => `2026-10-26T${hhmm}:00.000Z`;
+
+  function seed() {
+    const db = tempDB();
+    db.run("INSERT INTO issues (objective, description, status, created_at, updated_at) VALUES ('i', '', 'open', ?, ?)", [T('09:00'), T('09:00')]);
+    const issueId = db.get<{ id: number }>('SELECT last_insert_rowid() AS id')!.id;
+    const task = (branch: string): number => {
+      db.run(
+        "INSERT INTO tasks (issue_id, branch_id, title, description, status, created_at, updated_at) VALUES (?, ?, 't', 'd', 'running', ?, ?)",
+        [issueId, branch, T('09:00'), T('09:00')],
+      );
+      return db.get<{ id: number }>('SELECT last_insert_rowid() AS id')!.id;
+    };
+    const run = (taskId: number | null, agentType: string, start: string, sessionId: string | null = null): number => {
+      db.run(
+        'INSERT INTO agent_runs (task_id, issue_id, agent_type, session_id, started_at, completed_at, tool_uses, duration_ms) VALUES (?, ?, ?, ?, ?, ?, 0, 0)',
+        [taskId, taskId === null ? null : issueId, agentType, sessionId, T(start), T(start)],
+      );
+      return db.get<{ id: number }>('SELECT last_insert_rowid() AS id')!.id;
+    };
+    const output = (runId: number, tool: string, calls: number, est: number): void => {
+      db.run(
+        'INSERT INTO agent_run_tool_output (run_id, tool_name, calls, result_chars, est_tokens) VALUES (?, ?, ?, ?, ?)',
+        [runId, tool, calls, est * 4, est],
+      );
+    };
+    const taskId = task('feat/tool-output');
+    const emptyTaskId = task('feat/no-output');
+    const swe1 = run(taskId, 'swe', '10:00');
+    const swe2 = run(taskId, 'swe', '11:00');
+    const reviewer = run(taskId, 'code-reviewer', '12:00');
+    const bro = run(null, 'bro', '12:30', 'sess-1');
+    const early = run(emptyTaskId, 'swe', '08:00');
+    output(swe1, 'Read', 2, 600);
+    output(swe2, 'Read', 1, 300);
+    output(swe1, 'Bash', 3, 200);
+    for (let i = 0; i < 11; i++) output(swe2, `Tool${String(i).padStart(2, '0')}`, 1, 10 + i);
+    output(reviewer, 'Grep', 4, 30);
+    output(bro, 'Read', 5, 70);
+    output(early, 'Bash', 1, 1000);
+    return { db, taskId, emptyTaskId };
+  }
+
+  it('task mode returns the task\'s swe and code-reviewer tool_output, top 10 by est_tokens with share', async () => {
+    const { db, taskId } = seed();
+    const payload = parseResult(await call(statsTools(db).handlers, 'task_stats', { agent: 'bro', task_id: taskId }));
+    assert.deepEqual(Object.keys(payload.tool_output).sort(), ['code-reviewer', 'swe']);
+    const swe = payload.tool_output.swe;
+    const sweTotal = 900 + 200 + Array.from({ length: 11 }, (_, i) => 10 + i).reduce((a, b) => a + b, 0);
+    assert.equal(swe.total_est_tokens, sweTotal);
+    assert.equal(swe.tools.length, 10);
+    assert.deepEqual(swe.tools[0], { tool_name: 'Read', calls: 3, est_tokens: 900, share: Math.round((900 / sweTotal) * 1000) / 1000 });
+    assert.deepEqual(swe.tools[1], { tool_name: 'Bash', calls: 3, est_tokens: 200, share: Math.round((200 / sweTotal) * 1000) / 1000 });
+    assert.deepEqual(swe.tools.slice(2).map((t: { tool_name: string }) => t.tool_name), ['Tool10', 'Tool09', 'Tool08', 'Tool07', 'Tool06', 'Tool05', 'Tool04', 'Tool03']);
+    for (const t of swe.tools) assert.equal(t.share, Number(t.share.toFixed(3)));
+    assert.deepEqual(payload.tool_output['code-reviewer'], { total_est_tokens: 30, tools: [{ tool_name: 'Grep', calls: 4, est_tokens: 30, share: 1 }] });
+    db.close();
+  });
+
+  it('task mode returns {} for a task whose runs recorded no tool output', async () => {
+    const { db } = seed();
+    db.run("INSERT INTO tasks (issue_id, branch_id, title, description, status, created_at, updated_at) VALUES (1, 'feat/bare', 't', 'd', 'pending', ?, ?)", [T('09:00'), T('09:00')]);
+    const bareId = db.get<{ id: number }>('SELECT last_insert_rowid() AS id')!.id;
+    const payload = parseResult(await call(statsTools(db).handlers, 'task_stats', { agent: 'bro', task_id: bareId }));
+    assert.deepEqual(payload.tool_output, {});
+    db.close();
+  });
+
+  it('window mode covers every agent type\'s runs started at or after since', async () => {
+    const { db } = seed();
+    const payload = parseResult(await call(statsTools(db).handlers, 'task_stats', { agent: 'bro', since: '2026-10-26T09:00:00Z' }));
+    assert.deepEqual(Object.keys(payload.tool_output).sort(), ['bro', 'code-reviewer', 'swe']);
+    assert.deepEqual(payload.tool_output.bro, { total_est_tokens: 70, tools: [{ tool_name: 'Read', calls: 5, est_tokens: 70, share: 1 }] });
+    assert.equal(payload.tool_output.swe.tools.find((t: { tool_name: string }) => t.tool_name === 'Bash').est_tokens, 200);
+    const all = parseResult(await call(statsTools(db).handlers, 'task_stats', { agent: 'bro', since: '2026-10-26' }));
+    assert.equal(all.tool_output.swe.tools[0].tool_name, 'Bash');
+    assert.equal(all.tool_output.swe.tools[0].est_tokens, 1200);
+    const none = parseResult(await call(statsTools(db).handlers, 'task_stats', { agent: 'bro', since: '2027-01-01' }));
+    assert.deepEqual(none.tool_output, {});
+    db.close();
+  });
+
+  it('the task_stats description names tool_output and stays within the pre-GH 1957 byte length', () => {
+    const def = statsTools(tempDB()).definitions.find((d) => d.name === 'task_stats');
+    assert.ok(def?.description?.includes('tool_output'));
+    assert.ok(Buffer.byteLength(def!.description!, 'utf8') <= 1333, `description is ${Buffer.byteLength(def!.description!, 'utf8')} bytes`);
   });
 });

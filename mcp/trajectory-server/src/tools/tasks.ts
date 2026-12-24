@@ -4,8 +4,9 @@ import { nowISO } from '../db.js';
 import type { Task, TaskInput } from '../types.js';
 import { normalizeAgent, requireRoles } from '../middleware/agent-scope.js';
 import { serverLog } from '../logger.js';
+import { buildTaskOverlay, dropTaskOverlay } from '../world-model/overlay.js';
 import { insertAudit } from './audit.js';
-import { recordReviewBypassIfUnreviewed } from './lifecycle.js';
+import { recordReviewBypassIfUnreviewed, recordReviewQueuedIfUnreviewed } from './lifecycle.js';
 import {
   closeOpenRunsForTask,
   exitReasonForStatus,
@@ -17,7 +18,27 @@ import { spawnSync } from 'node:child_process';
 import { SUBPROCESS_TIMEOUT_MS } from '../utils/timeouts.js';
 import { repoRowPath, resolveSoleRepo } from '../utils/repo-paths.js';
 import { branchRefExists } from '../utils/git-refs.js';
-import { EFFORT_LEVELS, computeEffort, isEffort, type Effort } from './config.js';
+import { EFFORT_LEVELS, computeEffort, isEffort, resolveWorkflowMode, type Effort, type EffortReason } from './config.js';
+import { enrollEffortAb } from '../effort-ab.js';
+import { recordEffortInputs } from '../effort-inputs.js';
+import {
+  CLAIMS,
+  CONCEPT_KINDS,
+  CRITERION_STATUSES,
+  HANDOFFS,
+  MAX_CONCEPT_PROPOSALS,
+  parseCompletionReport,
+  specCommitProblem,
+  specCriteriaProblem,
+  specCriterionIds,
+} from '../success-criteria.js';
+import { CHECKPOINT_MAX_FILES, CHECKPOINT_TEXT_MAX_CHARS, parseCheckpoint } from '../checkpoint.js';
+import { WM_FEEDBACK_SCHEMA, insertWmFeedback } from './validation.js';
+import { RESPONSE_FORMATS, parseResponseFormat, withoutKeys } from './response-format.js';
+import { CLAIM_ARGS_SCHEMA } from '../world-model/concepts.js';
+import { REWORK_CHANGES, REWORK_RATIONALE_MIN_CHARS, REWORK_ROOT_CAUSES, reworkPairingError } from '../task-rework.js';
+import { isPromptSurfaceUnder } from '../hooks/cmd-analysis/surface.js';
+import { sqlText, taskStatusUpdate, type TaskStatus } from '../task-status.js';
 
 type Fn = (args: Record<string, unknown>) => Promise<CallToolResult>;
 
@@ -42,12 +63,45 @@ function taskFileDirs(filesJson: string | null | undefined): Set<string> {
   return dirs;
 }
 
+// A directory entry at or under these roots may hold .md files swe writes,
+// which the swe-boundary hook treats as prompt surface.
+const PROMPT_SURFACE_DIR_RE =
+  /^(?:(?:agents|skills|commands|templates|rules)|\.claude\/(?:agents|skills|commands|rules))\//;
+
+// True when swe's edits to files[] (repo-relative) would touch prompt surface:
+// a prompt-surface file per the hook's own predicate, or a directory entry at
+// or under a prompt-surface root.
+export function filesArePromptBearing(files: readonly string[]): boolean {
+  return files.some((entry) => {
+    if (isPromptSurfaceUnder(entry, '')) return true;
+    if (entry.endsWith('.md')) return false;
+    const dir = entry.replace(/^\.\//, '').replace(/\/+$/, '');
+    return PROMPT_SURFACE_DIR_RE.test(`${dir}/`);
+  });
+}
+
+export interface PromptBearingResolution {
+  prompt_bearing: 0 | 1;
+  derived: boolean;
+}
+
+// Effective prompt_bearing: an explicit or stored 1 wins, else files[] decide.
+export function resolvePromptBearing(given: unknown, files: readonly string[]): PromptBearingResolution {
+  if (given === 1) return { prompt_bearing: 1, derived: false };
+  const derived = filesArePromptBearing(files);
+  return { prompt_bearing: derived ? 1 : 0, derived };
+}
+
+export function promptBearingDerivedField(resolution: PromptBearingResolution): Record<string, unknown> {
+  return resolution.derived ? { prompt_bearing: 1, prompt_bearing_derived: true } : {};
+}
+
 export const BRANCH_ID_RE =
   /^(feat|fix|refactor|chore|docs|test|perf|build|ci|style|revert)\/[a-z0-9][a-z0-9-]{0,62}$/;
 
 // Hard cap on tasks.spec_body. Architect should cite existing code/conventions
 // rather than restate them; a spec longer than ~8k is usually a sign the task
-// should be split via depends_on. Very long specs push SWE cold-start into the
+// should be split into several tasks. Very long specs push SWE cold-start into the
 // minutes range (issue #55: a 55k-char spec hung the session). Tunable via
 // the TMB_SPEC_BODY_MAX_BYTES env var for downstream users with a different
 // SWE token budget; defaults to 8000 chars.
@@ -57,6 +111,15 @@ export const SPEC_BODY_MAX_BYTES = (() => {
   const parsed = Number.parseInt(raw, 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 8000;
 })();
+
+function specBodyTooLongMessage(actual: number): string {
+  return (
+    `spec_body exceeds ${SPEC_BODY_MAX_BYTES} char limit (actual: ${actual}). ` +
+    `Split into several tasks, or cite existing code/conventions instead of restating them. ` +
+    `Very long specs push SWE cold-start into the minutes range; see issue #55. ` +
+    `Override the limit via TMB_SPEC_BODY_MAX_BYTES.`
+  );
+}
 
 function validateBranchId(branchId: string): void {
   if (!BRANCH_ID_RE.test(branchId)) {
@@ -89,6 +152,30 @@ function repoPolicyBranches(db: TrajectoryDB, repoValue: string | null): { names
     // malformed protected_branches contributes no names
   }
   return { names, target: row.target_branch || null, repoPath: repoRowPath(db, row.path) };
+}
+
+// The full SHA a task's commit_sha names, resolved in its worktree, else its
+// repo, since the push gate and integrate key on full SHAs (GH 3119). A SHA
+// neither resolves is returned as given.
+export function resolveTaskCommitSha(
+  db: TrajectoryDB,
+  task: { repo: string | null; worktree_path?: string | null },
+  sha: string,
+): string {
+  if (sha.length >= 40) return sha;
+  const dirs = [task.worktree_path, repoPolicyBranches(db, task.repo).repoPath].filter(
+    (dir): dir is string => typeof dir === 'string' && dir.startsWith('/'),
+  );
+  for (const dir of dirs) {
+    const res = spawnSync('git', ['-C', dir, 'rev-parse', '--verify', '--quiet', `${sha}^{commit}`], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: SUBPROCESS_TIMEOUT_MS,
+    });
+    const full = res.status === 0 ? res.stdout.trim().toLowerCase() : '';
+    if (full.startsWith(sha.toLowerCase())) return full;
+  }
+  return sha;
 }
 
 function validateParentBranchId(branchId: string, db: TrajectoryDB, repoValue: string | null): void {
@@ -224,8 +311,11 @@ const VALID_STATUSES = new Set([
 //     into 'closed' is bro_atomic_close, so task_update_status must not offer
 //     those edges (else bro could close a task without the atomic close's
 //     side effects).
-//   - 'closed'→'escalated' hands a closed task back to the Human; rework
-//     after a failed review goes through task_reopen (closed → running).
+//   - 'closed'→'escalated' lets bro reopen a closed task's case for rework or
+//     redesign; bro owns the next step (task_retry admits an escalated task).
+//   - code-reviewer runs before the close, so a failed review leaves the task
+//     completed; its rework goes completed → running only through task_reopen,
+//     which records the task_reopened row that starts the new stint (GH 2972).
 const BRO_TRANSITIONS: Record<string, Set<string>> = {
   pending: new Set(['running', 'failed', 'escalated']),
   running: new Set(['pending', 'needs_validation', 'completed', 'failed', 'escalated']),
@@ -235,6 +325,12 @@ const BRO_TRANSITIONS: Record<string, Set<string>> = {
   escalated: new Set(['pending', 'running', 'failed', 'closed']),
   closed: new Set(['escalated']),
 };
+
+/** The head of swe's final message (GH 1959), built from the row task_update_status just wrote. */
+export function sweReturnLine(task: Pick<Task, 'id' | 'status' | 'commit_sha'>): string {
+  const sha = task.commit_sha ? task.commit_sha.slice(0, 8) : '-';
+  return `status=${task.status} task=${task.id} sha=${sha}`;
+}
 
 function ok(data: unknown): CallToolResult {
   return { content: [{ type: 'text', text: JSON.stringify(data) }] };
@@ -266,7 +362,7 @@ function wrapHandler(fn: (args: Record<string, unknown>) => Promise<CallToolResu
 
 export type SpecShapeWaiverSource = 'task_create_batch' | 'task_provision';
 
-// One spec_shape_gate_waived row per task, in the shape require-task-spec.sh
+// One spec_shape_gate_waived row per task, in the shape require-task-spec
 // reads to open the SWE spawn gate (from_node 'bro', $.task_id, $.gate, $.reason).
 export function insertSpecShapeWaiver(
   db: TrajectoryDB,
@@ -286,6 +382,99 @@ export function insertSpecShapeWaiver(
   });
 }
 
+const REWORK_ANALYSIS_INVALID = 'rework_analysis_invalid';
+
+function reworkAnalysisInvalid(detail: string): Error {
+  return new Error(`${REWORK_ANALYSIS_INVALID}: ${detail}`);
+}
+
+function integerList(value: unknown, name: string): number[] {
+  if (!Array.isArray(value) || value.length === 0 || !value.every((v) => Number.isInteger(v))) {
+    throw reworkAnalysisInvalid(`${name} must be a non-empty array of integers`);
+  }
+  return [...new Set(value as number[])];
+}
+
+function oneOf<T extends string>(value: unknown, name: string, allowed: readonly T[]): T {
+  if (typeof value !== 'string' || !(allowed as readonly string[]).includes(value)) {
+    throw reworkAnalysisInvalid(`${name} must be one of ${allowed.join(', ')} (got ${JSON.stringify(value)})`);
+  }
+  return value as T;
+}
+
+// One task_rework_analysis audit row (GH 2830): bro's typed analysis of a
+// task's review FAILs since its latest pass, which with its proven change
+// admits the next swe run past the rework-limit gate, or with design_drift
+// ends the task's swe runs, its work redesigned as a new task.
+export function recordReworkAnalysis(db: TrajectoryDB, args: Record<string, unknown>): { audit_id: number; task_id: number } {
+  const taskId = Number(args['task_id']);
+  if (!Number.isInteger(taskId)) throw reworkAnalysisInvalid('task_id must be an integer');
+  const task = db.get<{ id: number; issue_id: number; branch_id: string }>('SELECT id, issue_id, branch_id FROM tasks WHERE id = ?', [taskId]);
+  if (!task) throw reworkAnalysisInvalid(`task ${taskId} not found`);
+
+  const failIds = integerList(args['fail_validation_ids'], 'fail_validation_ids');
+  const passId = db.get<{ id: number | null }>(
+    "SELECT MAX(id) AS id FROM validation_attempts WHERE task_id = ? AND verdict = 'pass'",
+    [taskId],
+  )?.id ?? 0;
+  const fails = new Set(
+    db
+      .all<{ id: number }>("SELECT id FROM validation_attempts WHERE task_id = ? AND verdict = 'fail' AND id > ?", [taskId, passId])
+      .map((r) => r.id),
+  );
+  const foreign = failIds.filter((id) => !fails.has(id));
+  if (foreign.length > 0) {
+    throw reworkAnalysisInvalid(
+      `fail_validation_ids ${foreign.join(', ')} are not FAIL verdicts on task ${taskId} after its latest pass`,
+    );
+  }
+  const latestFail = Math.max(...fails);
+  if (!failIds.includes(latestFail)) {
+    throw reworkAnalysisInvalid(`fail_validation_ids must include the latest FAIL on task ${taskId}, validation_attempts row ${latestFail}`);
+  }
+
+  const rawFindings = args['finding_ids'];
+  const findingRe = new RegExp(`^F${taskId}-[0-9]+$`);
+  if (!Array.isArray(rawFindings) || rawFindings.length === 0) {
+    throw reworkAnalysisInvalid('finding_ids must be a non-empty array of finding ids');
+  }
+  const findings: unknown[] = rawFindings;
+  const badFinding = findings.find((f) => typeof f !== 'string' || !findingRe.test(f));
+  if (badFinding !== undefined) {
+    throw reworkAnalysisInvalid(`finding_ids entry ${JSON.stringify(badFinding)} does not match F${taskId}-<n>`);
+  }
+
+  const rootCause = oneOf(args['root_cause'], 'root_cause', REWORK_ROOT_CAUSES);
+  const change = oneOf(args['change'], 'change', REWORK_CHANGES);
+  const approachSharedCause = args['approach_shared_cause'];
+  if (typeof approachSharedCause !== 'boolean') throw reworkAnalysisInvalid('approach_shared_cause must be a boolean');
+  const pairingError = reworkPairingError(rootCause, change, approachSharedCause);
+  if (pairingError !== null) throw reworkAnalysisInvalid(pairingError);
+  const rationale = args['rationale'];
+  if (typeof rationale !== 'string' || rationale.trim().length < REWORK_RATIONALE_MIN_CHARS) {
+    throw reworkAnalysisInvalid(`rationale must be at least ${REWORK_RATIONALE_MIN_CHARS} characters`);
+  }
+
+  const auditId = insertAudit(db, {
+    issue_id: task.issue_id,
+    branch_id: task.branch_id,
+    from_node: normalizeAgent(args['agent']),
+    event_type: 'task_rework_analysis',
+    summary: `Task ${taskId} rework analysis: ${rootCause} → ${change}`,
+    content_json: JSON.stringify({
+      task_id: taskId,
+      fail_validation_ids: failIds,
+      finding_ids: [...new Set(findings as string[])],
+      root_cause: rootCause,
+      change,
+      approach_shared_cause: approachSharedCause,
+      rationale,
+    }),
+    created_at: nowISO(),
+  });
+  return { audit_id: auditId, task_id: taskId };
+}
+
 export function taskTools(db: TrajectoryDB): {
   definitions: Tool[];
   handlers: Record<string, Fn>;
@@ -294,7 +483,7 @@ export function taskTools(db: TrajectoryDB): {
     {
       name: 'task_create_batch',
       description:
-        'Insert multiple tasks for an issue in a single transaction. branch_id MUST be a git-convention name (feat/foo, fix/bar, refactor/baz, etc.); it doubles as the working git branch.',
+        'Insert tasks for an issue in one transaction. branch_id MUST be a git-convention name (feat/foo, fix/bar); it is also the working git branch.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -312,17 +501,17 @@ export function taskTools(db: TrajectoryDB): {
                 spec_body: {
                   type: 'string',
                   description:
-                    'Full markdown body SWE reads; required for any SWE-executed task, max 8000 chars (split via depends_on or cite existing code rather than exceeding it).',
+                    'Full markdown body SWE reads; required for any SWE-executed task, max 8000 chars; split the work into several tasks or cite existing code rather than exceeding it. Each top-level ## Success Criteria bullet starts with a unique id: `- SC1: ...`.',
                 },
                 repo: {
                   type: 'string',
                   description:
-                    'Optional relative path to this task\'s git repo (no ".." or leading "/"); omit for single-repo CC. Routes worktree creation.',
+                    'Name of a registered repo (a repos_list name). Required when more than one repo is registered; omit when exactly one is.',
                 },
                 prompt_bearing: {
                   type: 'number',
                   description:
-                    'Set to 1 when this task intentionally edits prompt-surface files (agents/, skills/*/SKILL.md, commands/, templates/, CLAUDE.md); the swe-boundary hook reads it. Default 0.',
+                    'Set to 1 when this task intentionally edits prompt-surface files (agents/, skills/*/SKILL.md, commands/, templates/, CLAUDE.md); the swe-boundary hook reads it. Default: 1 when files[] holds a prompt-surface path, else 0.',
                 },
                 files: {
                   type: 'array',
@@ -340,7 +529,7 @@ export function taskTools(db: TrajectoryDB): {
                   type: 'string',
                   enum: [...EFFORT_LEVELS],
                   description:
-                    'Reasoning effort swe runs this task at; every swe spawn must pass the same effort. Omitted → computed: plugin_config.swe_default_effort (medium when unset), raised to high for prompt-bearing tasks and files[] touching plugin_config.high_effort_paths.',
+                    'Reasoning effort swe runs this task at; every swe spawn must pass the same effort. Omitted → computed: plugin_config.swe_default_effort (medium when unset), raised to high for prompt-bearing tasks and files[] touching plugin_config.high_effort_paths. While plugin_config.swe_effort_ab is on, a default or explicit medium task is enrolled at its id-parity arm (even high, odd medium; effort_reason ab_arm).',
                 },
               },
               required: ['branch_id', 'description'],
@@ -409,7 +598,7 @@ export function taskTools(db: TrajectoryDB): {
           waive_spec_shape: {
             type: 'boolean',
             description:
-              'Bypass the spec-section shape gate (## Success Criteria, ≤200 lines). Writes one spec_shape_gate_waived row per created task, which also opens the require-task-spec spawn gate for it.',
+              'Bypass the spec-section shape gate (## Success Criteria with SC<n>: ids, ≤200 lines). Writes one spec_shape_gate_waived row per created task, which also opens the require-task-spec spawn gate for it.',
           },
           waive_spec_shape_reason: {
             type: 'string',
@@ -422,7 +611,7 @@ export function taskTools(db: TrajectoryDB): {
     },
     {
       name: 'task_get',
-      description: 'Fetch a single task by ID.',
+      description: 'Fetch a single task by ID. Concise by default.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -432,13 +621,22 @@ export function taskTools(db: TrajectoryDB): {
             type: 'boolean',
             description: 'Include spec_body + description (default false).',
           },
+          response_format: {
+            type: 'string',
+            enum: [...RESPONSE_FORMATS],
+            description: "'concise' (default) omits completion_report (task_brief returns it); 'detailed' returns it.",
+          },
         },
         required: ['agent', 'task_id'],
       },
     },
     {
       name: 'task_update_status',
-      description: 'Update the status of a task. Optionally records a commit SHA in the same transaction, ensuring status and SHA are persisted atomically. A move to closed with no passing pr-reviewer verdict for the current commit still closes and writes a review_gate_bypassed audit row.',
+      description:
+        "Update a task's status. A move to completed on a spec whose Success Criteria carry SC<n>: ids needs `report` with one criteria entry per id and no unknown id; the report is stored and task_brief returns it. " +
+        "report.concepts (at most 5, world_model_concept_upsert's shape) are only shape-checked here; scan_run applies them once the task closes with a passing code-reviewer verdict. " +
+        'Only swe may pass report.wm_feedback; any other agent is refused with wm_feedback_invalid. ' +
+        'A move to closed with no passing code-reviewer verdict for the current commit still closes and writes a review_gate_bypassed audit row (review_queued under workflow_mode agile).',
       inputSchema: {
         type: 'object',
         properties: {
@@ -452,6 +650,109 @@ export function taskTools(db: TrajectoryDB): {
             type: 'string',
             description: 'Optional git commit SHA (full 40-char or short 7+ char hex). Persisted atomically with the status update.',
           },
+          report: {
+            type: 'object',
+            description:
+              "The typed completion report; only with status='completed'. Required when the spec's Success Criteria carry SC<n>: ids: criteria covers each id exactly once.",
+            properties: {
+              criteria: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    id: { type: 'string', description: 'A spec criterion id, e.g. SC1.' },
+                    status: { type: 'string', enum: [...CRITERION_STATUSES] },
+                    evidence_cmd: { type: 'string', description: 'The command whose output shows the criterion holds.' },
+                    note: { type: 'string' },
+                  },
+                  required: ['id', 'status'],
+                },
+              },
+              extras: {
+                type: 'array',
+                description: 'Paths edited outside files[], each with why it had to change.',
+                items: {
+                  type: 'object',
+                  properties: { path: { type: 'string' }, reason: { type: 'string' } },
+                  required: ['path', 'reason'],
+                },
+              },
+              findings_fixed: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'Review finding ids (F<task_id>-<n>) this attempt fixes.',
+              },
+              case_sweep: {
+                type: 'array',
+                description: 'Each bug class swept before close, with every case checked for it.',
+                items: {
+                  type: 'object',
+                  properties: {
+                    class: { type: 'string', description: 'The bug class, e.g. a defect kind a finding named.' },
+                    checked: { type: 'array', items: { type: 'string' }, minItems: 1, description: 'Each case checked for the class.' },
+                  },
+                  required: ['class', 'checked'],
+                },
+              },
+              concepts: {
+                type: 'array',
+                maxItems: MAX_CONCEPT_PROPOSALS,
+                description:
+                  'L2 concepts this work establishes, applied by scan_run after review once every step anchors a current symbol (kind omitted anchors the file) and every claim passes.',
+                items: {
+                  type: 'object',
+                  properties: {
+                    name: { type: 'string' },
+                    repo: { type: 'string', description: "Defaults to the task's repo." },
+                    kind: { type: 'string', enum: [...CONCEPT_KINDS] },
+                    body: { type: 'string' },
+                    steps: {
+                      type: 'array',
+                      items: {
+                        type: 'object',
+                        properties: {
+                          path: { type: 'string' },
+                          kind: { type: 'string' },
+                          qualified_name: { type: 'string' },
+                          description: { type: 'string' },
+                          handoff: { type: 'string', enum: [...HANDOFFS] },
+                        },
+                        required: ['path', 'description'],
+                      },
+                    },
+                    claims: {
+                      type: 'array',
+                      items: {
+                        type: 'object',
+                        properties: { claim: { type: 'string', enum: [...CLAIMS] }, args: CLAIM_ARGS_SCHEMA },
+                        required: ['claim', 'args'],
+                      },
+                    },
+                  },
+                  required: ['name', 'steps'],
+                },
+              },
+              wm_feedback: WM_FEEDBACK_SCHEMA,
+            },
+            required: ['criteria'],
+          },
+          checkpoint: {
+            type: 'object',
+            description:
+              "A handback instead of running on; only with status='running'. Stored with `at` (now) and returned by task_brief so the next spawn resumes from it. A move to completed clears it; every other move keeps it.",
+            properties: {
+              done: { type: 'string', description: `What is done, at most ${CHECKPOINT_TEXT_MAX_CHARS} chars.` },
+              left: { type: 'string', description: `What is left, at most ${CHECKPOINT_TEXT_MAX_CHARS} chars.` },
+              files: {
+                type: 'array',
+                items: { type: 'string' },
+                maxItems: CHECKPOINT_MAX_FILES,
+                description: 'The files in play.',
+              },
+              commit_sha: { type: 'string', description: 'The commit the work so far is at (7-40 hex chars).' },
+            },
+            required: ['done', 'left', 'files'],
+          },
         },
         required: ['agent', 'task_id', 'status'],
       },
@@ -459,7 +760,7 @@ export function taskTools(db: TrajectoryDB): {
     {
       name: 'task_first_actionable',
       description:
-        'Returns the lex-lowest pending/failed task for an issue (groups by type prefix: chore<ci<docs<feat<...). branch_id ordering is lexicographic over git-convention names.',
+        'Returns the pending/failed task of an issue with the lexicographically lowest branch_id (so chore<ci<docs<feat<...).',
       inputSchema: {
         type: 'object',
         properties: {
@@ -467,6 +768,33 @@ export function taskTools(db: TrajectoryDB): {
           issue_id: { type: 'string' },
         },
         required: ['agent', 'issue_id'],
+      },
+    },
+    {
+      name: 'task_rework_analysis',
+      description:
+        "Bro's analysis of a task's FAILs since its last pass; a newer proven change clears the two-FAIL rework limit; design_drift ends its swe runs: task_retry or split. Returns {audit_id, task_id}.",
+      inputSchema: {
+        type: 'object',
+        properties: {
+          agent: { type: 'string' },
+          task_id: { type: 'number' },
+          fail_validation_ids: {
+            type: 'array',
+            items: { type: 'number' },
+            description: "validation_attempts ids of the task's FAILs after its latest pass, the latest FAIL included.",
+          },
+          finding_ids: { type: 'array', items: { type: 'string' }, description: 'Findings analyzed, each F<task_id>-<n>.' },
+          root_cause: { type: 'string', enum: [...REWORK_ROOT_CAUSES], description: 'world_model takes only world_model_fix; design_drift only split or retry.' },
+          change: {
+            type: 'string',
+            enum: [...REWORK_CHANGES],
+            description: 'spec_update, effort_raise and world_model_fix admit the next swe run once proven; split and retry start a new task; re_review and ask_human admit no swe run.',
+          },
+          approach_shared_cause: { type: 'boolean', description: 'Do the findings share one cause in the approach itself? true takes only split or retry.' },
+          rationale: { type: 'string', description: `At least ${REWORK_RATIONALE_MIN_CHARS} characters.` },
+        },
+        required: ['agent', 'task_id', 'fail_validation_ids', 'finding_ids', 'root_cause', 'change', 'approach_shared_cause', 'rationale'],
       },
     },
   ];
@@ -497,7 +825,9 @@ export function taskTools(db: TrajectoryDB): {
       const waiverReason = (args['waive_scope_gate_reason'] ?? '') as string;
 
       // --- Spec-section shape gate (MCP-level enforcement) ---
-      // Each spec_body must contain the ## Success Criteria H2 section and be ≤200 lines.
+      // Each spec_body must contain the ## Success Criteria H2 section, its
+      // top-level bullets each led by a unique SC<n>: id, a ## Commit subject
+      // commit-msg-lint admits (when present), and be ≤200 lines.
       // Waivable with waive_spec_shape_reason (≥10 chars, audited).
       const specShapeWaived = args['waive_spec_shape'] === true;
       const specShapeWaiverReason = (args['waive_spec_shape_reason'] ?? '') as string;
@@ -536,6 +866,13 @@ export function taskTools(db: TrajectoryDB): {
               }],
             };
           }
+          const specProblem = specCriteriaProblem(t.spec_body) ?? specCommitProblem(t.spec_body);
+          if (specProblem) {
+            return err(
+              `Spec shape gate: task branch_id='${t.branch_id}' — ${specProblem} ` +
+                `Or pass waive_spec_shape=true with waive_spec_shape_reason="<why>" (≥10 chars) for tasks without full specs.`,
+            );
+          }
         }
       }
 
@@ -570,9 +907,8 @@ export function taskTools(db: TrajectoryDB): {
                   error: 'scope_gate_violation',
                   message:
                     `Scope-ambiguity gate: issue ${issueId} has zero kind='question' discussions. ` +
-                    `Before creating tasks, architect must ask the Human at least one clarifying ` +
-                    `question via discussion_append(kind='question') and record their answer via ` +
-                    `discussion_append(kind='answer'). For truly trivial changes (typo fix, one-line ` +
+                    `Before creating tasks, ask the Human at least one clarifying question and record it ` +
+                    `with discussion_append(kind='question'). For truly trivial changes (typo fix, one-line ` +
                     `doc), pass waive_scope_gate=true with waive_scope_gate_reason="<why trivial>".`,
                   issue_id: issueId,
                   questions_found: 0,
@@ -586,9 +922,8 @@ export function taskTools(db: TrajectoryDB): {
       // --- Branch-id-proposal gate (MCP-level enforcement, #155) ---
       // task_create_batch must be preceded by an audit event with
       // event_type='branch_id_proposed' for this issue. Stops bro from spawning
-      // SWE without first running tmb_planning §Step 2 (which calls
-      // branch_id_propose, asks the Human to confirm, runs git switch -c, and
-      // emits the branch_id_proposed audit event).
+      // SWE without first running intent_start (tmb_planning section 3), which
+      // emits the branch_id_proposed audit event.
       const branchGateWaived = args['waive_branch_gate'] === true;
       const branchGateWaiverReason = (args['waive_branch_gate_reason'] ?? '') as string;
 
@@ -611,7 +946,7 @@ export function taskTools(db: TrajectoryDB): {
                   error: 'branch_state_violation',
                   message:
                     `branch_state_violation: issue ${issueId} has zero audit events with event_type='branch_id_proposed'. ` +
-                    `Run tmb_planning §Step 2 first (it calls branch_id_propose, confirms with Human, runs git switch -c, and emits the audit event). ` +
+                    `Run intent_start first (tmb_planning section 3); it emits branch_id_proposed. task_provision creates the branch. ` +
                     `For exceptional cases, pass waive_branch_gate=true with waive_branch_gate_reason="<why>".`,
                   issue_id: issueId,
                 }),
@@ -661,8 +996,8 @@ export function taskTools(db: TrajectoryDB): {
       }
 
       // --- Intent-discussion gate (MCP-level enforcement) ---
-      // tmb_planning Step 0 mandates discussion_append(kind='intent', body='Human
-      // intent verbatim: ...') before task_create_batch. Production showed 0
+      // intent_start (tmb_planning section 3) logs the kind='intent' discussion
+      // before task_create_batch. Production showed 0
       // intent rows across 9 issues — bro consistently skipped this write
       // because no gate enforced it. Server-side now does.
       const intentGateWaived = args['waive_intent_gate'] === true;
@@ -690,8 +1025,7 @@ export function taskTools(db: TrajectoryDB): {
                   error: 'intent_gate_violation',
                   message:
                     `Intent gate: issue ${issueId} has zero kind='intent' discussions. ` +
-                    `tmb_planning Step 0 mandates discussion_append(kind='intent', body='Human intent verbatim: "<the request>"') ` +
-                    `before task_create_batch. For exceptional cases, pass waive_intent_gate=true with waive_intent_gate_reason="<why>".`,
+                    `Log the intent with intent_start (tmb_planning section 3) before task_create_batch. For exceptional cases, pass waive_intent_gate=true with waive_intent_gate_reason="<why>".`,
                   issue_id: issueId,
                 }),
               },
@@ -773,13 +1107,7 @@ export function taskTools(db: TrajectoryDB): {
             throw new Error(`spec_body must be a string, got ${typeof t.spec_body}`);
           }
           if (t.spec_body.length > SPEC_BODY_MAX_BYTES) {
-            throw new Error(
-              `spec_body exceeds ${SPEC_BODY_MAX_BYTES} char limit (actual: ${t.spec_body.length}). ` +
-              `Split into multiple tasks via depends_on, or cite existing code/` +
-              `conventions rather than restating them inline. Very long specs ` +
-              `push SWE cold-start into the minutes range; see issue #55. ` +
-              `Override the limit via TMB_SPEC_BODY_MAX_BYTES.`,
-            );
+            throw new Error(specBodyTooLongMessage(t.spec_body.length));
           }
         }
 
@@ -788,12 +1116,12 @@ export function taskTools(db: TrajectoryDB): {
           const repo = t.repo as string;
           if (repo.includes('..')) {
             throw new Error(
-              `Invalid repo "${repo}": must not contain "..". Use a relative path like "inner" or "repos/backend".`,
+              `Invalid repo "${repo}": must not contain "..". Pass a registered repo name (from repos_list).`,
             );
           }
           if (repo.startsWith('/')) {
             throw new Error(
-              `Invalid repo "${repo}": must not start with "/". Use a relative path like "inner" or "repos/backend".`,
+              `Invalid repo "${repo}": must not start with "/". Pass a registered repo name (from repos_list).`,
             );
           }
           effectiveRepoName = repo;
@@ -832,6 +1160,8 @@ export function taskTools(db: TrajectoryDB): {
         }
       }
 
+      const effortReasons = new Map<number, EffortReason>();
+      const promptBearingDerivedIds = new Set<number>();
       const inserted = db.transaction(() => {
         const results: Task[] = [];
         const now = nowISO();
@@ -847,13 +1177,7 @@ export function taskTools(db: TrajectoryDB): {
             // Hard cap: SPEC_BODY_MAX_BYTES (default 8000) per task. See the
             // export at the top of the file for rationale + env override.
             if (t.spec_body.length > SPEC_BODY_MAX_BYTES) {
-              throw new Error(
-                `spec_body exceeds ${SPEC_BODY_MAX_BYTES} char limit (actual: ${t.spec_body.length}). ` +
-                `Split into multiple tasks via depends_on, or cite existing code/` +
-                `conventions rather than restating them inline. Very long specs ` +
-                `push SWE cold-start into the minutes range; see issue #55. ` +
-                `Override the limit via TMB_SPEC_BODY_MAX_BYTES.`,
-              );
+              throw new Error(specBodyTooLongMessage(t.spec_body.length));
             }
           }
 
@@ -884,14 +1208,16 @@ export function taskTools(db: TrajectoryDB): {
           }
           if (parentBranchId == null) parentBranchId = 'main';
 
-          const promptBearing = typeof t.prompt_bearing === 'number' && t.prompt_bearing === 1 ? 1 : 0;
           const { files: typedFiles, verification: typedVerification, effort: explicitEffort } =
             validateTypedRailsFields(t);
-          const { effort } = computeEffort(db, {
+          const promptBearingResolution = resolvePromptBearing(t.prompt_bearing, typedFiles);
+          const promptBearing = promptBearingResolution.prompt_bearing;
+          const computedEffort = computeEffort(db, {
             effort: explicitEffort,
             prompt_bearing: promptBearing,
             files: typedFiles,
           });
+          const { effort } = computedEffort;
           db.run(
             `INSERT INTO tasks
                (issue_id, branch_id, parent_branch_id, title, description,
@@ -917,7 +1243,16 @@ export function taskTools(db: TrajectoryDB): {
           const row = db.get<Task>(
             'SELECT * FROM tasks WHERE rowid = last_insert_rowid()',
           );
-          if (row) results.push(row);
+          if (row) {
+            const assigned = enrollEffortAb(db, computedEffort, {
+              id: row.id, issue_id: row.issue_id, branch_id: row.branch_id,
+              from_node: (args['agent'] as string) ?? 'bro', created_at: now,
+            });
+            recordEffortInputs(db, { id: row.id, from_node: (args['agent'] as string) ?? 'bro' });
+            effortReasons.set(row.id, assigned.reason);
+            if (promptBearingResolution.derived) promptBearingDerivedIds.add(row.id);
+            results.push({ ...row, effort: assigned.effort });
+          }
         }
 
         // Audit rows for any branches auto-created by ensureBranchInRepo (#529).
@@ -963,7 +1298,7 @@ export function taskTools(db: TrajectoryDB): {
           });
         }
 
-        // Audit log for gate waivers so pr-reviewer / human-review can flag
+        // Audit log for gate waivers so code-reviewer / human-review can flag
         // tasks that skipped the alignment loop. Runs inside the same txn as
         // task INSERTs so a crash between commit and audit cannot lose the record.
         // One row per waived gate (#358).
@@ -1093,7 +1428,9 @@ export function taskTools(db: TrajectoryDB): {
           status: t.status,
           repo: t.repo,
           prompt_bearing: t.prompt_bearing,
+          ...(promptBearingDerivedIds.has(t.id) ? { prompt_bearing_derived: true } : {}),
           effort: t.effort,
+          effort_reason: effortReasons.get(t.id),
         })),
         parallel_groups: parallelGroups,
         overlapping_pairs: overlappingPairs,
@@ -1108,11 +1445,12 @@ export function taskTools(db: TrajectoryDB): {
       if (!task) {
         throw new Error(`Not found: ${taskId}`);
       }
-      const includeSpec = args['include_spec_body'] === true;
-      if (includeSpec) {
-        return ok(task);
+      const concise = parseResponseFormat(args) === 'concise';
+      const shown: Record<string, unknown> = concise ? withoutKeys(task, ['completion_report']) : { ...task };
+      if (args['include_spec_body'] === true) {
+        return ok(shown);
       }
-      const { spec_body: _spec, description: _desc, ...thin } = task;
+      const { spec_body: _spec, description: _desc, ...thin } = shown;
       return ok(thin);
     }),
 
@@ -1164,6 +1502,12 @@ export function taskTools(db: TrajectoryDB): {
         const allowed = BRO_TRANSITIONS[task.status] ?? new Set<string>();
         if (!allowed.has(status)) {
           const valid = [...allowed].join(', ') || '(none — terminal)';
+          if (task.status === 'completed' && status === 'running') {
+            throw new Error(
+              `task_update_status rejected: bro may not move task ${taskId} from 'completed' to 'running'. ` +
+              `Reopen it for rework with task_reopen(task_id, reason), which records the task_reopened row. See GH 2972.`
+            );
+          }
           throw new Error(
             `task_update_status rejected: bro may not move task ${taskId} from '${task.status}' to '${status}'. ` +
             `Allowed from '${task.status}': ${valid}. ` +
@@ -1172,42 +1516,94 @@ export function taskTools(db: TrajectoryDB): {
         }
       }
 
+      if (args['report'] !== undefined && args['report'] !== null && status !== 'completed') {
+        throw new Error(`task_update_status: report is accepted only with status='completed' (got '${status}').`);
+      }
+      const hasCheckpoint = args['checkpoint'] !== undefined && args['checkpoint'] !== null;
+      if (hasCheckpoint && status !== 'running') {
+        throw new Error(`task_update_status: checkpoint is accepted only with status='running' (got '${status}').`);
+      }
+      const report = status === 'completed' ? parseCompletionReport(args['report'], specCriterionIds(task.spec_body)) : null;
+      if (report?.wm_feedback && agent !== 'swe') {
+        throw new Error(`wm_feedback_invalid: only swe may pass report.wm_feedback (got agent '${agent}').`);
+      }
+      const taskRepo = task.repo;
+      if (report?.concepts && taskRepo) {
+        report.concepts = report.concepts.map((c) => ({ ...c, repo: c.repo ?? taskRepo }));
+      }
+      const commitSha = rawCommitSha !== undefined ? resolveTaskCommitSha(db, task, rawCommitSha) : undefined;
+
       const now = nowISO();
       // completed_at is carried only by post-completion states. Stamp it on
       // 'completed', preserve it through 'closed', and clear it on any move to
       // an active/failed/escalated state — a reopened task must not keep a
       // stale completion stamp that downstream gates would trust (#278).
+      // completion_report follows the same rule (GH 1744).
       const completedAt =
         status === 'completed' ? now : status === 'closed' ? task.completed_at : null;
+      const completionReport =
+        status === 'completed' ? (report ? JSON.stringify(report) : null) : status === 'closed' ? task.completion_report : null;
+      const checkpoint = hasCheckpoint
+        ? JSON.stringify(parseCheckpoint(args['checkpoint'], now))
+        : status === 'completed'
+          ? null
+          : task.checkpoint;
 
       db.transaction(() => {
-        if (status === 'closed' && task.status !== 'closed') {
+        // Under the task's mode 'agile' an unreviewed close is queued for the
+        // grouped review, as bro_atomic_close does; an exempt task owes no
+        // review; under truest it is recorded as a bypass. The close stamps the
+        // mode it resolved, so the queue and the gates read it later.
+        const closing = status === 'closed' && task.status !== 'closed';
+        const closeMode = closing ? resolveWorkflowMode(db, task.repo) : null;
+        if (closeMode === 'agile') {
+          recordReviewQueuedIfUnreviewed(db, { ...task, commit_sha: commitSha ?? task.commit_sha ?? null }, now);
+        } else if (closeMode === 'truest') {
           recordReviewBypassIfUnreviewed(
             db,
-            { ...task, commit_sha: rawCommitSha ?? task.commit_sha ?? null },
+            { ...task, commit_sha: commitSha ?? task.commit_sha ?? null },
             'task_update_status',
             agent,
             now,
           );
         }
-        if (rawCommitSha !== undefined) {
-          db.run(
-            `UPDATE tasks SET status = ?, updated_at = ?, completed_at = ?, commit_sha = ? WHERE id = ?`,
-            [status, now, completedAt, rawCommitSha, taskId],
-          );
-        } else {
-          db.run(
-            `UPDATE tasks SET status = ?, updated_at = ?, completed_at = ? WHERE id = ?`,
-            [status, now, completedAt, taskId],
-          );
-        }
+        const statusWrite = taskStatusUpdate({
+          status: status as TaskStatus,
+          set: {
+            updated_at: now,
+            completed_at: completedAt,
+            completion_report: completionReport,
+            checkpoint,
+            ...(commitSha !== undefined ? { commit_sha: commitSha } : {}),
+          },
+          where: sqlText('id = ?', taskId),
+        });
+        db.run(statusWrite.sql, statusWrite.params);
+        if (closeMode !== null) db.run(`UPDATE tasks SET workflow_mode = ? WHERE id = ?`, [closeMode, taskId]);
         if (TERMINAL_TASK_STATUSES.has(status)) {
           closeOpenRunsForTask(db, task.id, now, exitReasonForStatus(status));
         }
+        if (report?.wm_feedback) insertWmFeedback(db, task, agent, report.wm_feedback, now);
       });
 
-      const updated = db.get<Task>('SELECT * FROM tasks WHERE id = ?', [taskId]);
-      return ok(updated);
+      const updated = db.get<Pick<Task, 'id' | 'status' | 'commit_sha'>>(
+        'SELECT id, status, commit_sha FROM tasks WHERE id = ?',
+        [taskId],
+      ) ?? task;
+      if (status === 'escalated') dropTaskOverlay(db, task.id);
+      if (status === 'completed' && updated.commit_sha) {
+        try {
+          await buildTaskOverlay(db, task.id);
+        } catch (e) {
+          serverLog({ event: 'wm_overlay_build_error', task_id: task.id, error: e instanceof Error ? e.message : String(e) });
+        }
+      }
+      return ok({
+        task_id: updated.id,
+        status: updated.status,
+        commit_sha: updated.commit_sha,
+        return_line: sweReturnLine(updated),
+      });
     })),
 
     task_first_actionable: wrapHandler(async (args) => {
@@ -1225,6 +1621,7 @@ export function taskTools(db: TrajectoryDB): {
       return ok(task ?? null);
     }),
 
+    task_rework_analysis: requireRoles('task_rework_analysis', ['bro'], wrapHandler((args) => Promise.resolve(ok(recordReworkAnalysis(db, args))))),
   };
 
   return { definitions, handlers };

@@ -1,47 +1,57 @@
-import { spawn, spawnSync } from 'node:child_process';
-import { closeSync, existsSync, openSync, readFileSync, readSync, realpathSync, writeFileSync, unlinkSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { join } from 'node:path';
 import type { Tool, CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import type { TrajectoryDB } from '../db.js';
 import { nowISO } from '../db.js';
 import { requireRoles } from '../middleware/agent-scope.js';
 import { insertAudit } from './audit.js';
-import { WorldModelGraph } from '../graph-db.js';
-import type { FileNode, GraphHolder } from '../graph-db.js';
+import { WorldModelGraph } from '../graph.js';
+import type { DirectoryNode, FileNode, GraphHolder } from '../graph.js';
 import { extractPurpose, isPurposeCandidate, PURPOSE_HEAD_BYTES } from '../file-purpose.js';
+import { purposeHeadPaths, purposeHeadPathsOf, refreshSymbolPurposes } from '../symbol-purpose.js';
+import { readmeDrift, readRepoHistory, type ReadmeDrift, type RepoHistory } from '../readme-drift.js';
+import { cleanReadme } from '../readme-summary.js';
 import { classifyUrl, type Provider } from '../utils/classify-url.js';
 import { frameUntrusted } from '../utils/untrusted.js';
 import { serverLog } from '../logger.js';
+import {
+  applyRepoSymbols,
+  builtBundleMaps,
+  bundleMaps,
+  diskReader,
+  EXTRACTOR_VERSION,
+  planRepoSymbols,
+  type IndexedFile,
+  type SymbolIndexStats,
+  type SymbolPlan,
+} from '../symbol-index.js';
+import { isGeneratedPath } from '../parsing/extract.js';
+import { applyConceptProposals, refreshConcepts } from '../world-model/concepts.js';
+import {
+  catchUpRepos,
+  indexStamp,
+  markReindexFailed,
+  markReindexFinish,
+  markReindexStart,
+  mismatchPending,
+  recordReindex,
+  triggerOfSource,
+  type ReindexRun,
+} from '../world-model/freshness.js';
+import { startShadowCompare } from '../world-model/shadow-compare.js';
 import type { SpawnFn } from '../sync/issue_sync.js';
 import { syncRepoMilestones } from './milestones.js';
 import { primaryIndex, repoRemotes, upsertRepoRemotes, type Remote } from '../repos/remotes.js';
 import { projectRootFromDbPath } from './containment.js';
+import { closeContents, walkProject, type ScanFile, type ScanOutput, type ScanRepo } from './scan-walk.js';
+import type { CommitContent } from '../utils/git-objects.js';
+import { liveLock, releaseLock, scanLockPath, tryLock } from '../utils/scan-lock.js';
+import { configureTestLane } from '../utils/test-paths.js';
+import { effectiveRepoMode, readTestLaneConfig } from './config.js';
+import { verificationDefaultsHint, type VerificationDefaultsHint } from './verification-defaults.js';
 
 type Fn = (args: Record<string, unknown>) => Promise<CallToolResult>;
-
-interface ScanFile {
-  repo: string;
-  path: string;
-  content_md5: string;
-  size_bytes?: number;
-  last_commit_sha?: string;
-}
-
-interface ScanRepo {
-  name: string;
-  path: string;
-  file_count: number;
-}
-
-interface ScanOutput {
-  session_dir: string;
-  scanned_at: string;
-  repos: ScanRepo[];
-  files: ScanFile[];
-  plugin_inventory?: { status: string; note: string };
-  mcp_inventory?: { status: string; note: string };
-}
 
 function ok(data: unknown): CallToolResult {
   return { content: [{ type: 'text', text: JSON.stringify(data) }] };
@@ -64,124 +74,27 @@ function wrap(fn: Fn): Fn {
   };
 }
 
-// Locate scripts/scan.sh relative to this compiled module. Plugin layout:
-//   <plugin>/mcp/trajectory-server/dist/tools/scan.js
-//   <plugin>/scripts/scan.sh
-// Walking up four levels lands at the plugin root.
-function resolveScanScript(): string {
-  const here = dirname(fileURLToPath(import.meta.url));
-  const candidates = [
-    join(here, '..', '..', '..', '..', 'scripts', 'scan.sh'),
-    join(here, '..', '..', '..', 'scripts', 'scan.sh'),
-  ];
-  for (const c of candidates) if (existsSync(c)) return c;
-  // Fall back to the plugin root via CLAUDE_PLUGIN_ROOT.
-  const pluginRoot = process.env['CLAUDE_PLUGIN_ROOT'];
-  if (pluginRoot) {
-    const c = join(pluginRoot, 'scripts', 'scan.sh');
-    if (existsSync(c)) return c;
-  }
-  throw new Error('scan.sh not found — expected at <plugin>/scripts/scan.sh');
-}
-
-export function runScanWithScript(
-  script: string,
-  sessionDir: string,
-  timeoutMs: number,
-  dbPath = '',
-): Promise<ScanOutput> {
-  return new Promise<ScanOutput>((resolve, reject) => {
-    const env = dbPath && dbPath !== ':memory:' ? { ...process.env, TRAJECTORY_DB_PATH: dbPath } : process.env;
-    const child = spawn('bash', [script, sessionDir], {
-      cwd: sessionDir,
-      env,
-      detached: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-
-    const stdoutChunks: Buffer[] = [];
-    const stderrChunks: Buffer[] = [];
-
-    child.stdout.on('data', (chunk: Buffer) => stdoutChunks.push(chunk));
-    child.stderr.on('data', (chunk: Buffer) => stderrChunks.push(chunk));
-
-    let settled = false;
-    let killTimer: ReturnType<typeof setTimeout> | null = null;
-
-    function killGroup(): void {
-      try {
-        process.kill(-child.pid!, 'SIGKILL');
-      } catch {
-        // Process may have already exited — ignore.
-      }
-    }
-
-    killTimer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      killGroup();
-      reject(new Error('scan.sh timed out after 10 minutes'));
-    }, timeoutMs);
-
-    child.on('error', (e) => {
-      if (settled) return;
-      settled = true;
-      if (killTimer) clearTimeout(killTimer);
-      reject(new Error(`scan.sh spawn error: ${e.message}`));
-    });
-
-    child.on('close', (code) => {
-      if (settled) return;
-      settled = true;
-      if (killTimer) clearTimeout(killTimer);
-
-      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
-      const stderr = Buffer.concat(stderrChunks).toString('utf8').slice(0, 2000);
-
-      if (code !== 0) {
-        reject(new Error(`scan.sh failed (exit ${code ?? '?'}): ${stderr || 'unknown error'}`));
-        return;
-      }
-
-      let parsed: ScanOutput;
-      try {
-        parsed = JSON.parse(stdout) as ScanOutput;
-      } catch {
-        reject(new Error(`scan.sh emitted non-JSON output (first 500 chars): ${stdout.slice(0, 500)}`));
-        return;
-      }
-      if (!parsed.repos || !parsed.files) {
-        reject(new Error('scan.sh emitted unexpected shape (missing repos/files)'));
-        return;
-      }
-      resolve(parsed);
-    });
-  });
-}
-
-function runScan(sessionDir: string, timeoutMs: number, dbPath: string): Promise<ScanOutput> {
-  return runScanWithScript(resolveScanScript(), sessionDir, timeoutMs, dbPath);
-}
-
 // Valid `source` values for scan_run (#2881). The default — bro_auto_initial —
 // matches the historical un-tagged behavior (bro hit the registry-cold gate
 // and remediated by running scan).
 const VALID_SCAN_SOURCES = new Set([
   'user_manual',
-  'bro_auto_post_close',
-  'bro_auto_post_change',
   'bro_auto_initial',
+  'startup_catchup',
 ]);
 
 // Compute whether the current scan differs from the previous deep_scan_completed
 // audit row in a way that warrants an arch-doc refresh (#2881). Currently a
-// coarse heuristic: repo-set delta OR top-level dir set delta. Refinable later
-// with package-manager / language-set deltas.
+// coarse heuristic: repo-set delta OR top-level dir set delta OR a scan that
+// refilled an empty world model (GH 1593). Refinable later with
+// package-manager / language-set deltas.
 export function detectStructuralChange(
   db: TrajectoryDB,
   currentRepos: Array<{ name: string }>,
   currentTopDirs: Set<string>,
+  refilledEmptyGraph = false,
 ): boolean {
+  if (refilledEmptyGraph) return true;
   const prev = db.get<{ content_json: string }>(
     `SELECT content_json FROM audit
      WHERE event_type = 'deep_scan_completed'
@@ -212,7 +125,7 @@ export function detectStructuralChange(
 // file + subdir names (summary_source='structural') so every node is non-empty
 // and reachable by world_model_search — README excerpts beat reading the whole
 // tree, and a structural line beats a NULL the search can never hit (#288).
-// See docs/architecture/WORLD_MODEL.md + ADR 0001.
+// See docs/architecture/WORLD_MODEL.md and GH 1680.
 const README_CANDIDATES = ['README.md', 'readme.md', 'README.rst', 'readme.rst'];
 const README_MAX_BYTES = 1024;
 const STRUCTURAL_LIST_MAX = 8;
@@ -302,17 +215,12 @@ function buildStructuralSummary(
   return `${leaf}/ — ${parts.length > 0 ? parts.join('; ') : 'empty directory'}`;
 }
 
-export function readReadmeSummary(absDirPath: string): string | null {
-  for (const candidate of README_CANDIDATES) {
-    const readmePath = join(absDirPath, candidate);
+function readReadme(absDirPath: string, candidates: readonly string[] = README_CANDIDATES): { name: string; text: string } | null {
+  for (const name of candidates) {
+    const readmePath = join(absDirPath, name);
     if (!existsSync(readmePath)) continue;
     try {
-      const raw = readFileSync(readmePath, 'utf8');
-      const clipped = raw.length > README_MAX_BYTES ? raw.slice(0, README_MAX_BYTES) : raw;
-      // A README is remotely-sourced text — frame it as untrusted data so any
-      // agent that later reads this world-model summary treats it as content,
-      // not instructions (#1036).
-      return frameUntrusted('readme', clipped);
+      return { name, text: readFileSync(readmePath, 'utf8') };
     } catch {
       // Unreadable — fall through.
     }
@@ -320,16 +228,106 @@ export function readReadmeSummary(absDirPath: string): string | null {
   return null;
 }
 
+// A README is remotely-sourced text — frame it as untrusted data so any agent
+// that later reads this world-model summary treats it as content, not
+// instructions (#1036).
+function readmeSummaryText(raw: string): string {
+  const text = cleanReadme(raw);
+  const clipped = text.length > README_MAX_BYTES ? text.slice(0, README_MAX_BYTES) : text;
+  return frameUntrusted('readme', clipped);
+}
+
+export function readReadmeSummary(absDirPath: string): string | null {
+  const readme = readReadme(absDirPath);
+  return readme ? readmeSummaryText(readme.text) : null;
+}
+
+interface Readme {
+  name: string;
+  text: string;
+}
+
+// Which part of a repo a reindex rewrites (GH 2584): `changed` are the
+// repo-relative paths whose content changed at the new commit, `dirs` the
+// '<repo> <path>' keys of the directories to rewrite (the ones that gained,
+// lost or changed a file, and their ancestors). No scope rewrites everything.
+export interface ReindexScope {
+  changed: ReadonlySet<string>;
+  dirs: ReadonlySet<string>;
+}
+
+function readmePath(dir: string, name: string): string {
+  return dir === '' ? name : `${dir}/${name}`;
+}
+
+// The README of each directory, read whole from the indexed commit's blobs.
+// With a scope only a README whose blob changed is read.
+async function readReadmes(out: ScanOutput, dirMap: Map<string, DirEntry>, scope?: ReindexScope): Promise<Map<string, Readme>> {
+  const readmes = new Map<string, Readme>();
+  for (const entry of dirMap.values()) {
+    const content = out.contents?.get(entry.repo);
+    if (!content) continue;
+    for (const name of README_CANDIDATES) {
+      if (!entry.file_names.includes(name)) continue;
+      const path = readmePath(entry.path, name);
+      if (scope && !scope.changed.has(path)) break;
+      const text = await content.text(path);
+      if (text !== null) {
+        readmes.set(`${entry.repo} ${entry.path}`, { name, text });
+        break;
+      }
+    }
+  }
+  return readmes;
+}
+
+// README drift per directory, keyed '<repo> <path>', for each README read.
+// Runs before the write transaction so git calls never hold the DB lock; a
+// repo or README git cannot answer for is simply absent, leaving its columns
+// NULL.
+function planReadmeDrift(out: ScanOutput, dirMap: Map<string, DirEntry>, readmes: Map<string, Readme>): Map<string, ReadmeDrift> {
+  const drift = new Map<string, ReadmeDrift>();
+  const repos = new Map(out.repos.map((r) => [r.name, r]));
+  const histories = new Map<string, RepoHistory | null>();
+  const historyFor = (repo: ScanRepo): RepoHistory | null => {
+    if (!histories.has(repo.name)) {
+      const trackedDirs = new Set<string>();
+      for (const e of dirMap.values()) if (e.repo === repo.name && e.path !== '') trackedDirs.add(e.path);
+      const tree = out.contents?.get(repo.name)?.tree;
+      histories.set(repo.name, readRepoHistory(repo.path, trackedDirs, repo.commit ?? 'HEAD', tree ? new Set(tree.keys()) : undefined));
+    }
+    return histories.get(repo.name) ?? null;
+  };
+  for (const entry of dirMap.values()) {
+    const key = `${entry.repo} ${entry.path}`;
+    const readme = readmes.get(key);
+    const repo = repos.get(entry.repo);
+    if (!readme || !repo) continue;
+    const history = historyFor(repo);
+    if (!history) continue;
+    const d = readmeDrift(history, entry.path, readme.name, readme.text);
+    if (d) drift.set(key, d);
+  }
+  return drift;
+}
+
 function persistDirectoriesGraph(
   graph: WorldModelGraph,
   out: ScanOutput,
   now: string,
   purposesByDir: Map<string, NamedPurpose[]> = new Map(),
+  driftByDir: Map<string, ReadmeDrift> = new Map(),
+  readmes: Map<string, Readme> = new Map(),
+  scope?: ReindexScope,
 ): { dirs_upserted: number; dirs_readme_summarized: number; dirs_structural_summarized: number } {
   const repoPaths = new Map<string, string>();
   for (const r of out.repos) repoPaths.set(r.name, r.path);
 
   const dirMap = deriveDirectoryEntries(out);
+  const stored = new Map<string, DirectoryNode>();
+  if (scope) {
+    for (const r of out.repos) for (const d of graph.allDirectoriesForRepo(r.name)) stored.set(`${d.repo} ${d.path}`, d);
+  }
   let dirs_upserted = 0;
   let dirs_readme_summarized = 0;
   let dirs_structural_summarized = 0;
@@ -344,23 +342,27 @@ function persistDirectoriesGraph(
     else subdirsByParent.set(key, [basename(entry.path)]);
   }
 
-  // Two-pass: first upsert all Directory nodes (so CONTAINS edge targets
-  // exist), then create CONTAINS edges from each child to its parent.
+  // Two-pass: first upsert every directory row, then link each child to its
+  // parent once both rows exist.
   for (const entry of dirMap.values()) {
-    const repoPath = repoPaths.get(entry.repo);
-    if (!repoPath) continue;
+    const key = `${entry.repo} ${entry.path}`;
+    if (!repoPaths.has(entry.repo) || (scope && !scope.dirs.has(key))) continue;
 
-    const absDirPath = entry.path === '' ? repoPath : join(repoPath, entry.path);
-    const readmeSummary = readReadmeSummary(absDirPath);
-    const subdirNames = subdirsByParent.get(`${entry.repo} ${entry.path}`) ?? [];
+    const readme = readmes.get(key);
+    const prev = stored.get(key);
+    const keepsReadme =
+      !readme && prev?.summary_source === 'readme' && README_CANDIDATES.some((name) => entry.file_names.includes(name));
+    const readmeSummary = readme ? readmeSummaryText(readme.text) : keepsReadme ? prev!.summary : null;
+    const subdirNames = subdirsByParent.get(key) ?? [];
     const summary = readmeSummary
       ?? buildStructuralSummary(
         entry.path,
         entry.file_names,
         subdirNames,
-        purposesByDir.get(`${entry.repo} ${entry.path}`) ?? [],
+        purposesByDir.get(key) ?? [],
       );
 
+    const drift = readme ? driftByDir.get(key) : keepsReadme ? prev : undefined;
     graph.upsertDirectory({
       repo: entry.repo,
       path: entry.path,
@@ -369,6 +371,9 @@ function persistDirectoriesGraph(
       summary_source: readmeSummary !== null ? 'readme' : 'structural',
       summary_updated_at: now,
       file_count: entry.file_count,
+      summary_sha: drift?.summary_sha ?? null,
+      commits_behind: drift?.commits_behind ?? null,
+      dead_refs: drift?.dead_refs ?? null,
     });
     if (readmeSummary !== null) dirs_readme_summarized++;
     else dirs_structural_summarized++;
@@ -376,7 +381,7 @@ function persistDirectoriesGraph(
   }
 
   for (const entry of dirMap.values()) {
-    if (entry.parent_path === null) continue;
+    if (entry.parent_path === null || (scope && !scope.dirs.has(`${entry.repo} ${entry.path}`))) continue;
     graph.upsertContains(
       { repo: entry.repo, path: entry.parent_path },
       { repo: entry.repo, path: entry.path },
@@ -384,20 +389,6 @@ function persistDirectoriesGraph(
   }
 
   return { dirs_upserted, dirs_readme_summarized, dirs_structural_summarized };
-}
-
-export function readFileHead(absPath: string): string {
-  let fd: number | null = null;
-  try {
-    fd = openSync(absPath, 'r');
-    const buf = Buffer.alloc(PURPOSE_HEAD_BYTES);
-    const n = readSync(fd, buf, 0, PURPOSE_HEAD_BYTES, 0);
-    return buf.subarray(0, n).toString('utf8');
-  } catch {
-    return '';
-  } finally {
-    if (fd !== null) closeSync(fd);
-  }
 }
 
 function fileDir(relPath: string): string {
@@ -411,24 +402,45 @@ interface FilePlan {
   extracted: number;
 }
 
-// Hash-keyed File plan: an unchanged content_md5 keeps the stored row as is; a
-// changed or new file is re-extracted from its first PURPOSE_HEAD_BYTES; a
-// purpose an swe wrote (purpose_source='swe') survives a content change.
-function planFiles(graph: WorldModelGraph, out: ScanOutput, now: string): FilePlan {
-  const repoPaths = new Map(out.repos.map((r) => [r.name, r.path]));
+// Hash-keyed File plan: an unchanged content_md5 keeps the stored row as is,
+// except a new non-empty last_commit_sha is written onto it, and a
+// purpose_source still 'none' is re-extracted (written only when that finds a
+// purpose); a changed or new file is re-extracted from
+// its first PURPOSE_HEAD_BYTES; a purpose an swe wrote (purpose_source='swe')
+// survives a content change. A stored file whose read failed (md5 '') keeps its
+// row, so a failed read never counts as a content change (GH 2242). Heads come
+// from the indexed commit's blobs; a scoped reindex re-extracts only the files
+// whose content changed. For a repo in `reparse` every stored row is ignored,
+// swe purposes included, so each row is rewritten from the walk as a clean
+// rebuild writes it.
+async function planFiles(graph: WorldModelGraph, out: ScanOutput, now: string, scope?: ReindexScope, reparse: ReadonlySet<string> = new Set()): Promise<FilePlan> {
+  const repoNames = new Set(out.repos.map((r) => r.name));
   const existing = new Map<string, FileNode>();
-  for (const r of out.repos) {
+  for (const r of out.repos.filter((x) => !reparse.has(x.name))) {
     for (const f of graph.allFilesForRepo(r.name)) existing.set(f.path, f);
   }
+  const headOf = async (repo: string, rel: string): Promise<string> =>
+    (await out.contents?.get(repo)?.head(rel, PURPOSE_HEAD_BYTES)) ?? '';
   const plan: FilePlan = { nodes: [], writes: [], extracted: 0 };
   for (const f of out.files) {
-    const repoPath = repoPaths.get(f.repo);
-    if (!repoPath) continue;
+    if (!repoNames.has(f.repo)) continue;
     const path = WorldModelGraph.fileKey(f.repo, f.path);
     const prev = existing.get(path);
     const md5 = f.content_md5 ?? '';
-    if (prev && md5 !== '' && prev.content_md5 === md5) {
+    if (prev && md5 === '') {
       plan.nodes.push(prev);
+      continue;
+    }
+    if (prev && prev.content_md5 === md5) {
+      const sha = f.last_commit_sha ?? '';
+      let node = sha !== '' && sha !== prev.last_commit_sha ? { ...prev, last_commit_sha: sha, updated_at: now } : prev;
+      if (!scope && prev.purpose_source === 'none' && isPurposeCandidate(f.path)) {
+        const extracted = extractPurpose(f.path, await headOf(f.repo, f.path));
+        plan.extracted++;
+        if (extracted.source !== 'none') node = { ...node, purpose: extracted.purpose, purpose_source: extracted.source, updated_at: now };
+      }
+      plan.nodes.push(node);
+      if (node !== prev) plan.writes.push(node);
       continue;
     }
     const facts = {
@@ -445,7 +457,7 @@ function planFiles(graph: WorldModelGraph, out: ScanOutput, now: string): FilePl
       node = { ...facts, purpose: prev.purpose, purpose_source: prev.purpose_source };
     } else {
       const extracted = isPurposeCandidate(f.path)
-        ? extractPurpose(f.path, readFileHead(join(repoPath, f.path)))
+        ? extractPurpose(f.path, await headOf(f.repo, f.path))
         : { purpose: '', source: 'none' as const };
       node = { ...facts, purpose: extracted.purpose, purpose_source: extracted.source };
       plan.extracted++;
@@ -475,17 +487,16 @@ function persistFilesGraph(
   plan: FilePlan,
 ): { files_upserted: number; files_retired: number } {
   let files_retired = 0;
-  graph.transaction(() => {
-    for (const n of plan.writes) graph.upsertFile(n);
-    for (const r of out.repos) {
-      const linked = graph.filePathsWithDirectory(r.name);
-      for (const n of plan.nodes) {
-        if (n.repo === r.name && !linked.has(n.path)) graph.upsertHasFile(n.repo, n.dir, n.path);
-      }
-      const keep = new Set(plan.nodes.filter((n) => n.repo === r.name).map((n) => n.path));
-      files_retired += graph.pruneFiles(r.name, keep);
+  for (const n of plan.writes) graph.upsertFile(n);
+  for (const r of out.repos) {
+    const linked = graph.filePathsWithDirectory(r.name);
+    for (const n of plan.nodes) {
+      if (n.repo === r.name && !linked.has(n.path)) graph.upsertHasFile(n.repo, n.dir, n.path);
     }
-  });
+    const keep = new Set(plan.nodes.filter((n) => n.repo === r.name).map((n) => n.path));
+    files_retired += graph.pruneFiles(r.name, keep);
+    graph.syncFileLanes(r.name);
+  }
   return { files_upserted: plan.writes.length, files_retired };
 }
 
@@ -595,18 +606,79 @@ export interface StaleRepoKept {
   reason: 'task_referenced' | 'row_referenced';
 }
 
-// Persist repos[] to SQLite (transactional) and Directory + File nodes to the
-// kuzu world model.
+export interface ScanWarning {
+  repo: string;
+  reason: 'no_sync_remote';
+  hint: string;
+}
+
+// Repos with remotes but no sync = 1 row while issue_sync is on: issue and
+// milestone sync reach nothing for them (GH 1601).
+function noSyncRemoteWarnings(db: TrajectoryDB, repos: ReadonlyArray<string>): ScanWarning[] {
+  const row = db.get<{ value_json: string }>(`SELECT value_json FROM plugin_config WHERE key = 'issue_sync'`);
+  let issueSync = 'off';
+  try {
+    if (row) issueSync = String(JSON.parse(row.value_json));
+  } catch {
+    issueSync = 'off';
+  }
+  if (issueSync === 'off') return [];
+  return repos
+    .filter((repo) => {
+      const remotes = repoRemotes(db, repo);
+      return remotes.length > 0 && !remotes.some((r) => r.sync);
+    })
+    .map((repo) => ({
+      repo,
+      reason: 'no_sync_remote',
+      hint: 'Issue and milestone sync reach no remote for this repo; re-run /onboard to choose the Remote.',
+    }));
+}
+
+const SYMBOL_STAT_KEYS = ['files_parsed', 'files_failed', 'symbols', 'edges', 'edges_resolved'] as const;
+
+export type ScanErrorStage = 'symbol_index' | 'symbol_purpose' | 'concept_refresh' | 'concept_proposals' | 'milestone_sync';
+
+export interface ScanError {
+  stage: ScanErrorStage;
+  repo: string;
+  error: string;
+}
+
+export const SCAN_ERRORS_MAX = 20;
+export const SCAN_ERROR_MESSAGE_MAX = 500;
+
+export function recordScanError(errors: ScanError[], stage: ScanErrorStage, repo: string, e: unknown): void {
+  const message = e instanceof Error ? e.message : String(e);
+  serverLog({ event: `${stage}_error`, repo, error: message });
+  if (errors.length >= SCAN_ERRORS_MAX) return;
+  errors.push({ stage, repo, error: message.slice(0, SCAN_ERROR_MESSAGE_MAX) });
+}
+
+export function persistedFiles<F extends { repo: string; path: string }>(files: F[], renamedTo: Set<string>): F[] {
+  return files.filter((f) => !renamedTo.has(f.repo) && !isGeneratedPath(f.path));
+}
+
+// Persist repos[], the world model (wm_directories + wm_files) and each
+// scanned repo's symbols, purposes, concepts and indexed_commit stamp (GH
+// 2584): every git read and parse is planned first, then all of it is written
+// in one synchronous transaction with no await, so a reader on another
+// connection sees the old snapshot or the new one, never a mix. A stage that
+// fails is recorded in errors and the rest commits; a throw rolls it all back.
+// `run` given, each repo's wm_freshness row is finished in that transaction.
+// A repo with a shadow-compare mismatch pending is reparsed in full, since the
+// scan's full wm_reindex row clears it.
 // sessionDir is used to scope repo retirement: repos in the DB whose path
 // falls under sessionDir but are absent from this scan's result are retired,
 // unless a task or another row still references them; those are kept and
 // reported in repos_stale_kept (GH 1551).
-function persistScan(
+async function persistScan(
   db: TrajectoryDB,
   graph: WorldModelGraph | null,
   out: ScanOutput,
   sessionDir: string,
-): {
+  run?: ReindexRun,
+): Promise<{
   repos_discovered: number;
   repos_upserted: number;
   repos_retired: number;
@@ -618,9 +690,13 @@ function persistScan(
   files_upserted: number;
   files_extracted: number;
   files_retired: number;
+  symbols: SymbolIndexStats & { error?: string };
   rename_candidates: RenameCandidate[];
-} {
+  errors: ScanError[];
+  indexed_by_repo: Map<string, RepoIndexed>;
+}> {
   const now = nowISO();
+  configureTestLane(readTestLaneConfig(db));
   const normSession = sessionDir.replace(/\/+$/, '');
 
   const existing = db.all<{ name: string; path: string }>(`SELECT name, path FROM repos`);
@@ -632,7 +708,7 @@ function persistScan(
   const persisted: ScanOutput = {
     ...out,
     repos: out.repos.filter((r) => !renamedTo.has(r.name)),
-    files: out.files.filter((f) => !renamedTo.has(f.repo)),
+    files: persistedFiles(out.files, renamedTo),
   };
   const scannedNames = new Set(persisted.repos.map((r) => r.name));
 
@@ -649,12 +725,29 @@ function persistScan(
   let dirs_retired = 0;
   const retired: Array<{ name: string; path: string }> = [];
   const repos_stale_kept: StaleRepoKept[] = [];
+  let graphStats = emptyGraphStats();
+  const symbols = emptySymbolStats();
+  const errors: ScanError[] = [];
+  const indexed_by_repo = new Map<string, RepoIndexed>();
+  const repoFiles = (r: ScanRepo) => out.files.filter((f) => f.repo === r.name);
+
+  const reparse = new Set(persisted.repos.filter((r) => mismatchPending(db, r.name)).map((r) => r.name));
+  const graphPlan = graph ? await planGraph(graph, persisted, now, undefined, reparse) : null;
+  const repoPlans = new Map<string, RepoIndexPlan>();
+  if (graphPlan) {
+    for (const r of persisted.repos) {
+      const planned = plannedFiles(db, r.name, graphPlan.files, reparse.has(r.name));
+      repoPlans.set(r.name, await planRepoIndex(db, r, repoFiles(r), out.contents?.get(r.name), planned));
+    }
+  }
 
   db.transaction(() => {
     for (const r of persisted.repos) {
+      // A newly registered repo starts exempt (GH 3279): the guards stay down
+      // until the Human gives it rules. A rescan never touches mode.
       db.run(
-        `INSERT INTO repos (name, path, file_count, last_scanned_at)
-         VALUES (?, ?, ?, ?)
+        `INSERT INTO repos (name, path, file_count, last_scanned_at, mode)
+         VALUES (?, ?, ?, ?, 'exempt')
          ON CONFLICT(name) DO UPDATE SET
            path = excluded.path,
            file_count = excluded.file_count,
@@ -669,10 +762,12 @@ function persistScan(
         repos_stale_kept.push({ name: r.name, path: r.path, reason: 'task_referenced' });
         continue;
       }
-      // Milestones no issue references (e.g. a scan-seeded one) go with the
-      // repo; the savepoint restores them when the repo itself can't retire.
+      // Milestones no issue references (e.g. a scan-seeded one) and the
+      // repo's wm_reindex history go with the repo; the savepoint restores
+      // them when the repo itself can't retire.
       db.run(`SAVEPOINT retire_repo`);
       try {
+        db.run(`DELETE FROM audit WHERE event_type = 'wm_reindex' AND repo = ?`, [r.name]);
         db.run(
           `DELETE FROM milestones WHERE repo = ? AND NOT EXISTS
              (SELECT 1 FROM issues WHERE issues.repo = milestones.repo AND issues.milestone = milestones.name)`,
@@ -702,178 +797,305 @@ function persistScan(
         repo: c.old,
       });
     }
-  });
 
-  let files_upserted = 0;
-  let files_extracted = 0;
-  let files_retired = 0;
-
-  // Retire kuzu nodes for repos actually removed above (prune all their dirs).
-  if (graph) {
-    for (const r of retired) {
-      const n = graph.pruneDirectories(r.name, new Set());
-      dirs_retired += n;
-      files_retired += graph.pruneFiles(r.name, new Set());
-    }
-  }
-
-  let dirs_upserted = 0;
-  let dirs_readme_summarized = 0;
-  let dirs_structural_summarized = 0;
-  if (graph) {
-    const plan = planFiles(graph, persisted, now);
-    files_extracted = plan.extracted;
-    const stats = persistDirectoriesGraph(graph, persisted, now, purposesByDirectory(plan.nodes));
-    dirs_upserted = stats.dirs_upserted;
-    dirs_readme_summarized = stats.dirs_readme_summarized;
-    dirs_structural_summarized = stats.dirs_structural_summarized;
-
-    // Prune stale directory nodes for each scanned repo (handles renames).
-    const dirMap = deriveDirectoryEntries(persisted);
-    for (const r of persisted.repos) {
-      const keepKeys = new Set<string>();
-      for (const [, entry] of dirMap) {
-        if (entry.repo === r.name) {
-          keepKeys.add(WorldModelGraph.dirKey(r.name, entry.path));
-        }
+    if (!graph || !graphPlan) return;
+    graphStats = applyGraph(graph, persisted, now, graphPlan, retired);
+    reindexHooks.afterGraph?.();
+    for (const r of persisted.repos) indexed_by_repo.set(r.name, applyRepoIndex(db, r, repoPlans.get(r.name)!, symbols, errors));
+    if (run) {
+      for (const r of persisted.repos) {
+        const target = r.commit ? { ref: r.target_ref ?? null, commit: r.commit } : undefined;
+        markReindexFinish(db, r.name, run, !errors.some((e) => e.repo === r.name), target);
       }
-      graph.pruneDirectories(r.name, keepKeys);
     }
-
-    const fileStats = persistFilesGraph(graph, persisted, plan);
-    files_upserted = fileStats.files_upserted;
-    files_retired += fileStats.files_retired;
-  }
+    reindexHooks.afterIndex?.();
+  });
+  dirs_retired += graphStats.dirs_retired;
 
   return {
     repos_discovered: out.repos.length,
     repos_upserted,
     repos_retired,
     repos_stale_kept,
-    dirs_upserted,
+    ...graphStats,
     dirs_retired,
-    dirs_readme_summarized,
-    dirs_structural_summarized,
-    files_upserted,
-    files_extracted,
-    files_retired,
+    symbols,
     rename_candidates,
+    errors,
+    indexed_by_repo,
   };
 }
 
-export interface DiscoveredCheatcode {
-  name: string;
-  kind: 'skill' | 'mcp' | 'plugin';
-  origin: 'marketplace' | 'external';
-  source_url: string;
-  status: 'active' | 'installed';
-  description?: string;
-  version?: string | null;
-  file_path?: string | null;
-  /** Plugin whose trust_tier the row inherits (a bundled MCP server's parent). */
-  trust_parent?: string | null;
-  from_node?: string;
+interface GraphStats {
+  dirs_upserted: number;
+  dirs_retired: number;
+  dirs_readme_summarized: number;
+  dirs_structural_summarized: number;
+  files_upserted: number;
+  files_extracted: number;
+  files_retired: number;
 }
 
-/**
- * The one writer for a discovered resource, keyed on (name, kind) — the server
- * twin of scripts/scan.sh `_register`. A new row is inserted with a
- * scan_discovered audit row; an existing row only gets a blank description /
- * NULL version filled and a legacy 'mcp:<server>' source_url rewritten to the
- * bundled 'mcp:<plugin>/<server>' form, without an audit row.
- */
-export function upsertDiscoveredCheatcode(
-  db: TrajectoryDB,
-  r: DiscoveredCheatcode,
-): { id: number; inserted: boolean } {
-  const description = r.description ?? '';
-  const version = r.version ?? null;
-  return db.transaction(() => {
-    const now = nowISO();
-    const res = db.run(
-      `INSERT INTO cheatcodes
-         (name, kind, origin, description, source_url, file_path, version, trust_tier, scope, status, installed_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?,
-               (SELECT trust_tier FROM cheatcodes WHERE kind = 'plugin' AND name = ?),
-               'project-local', ?, ?, ?, ?)
-       ON CONFLICT (name, kind) DO NOTHING`,
-      [
-        r.name, r.kind, r.origin, description, r.source_url, r.file_path ?? null, version,
-        r.trust_parent ?? null, r.status, now, now, now,
-      ],
-    );
-    if (res.changes > 0) {
-      insertAudit(db, {
-        issue_id: -1,
-        from_node: r.from_node ?? 'system',
-        event_type: 'scan_discovered',
-        summary: `${r.name} (${r.kind}): discovered`,
-        content_json: JSON.stringify({ name: r.name, kind: r.kind, origin: r.origin, source: r.source_url }),
-      });
-      return { id: Number(res.lastInsertRowid), inserted: true };
+function emptyGraphStats(): GraphStats {
+  return {
+    dirs_upserted: 0,
+    dirs_retired: 0,
+    dirs_readme_summarized: 0,
+    dirs_structural_summarized: 0,
+    files_upserted: 0,
+    files_extracted: 0,
+    files_retired: 0,
+  };
+}
+
+function emptySymbolStats(): SymbolIndexStats & { error?: string } {
+  return { files_parsed: 0, files_failed: 0, symbols: 0, edges: 0, edges_resolved: 0 };
+}
+
+// What applyGraph writes, read from git first so applyGraph runs no await.
+interface GraphPlan {
+  files: FilePlan;
+  dirMap: Map<string, DirEntry>;
+  readmes: Map<string, Readme>;
+  drift: Map<string, ReadmeDrift>;
+  scope?: ReindexScope;
+}
+
+async function planGraph(graph: WorldModelGraph, out: ScanOutput, now: string, scope?: ReindexScope, reparse?: ReadonlySet<string>): Promise<GraphPlan> {
+  const files = await planFiles(graph, out, now, scope, reparse);
+  const dirMap = deriveDirectoryEntries(out);
+  const readmes = await readReadmes(out, dirMap, scope);
+  return { files, dirMap, readmes, drift: planReadmeDrift(out, dirMap, readmes), scope };
+}
+
+// The wm_files and wm_directories rows of out's repos, with README drift;
+// retired repos lose theirs. With a scope only the changed files and the
+// scoped directories are rewritten, and rows of paths the commit no longer
+// has are dropped.
+function applyGraph(
+  graph: WorldModelGraph,
+  out: ScanOutput,
+  now: string,
+  { files: plan, dirMap, readmes, drift, scope }: GraphPlan,
+  retired: ReadonlyArray<{ name: string }> = [],
+): GraphStats {
+  const stats = emptyGraphStats();
+  stats.files_extracted = plan.extracted;
+  graph.transaction(() => {
+    for (const r of retired) {
+      stats.dirs_retired += graph.pruneDirectories(r.name, new Set());
+      stats.files_retired += graph.pruneFiles(r.name, new Set());
     }
-    db.run(
-      `UPDATE cheatcodes
-          SET description = CASE WHEN description = '' THEN ? ELSE description END,
-              version = COALESCE(version, ?),
-              source_url = CASE WHEN kind = 'mcp' AND source_url = 'mcp:' || name AND ? LIKE 'mcp:%/%'
-                                THEN ? ELSE source_url END,
-              updated_at = ?
-        WHERE name = ? AND kind = ?
-          AND ((description = '' AND ? <> '')
-               OR (version IS NULL AND ? IS NOT NULL)
-               OR (kind = 'mcp' AND source_url = 'mcp:' || name AND ? LIKE 'mcp:%/%'))`,
-      [
-        description, version, r.source_url, r.source_url, now, r.name, r.kind,
-        description, version, r.source_url,
-      ],
-    );
-    const row = db.get<{ id: number }>('SELECT id FROM cheatcodes WHERE name = ? AND kind = ?', [r.name, r.kind]);
-    return { id: row!.id, inserted: false };
+
+    const dirStats = persistDirectoriesGraph(graph, out, now, purposesByDirectory(plan.nodes), drift, readmes, scope);
+    stats.dirs_upserted = dirStats.dirs_upserted;
+    stats.dirs_readme_summarized = dirStats.dirs_readme_summarized;
+    stats.dirs_structural_summarized = dirStats.dirs_structural_summarized;
+
+    // Prune stale directory rows for each scanned repo (handles renames).
+    for (const r of out.repos) {
+      const keepKeys = new Set<string>();
+      for (const entry of dirMap.values()) {
+        if (entry.repo === r.name) keepKeys.add(WorldModelGraph.dirKey(r.name, entry.path));
+      }
+      stats.dirs_retired += graph.pruneDirectories(r.name, keepKeys);
+    }
+
+    const fileStats = persistFilesGraph(graph, out, plan);
+    stats.files_upserted = fileStats.files_upserted;
+    stats.files_retired += fileStats.files_retired;
+  });
+  return stats;
+}
+
+// A repo's wm_files rows as they stand once applyGraph has run `plan`: its
+// planned nodes, each keeping the stored symbols_md5 (upsertFile leaves it),
+// NULL for a new row or when `reparse` drops every stamp.
+function plannedFiles(db: TrajectoryDB, repo: string, plan: FilePlan, reparse = false): Array<IndexedFile & { purpose_source: string }> {
+  const stored = new Map(
+    db
+      .all<{ path: string; symbols_md5: string | null }>(`SELECT path, symbols_md5 FROM wm_files WHERE repo = ?`, [repo])
+      .map((f) => [f.path, f.symbols_md5]),
+  );
+  return plan.nodes
+    .filter((n) => n.repo === repo)
+    .map((n) => {
+      const path = WorldModelGraph.relativeFilePath(n);
+      return {
+        path,
+        content_md5: n.content_md5,
+        size_bytes: n.size_bytes,
+        symbols_md5: reparse ? null : stored.get(path) ?? null,
+        purpose_source: n.purpose_source,
+      };
+    });
+}
+
+// What applyRepoIndex writes: the parsed symbols and the purpose heads, read
+// from git with no write. A read that failed is kept and recorded as its
+// stage's error when applied. `planned` are the repo's wm_files rows as they
+// will be once a pending graph plan is applied; without it they are read from
+// wm_files.
+interface RepoIndexPlan {
+  symbols?: SymbolPlan;
+  symbolsError?: unknown;
+  heads?: Map<string, string>;
+  headsError?: unknown;
+  scope?: ReindexScope;
+}
+
+async function planRepoIndex(
+  db: TrajectoryDB,
+  r: ScanRepo,
+  files: ScanFile[],
+  content: CommitContent | undefined,
+  planned?: Array<IndexedFile & { purpose_source: string }>,
+  scope?: ReindexScope,
+): Promise<RepoIndexPlan> {
+  const read = content ? (rel: string) => content.text(rel) : diskReader(r.path);
+  const plan: RepoIndexPlan = { scope };
+  try {
+    const maps = [...bundleMaps(files), ...(await builtBundleMaps(r.path))];
+    plan.symbols = await planRepoSymbols(db, r.name, r.path, EXTRACTOR_VERSION, maps, read, planned);
+  } catch (e) {
+    plan.symbolsError = e;
+  }
+  if (content) {
+    try {
+      const heads = new Map<string, string>();
+      const paths = planned ? purposeHeadPathsOf(planned, scope?.changed) : purposeHeadPaths(db, r.name, scope?.changed);
+      for (const path of paths) heads.set(path, await content.head(path, PURPOSE_HEAD_BYTES));
+      plan.heads = heads;
+    } catch (e) {
+      plan.headsError = e;
+    }
+  }
+  return plan;
+}
+
+interface RepoIndexed {
+  parsed: number;
+  concepts_flagged: number;
+}
+
+// One repo's symbols, symbol purposes and concepts brought up to its commit,
+// then repos.indexed_commit stamped; a repo git gave no commit was read from
+// disk and is not stamped. A stage that throws is recorded and the rest still
+// run. Synchronous: every git read is in `plan`, so a caller can run this
+// inside one db.transaction with no await in it. Returns the files parsed and
+// concepts_flagged, the concepts whose status refreshConcepts changed.
+function applyRepoIndex(
+  db: TrajectoryDB,
+  r: ScanRepo,
+  plan: RepoIndexPlan,
+  symbols: SymbolIndexStats & { error?: string },
+  errors: ScanError[],
+): RepoIndexed {
+  const paths = plan.scope?.changed;
+  let parsed = 0;
+  let concepts_flagged = 0;
+  try {
+    if (!plan.symbols) throw plan.symbolsError;
+    const repoStats = applyRepoSymbols(db, plan.symbols);
+    for (const key of SYMBOL_STAT_KEYS) symbols[key] += repoStats[key];
+    parsed = repoStats.files_parsed + repoStats.files_failed;
+  } catch (e) {
+    symbols.error = `${r.name}: ${(e as Error).message}`;
+    recordScanError(errors, 'symbol_index', r.name, e);
+  }
+  try {
+    if (plan.headsError !== undefined) throw plan.headsError;
+    refreshSymbolPurposes(db, r.name, plan.heads ? { heads: plan.heads, paths } : { paths });
+  } catch (e) {
+    recordScanError(errors, 'symbol_purpose', r.name, e);
+  }
+  try {
+    concepts_flagged = refreshConcepts(db, r.name).changed;
+  } catch (e) {
+    recordScanError(errors, 'concept_refresh', r.name, e);
+  }
+  try {
+    applyConceptProposals(db, r.name, r.path);
+  } catch (e) {
+    recordScanError(errors, 'concept_proposals', r.name, e);
+  }
+  if (r.commit) {
+    db.run(`UPDATE repos SET indexed_commit = ?, indexed_stamp = ? WHERE name = ?`, [r.commit, indexStamp(), r.name]);
+  }
+  return { parsed, concepts_flagged };
+}
+
+export interface RepoReindexStats {
+  files_parsed: number;
+  dirs_touched: number;
+  concepts_flagged: number;
+  errors: ScanError[];
+}
+
+// Test seams inside the reindex and full scan transactions: afterGraph once
+// the wm_files and wm_directories rows are written, afterIndex once the
+// symbols, concepts and indexed_commit stamp are. Both run synchronously in it.
+export const reindexHooks: { afterGraph?: () => void; afterIndex?: () => void } = {};
+
+// One repo's world model brought to out's commit (GH 2584): a full rebuild
+// without a `scope`, the incremental reindex with one. out holds that one
+// repo, already registered in repos. Every blob is read and parsed first, then
+// files, dirs, symbols with the relink and orphan marking, purposes, concepts
+// and the indexed_commit stamp are written in one synchronous transaction. No
+// await runs inside it, so no other write on this connection joins it. In the
+// incremental reindex a stage that fails rolls it all back; the full rebuild
+// records the stage's error and commits the rest, as scan_run does. onApply
+// runs inside the transaction with the stage errors, once the stamp is written.
+// opts.reparse ignores the stored wm_files rows and symbols_md5 stamps, so
+// every file row is rewritten from the walk and every file parsed again: the
+// rebuild a shadow-compare mismatch forces cannot trust them.
+export async function persistRepoReindex(
+  db: TrajectoryDB,
+  graph: WorldModelGraph,
+  out: ScanOutput,
+  scope?: ReindexScope,
+  onApply?: (errors: ScanError[]) => void,
+  opts: { reparse?: boolean } = {},
+): Promise<RepoReindexStats> {
+  const now = nowISO();
+  configureTestLane(readTestLaneConfig(db));
+  const persisted: ScanOutput = { ...out, files: persistedFiles(out.files, new Set()) };
+  const repoFiles = (r: ScanRepo) => out.files.filter((f) => f.repo === r.name);
+  const stampCounts = () => {
+    for (const r of out.repos) {
+      db.run(`UPDATE repos SET file_count = ?, last_scanned_at = ? WHERE name = ?`, [r.file_count, now, r.name]);
+    }
+  };
+  const symbols = emptySymbolStats();
+  const errors: ScanError[] = [];
+  let concepts_flagged = 0;
+  const stats = (graphStats: GraphStats): RepoReindexStats => ({
+    files_parsed: symbols.files_parsed + symbols.files_failed,
+    dirs_touched: graphStats.dirs_upserted,
+    concepts_flagged,
+    errors,
+  });
+  const graphPlan = await planGraph(graph, persisted, now, scope, new Set(opts.reparse ? out.repos.map((r) => r.name) : []));
+  const repoPlans = new Map<string, RepoIndexPlan>();
+  for (const r of out.repos) {
+    const planned = plannedFiles(db, r.name, graphPlan.files, opts.reparse === true);
+    repoPlans.set(r.name, await planRepoIndex(db, r, repoFiles(r), out.contents?.get(r.name), planned, scope));
+  }
+  return db.transaction(() => {
+    stampCounts();
+    const graphStats = applyGraph(graph, persisted, now, graphPlan);
+    reindexHooks.afterGraph?.();
+    for (const r of out.repos) concepts_flagged += applyRepoIndex(db, r, repoPlans.get(r.name)!, symbols, errors).concepts_flagged;
+    reindexHooks.afterIndex?.();
+    if (scope && errors.length > 0) {
+      throw new Error(`incremental reindex failed: ${errors.map((e) => `${e.stage}: ${e.error}`).join('; ')}`);
+    }
+    onApply?.(errors);
+    return stats(graphStats);
   });
 }
 
 const SCAN_TIMEOUT_MS = 10 * 60 * 1000; // 10-minute hard timeout
-
-interface ScanLock {
-  pid: number;
-  started_at: string;
-}
-
-function readLock(lockPath: string): ScanLock | null {
-  try {
-    return JSON.parse(readFileSync(lockPath, 'utf8')) as ScanLock;
-  } catch {
-    return null;
-  }
-}
-
-function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function acquireLock(lockPath: string): boolean {
-  const existing = readLock(lockPath);
-  if (existing) {
-    if (pidAlive(existing.pid)) return false;
-    unlinkSync(lockPath);
-  }
-  writeFileSync(lockPath, JSON.stringify({ pid: process.pid, started_at: nowISO() }), { flag: 'wx' });
-  return true;
-}
-
-function releaseLock(lockPath: string): void {
-  try {
-    unlinkSync(lockPath);
-  } catch {
-    // already removed — not an error
-  }
-}
 
 export function scanTools(
   db: TrajectoryDB,
@@ -887,7 +1109,9 @@ export function scanTools(
     {
       name: 'scan_run',
       description:
-        "Run a deterministic project scan: discovers git repos under the session dir, enumerates tracked files (.gitignore-aware), and writes Directory + File nodes to the kuzu world model. Directory summaries come from README.md (summary_source='readme') or a structural fallback (summary_source='structural'). Emits a deep_scan_completed audit event with source and structural_change fields. A renamed repo lands in rename_candidates for repo_rename, never as a second row. Hard timeout: 10 minutes.",
+        "Deterministic scan of git repos under session_dir: writes tracked files (.gitignore-aware) and dirs to the world model, dir summaries from README.md (summary_source='readme') or structural, and a deep_scan_completed audit row. " +
+        `errors[] (max ${SCAN_ERRORS_MAX}, also in that row): {stage, repo, error} per repo stage that threw. ` +
+        'A renamed repo goes to rename_candidates (for repo_rename), not a new row. warnings[]: no_sync_remote per repo whose remotes lack a sync row while issue_sync is on. 10-min hard timeout.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -899,9 +1123,9 @@ export function scanTools(
           },
           source: {
             type: 'string',
-            enum: ['user_manual', 'bro_auto_post_close', 'bro_auto_post_change', 'bro_auto_initial'],
+            enum: ['user_manual', 'bro_auto_initial', 'startup_catchup'],
             description:
-              'Who fired this scan. user_manual = the user typed /scan; bro_auto_post_close = post-task-close-rescan.sh hook; bro_auto_post_change = bro decided to rescan mid-session; bro_auto_initial = bro hit the registry-cold gate and ran scan as remediation. Defaults to bro_auto_initial.',
+              'Who fired this scan. user_manual = the user typed /scan (full rebuild of every repo); bro_auto_initial = bro hit the registry-cold gate, and run-scan.mjs\'s default; startup_catchup = the server\'s connect-time catch-up, which on a warm DB reindexes each known repo to its target commit instead of walking the workspace, then starts the daily shadow compare of at most one repo in the background (result `shadow_compare`: its name or null). Reads and task spawns reindex on their own. Defaults to bro_auto_initial.',
           },
         },
         required: ['agent'],
@@ -932,69 +1156,100 @@ export function scanTools(
         const rawSource = (args['source'] as string | undefined) ?? 'bro_auto_initial';
         const source = VALID_SCAN_SOURCES.has(rawSource) ? rawSource : 'bro_auto_initial';
 
-        // #590/#591: when the server lost the cold-start kuzu write-lock race
-        // its graph is null because the open hit a lock error. ensureGraph()
-        // re-attempts (throttled) so a since-freed lock recovers here in-process.
-        // If it's still locked, surface graph_db_open_failed — NOT a scan-lock
-        // message — so the operator isn't sent chasing a phantom "scan already
-        // running" with a dead pid. A genuinely-absent kuzu (missing native
-        // binding, sandbox) has no lock error and falls through to the no-op
-        // graph path below.
-        const graph = graphHolder?.ensureGraph() ?? null;
+        // No holder: the world model lives in the trajectory DB itself. A
+        // holder that recorded an open failure surfaces it as
+        // graph_db_open_failed rather than scanning without a world model.
+        const graph = graphHolder ? graphHolder.ensureGraph() : new WorldModelGraph(db);
         const graphOpenError = graphHolder?.openError ?? null;
         if (!graph && graphOpenError) {
-          return err(
-            `graph_db_open_failed: ${graphOpenError} — another process holds the world-model lock (identify the holder by running lsof on the world-model graph file); the server retries automatically on the next call once the holder exits`,
-          );
+          return err(`graph_db_open_failed: ${graphOpenError}`);
+        }
+
+        // startup_catchup on a warm DB brings each known repo to its target
+        // (git-range scope, full-repo only when the stamp needs it) and runs no
+        // workspace discovery (GH 2584). Then the daily shadow compare of at
+        // most one repo starts in the background, not awaited.
+        if (source === 'startup_catchup' && graph && db.get(`SELECT 1 FROM repos LIMIT 1`)) {
+          const results = await catchUpRepos(db, graph, { dbPath, trigger: 'startup_catchup' });
+          const shadowCompare = startShadowCompare(db);
+          return ok({ source, repos: results, shadow_compare: shadowCompare });
         }
 
         // #339: lock file prevents concurrent scans. Lock lives beside the DB.
-        const lockPath = dbPath && dbPath !== ':memory:'
-          ? join(dirname(dbPath), 'scan.lock')
-          : '';
-        if (lockPath) {
-          const existing = readLock(lockPath);
-          if (existing && pidAlive(existing.pid)) {
-            return err(`scan already running (pid ${existing.pid}, started ${existing.started_at})`);
-          }
-          let acquired = false;
-          let acquireThrew = false;
-          try {
-            acquired = acquireLock(lockPath);
-          } catch {
-            // wx write failed: raced another acquirer, or the lock dir is absent.
-            acquireThrew = true;
-          }
-          if (!acquired) {
-            const recheck = readLock(lockPath);
-            if (recheck && pidAlive(recheck.pid)) {
-              // A live lock appeared between the pre-check and the acquire — we
-              // lost the race. Never fall through to a concurrent scan (#1018c).
-              return err(`scan already running (pid ${recheck.pid}, started ${recheck.started_at})`);
-            }
-            if (!acquireThrew) {
-              // acquireLock returned false with no live lock present — treat as a
-              // lost lock rather than silently double-scanning.
-              return err('scan lock could not be acquired');
-            }
-            // Threw with no live lock (missing lock dir / dead leftover): proceed
-            // best-effort lock-less, as there is no concurrent scan to guard.
-          }
+        const lockPath = scanLockPath(dbPath);
+        const held = liveLock(lockPath);
+        if (held) return err(`scan already running (pid ${held.pid}, started ${held.started_at})`);
+        if (!tryLock(lockPath)) {
+          // A live lock appeared between the check and the acquire — we lost the
+          // race. Never fall through to a concurrent scan (#1018c).
+          const recheck = liveLock(lockPath);
+          return err(
+            recheck
+              ? `scan already running (pid ${recheck.pid}, started ${recheck.started_at})`
+              : 'scan lock could not be acquired',
+          );
         }
 
+        const started = Date.now();
+        let out: ScanOutput | null = null;
         try {
-          const out = await runScan(sessionDir, SCAN_TIMEOUT_MS, dbPath);
-          const stats = persistScan(db, graph, out, sessionDir);
+          out = await walkProject(db, sessionDir, { timeoutMs: SCAN_TIMEOUT_MS });
+          if (!graph && out.files.length > 0) {
+            return err('world_model_unavailable: no world-model graph to write; repos and deep_scan_completed left unchanged');
+          }
+          const dirsBefore = graph?.directoryCount() ?? 0;
+          const indexedBefore = new Map(
+            db.all<{ name: string; indexed_commit: string | null }>(`SELECT name, indexed_commit FROM repos`).map((r) => [r.name, r.indexed_commit]),
+          );
+          const trigger = triggerOfSource(source);
+          const run: ReindexRun = { mode: 'full', trigger, startedMs: started };
+          // A repo new to this scan gets its wm_freshness row with its repos
+          // row, in persistScan's transaction.
+          const running = graph ? out.repos.filter((r) => indexedBefore.has(r.name)).map((r) => r.name) : [];
+          for (const name of running) markReindexStart(db, name, run);
+          let persistedScan: Awaited<ReturnType<typeof persistScan>>;
+          try {
+            persistedScan = await persistScan(db, graph, out, sessionDir, graph ? run : undefined);
+          } catch (e) {
+            for (const name of running) markReindexFailed(db, name, run);
+            throw e;
+          }
+          const { indexed_by_repo, ...stats } = persistedScan;
+          const scanMs = Date.now() - started;
+          for (const r of out.repos) {
+            const indexed = indexed_by_repo.get(r.name);
+            if (!graph || !r.commit || !indexed) continue;
+            const dirs = db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM wm_directories WHERE repo = ?`, [r.name]);
+            recordReindex(db, {
+              repo: r.name,
+              mode: 'full',
+              reason: 'scan',
+              trigger,
+              from_commit: indexedBefore.get(r.name) ?? '',
+              to_commit: r.commit,
+              files_diffed: r.file_count,
+              files_parsed: indexed.parsed,
+              dirs_touched: dirs?.n ?? 0,
+              concepts_flagged: indexed.concepts_flagged,
+              ms: scanMs,
+            });
+          }
 
           // Milestones: reconcile from each repo's remote, then seed one
           // v<next-patch> where none exist. Never fails the scan.
           const spawnFn = args['_spawnFn'] as SpawnFn | undefined;
           const renamedTo = new Set(stats.rename_candidates.map((c) => c.new));
-          for (const r of out.repos.filter((repo) => !renamedTo.has(repo.name))) {
+          const upsertedRepos = out.repos.filter((repo) => !renamedTo.has(repo.name));
+          const files = persistedFiles(out.files, renamedTo);
+          const warnings = noSyncRemoteWarnings(db, upsertedRepos.map((r) => r.name));
+          const defaultsHints = upsertedRepos
+            .map((r) => verificationDefaultsHint(db, r.name, r.path))
+            .filter((h): h is VerificationDefaultsHint => h !== null);
+          for (const r of upsertedRepos) {
             try {
-              syncRepoMilestones(db, r.name, r.path, spawnFn);
+              await syncRepoMilestones(db, r.name, r.path, spawnFn);
             } catch (e) {
-              serverLog({ event: 'milestone_sync_error', repo: r.name, error: (e as Error).message });
+              recordScanError(stats.errors, 'milestone_sync', r.name, e);
             }
           }
 
@@ -1002,8 +1257,13 @@ export function scanTools(
           // audit. The flag rides in the audit content_json so downstream
           // tooling (the scan-side renderer pass, manual diagnostic queries)
           // can decide whether the scan changed the project shape.
-          const topDirs = new Set(out.files.map((f) => f.path.split('/')[0]).filter(Boolean));
-          const structuralChange = detectStructuralChange(db, out.repos, topDirs);
+          const topDirs = new Set(files.map((f) => f.path.split('/')[0]).filter(Boolean));
+          const structuralChange = detectStructuralChange(
+            db,
+            out.repos,
+            topDirs,
+            dirsBefore === 0 && stats.dirs_upserted > 0,
+          );
 
           // Emit deep_scan_completed audit row. Attach to the system issue
           // (id=-1) — this is a session-level event, not work-issue scoped.
@@ -1019,7 +1279,7 @@ export function scanTools(
             issue_id: -1,
             from_node: 'bro',
             event_type: 'deep_scan_completed',
-            summary: `Scan: discovered ${stats.repos_discovered} repos, upserted ${stats.repos_upserted}, retired ${stats.repos_retired}${stats.repos_stale_kept.length ? ` (kept ${stats.repos_stale_kept.length} stale, still referenced)` : ''}; ${out.files.length} files; dirs upserted ${stats.dirs_upserted} (${stats.dirs_readme_summarized} README + ${stats.dirs_structural_summarized} structural), retired ${stats.dirs_retired}; files upserted ${stats.files_upserted} (${stats.files_extracted} extracted), retired ${stats.files_retired} — source=${source}${structuralChange ? ', structural-change' : ''}${pluginNote}${mcpNote}`,
+            summary: `Scan: discovered ${stats.repos_discovered} repos, upserted ${stats.repos_upserted}, retired ${stats.repos_retired}${stats.repos_stale_kept.length ? ` (kept ${stats.repos_stale_kept.length} stale, still referenced)` : ''}; ${files.length} files; dirs upserted ${stats.dirs_upserted} (${stats.dirs_readme_summarized} README + ${stats.dirs_structural_summarized} structural), retired ${stats.dirs_retired}; files upserted ${stats.files_upserted} (${stats.files_extracted} extracted), retired ${stats.files_retired}; symbols ${stats.symbols.symbols} in ${stats.symbols.files_parsed} parsed files (${stats.symbols.files_failed} failed), edges ${stats.symbols.edges_resolved}/${stats.symbols.edges} resolved — source=${source}${structuralChange ? ', structural-change' : ''}${pluginNote}${mcpNote}`,
             content_json: JSON.stringify({
               ...stats,
               session_dir: out.session_dir,
@@ -1040,26 +1300,30 @@ export function scanTools(
             plugin_inventory: pluginInventory,
             mcp_inventory: mcpInventory,
             ...stats,
+            warnings,
+            ...(defaultsHints.length > 0 ? { verification_defaults_hint: defaultsHints } : {}),
           });
         } finally {
           // Release the lock whether runScan or persistScan threw or not, so a
           // failed scan never wedges future runs behind a stale lock.
-          if (lockPath) releaseLock(lockPath);
+          if (out) closeContents(out);
+          releaseLock(lockPath);
         }
       }),
     ),
 
     repos_list: requireRoles(
       'repos_list',
-      ['bro', 'swe', 'pr-reviewer'],
+      ['bro', 'swe', 'code-reviewer', 'consultant'],
       wrap(async () => {
         const rows = db.all<{
           name: string;
           path: string;
           file_count: number;
           last_scanned_at: string;
-        }>(`SELECT name, path, file_count, last_scanned_at FROM repos ORDER BY name`);
-        return ok({ repos: rows });
+          mode: string | null;
+        }>(`SELECT name, path, file_count, last_scanned_at, mode FROM repos ORDER BY name`);
+        return ok({ repos: rows.map((row) => ({ ...row, effective_mode: effectiveRepoMode(db, row.mode) })) });
       }),
     ),
 

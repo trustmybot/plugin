@@ -10,6 +10,7 @@ import { issueTools } from '../tools/issues.js';
 import { auditTools } from '../tools/audit.js';
 import { compositeTools } from '../tools/composites.js';
 import { configTools, readHighEffortPaths, resolveEffortDefaults } from '../tools/config.js';
+import { openSweRun } from '../tools/agent-runs.js';
 
 // Each git fixture is its OWN sandbox under the OS temp dir — never inside the
 // plugin tree / ambient cwd — so no git op can ever drift onto the caller's
@@ -42,6 +43,15 @@ function parseResult(result: RawResult) {
   return JSON.parse(result.content[0].text);
 }
 
+interface ErrorPayload {
+  error: string;
+  message: string;
+}
+
+function parseError(result: RawResult): ErrorPayload {
+  return JSON.parse(result.content[0].text) as ErrorPayload;
+}
+
 function parseBatch(result: RawResult): Array<Record<string, unknown>> {
   const raw = JSON.parse(result.content[0].text);
   return (raw.tasks ?? raw) as Array<Record<string, unknown>>;
@@ -50,12 +60,14 @@ function parseBatch(result: RawResult): Array<Record<string, unknown>> {
 async function createIssue(
   db: ReturnType<typeof tempDB>,
   objective = 'Test issue',
+  repo?: string,
 ): Promise<number> {
   const tools = issueTools(db);
   const result = await call(tools.handlers, 'issue_create', {
     labels: ['Bug', 'Priority: High'],
     agent: 'bro',
     objective,
+    ...(repo ? { repo } : {}),
   });
   const data = parseResult(result);
   return data.id as number;
@@ -193,8 +205,9 @@ describe('taskTools', () => {
 
     await step('running');           // pending → running
     await step('needs_validation');  // running → needs_validation
-    const completed = await step('completed'); // needs_validation → completed
-    assert.ok(completed.completed_at, 'completed sets completed_at');
+    await step('completed'); // needs_validation → completed
+    const completedAt = db.get<{ completed_at: string | null }>('SELECT completed_at FROM tasks WHERE id = ?', [Number(taskId)]);
+    assert.ok(completedAt?.completed_at, 'completed sets completed_at');
 
     // 'closed' is reached only via bro_atomic_close (#1025); set it directly to
     // exercise the one remaining task_update_status edge out of closed.
@@ -234,14 +247,49 @@ describe('taskTools', () => {
     // Reopening out of 'completed' clears the stale completion stamp.
     const t3 = await mk('feat/reopen-clears-stamp');
     await call(tools.handlers, 'task_update_status', { agent: 'swe', task_id: t3, status: 'running' });
-    const comp = parseResult(await call(tools.handlers, 'task_update_status', {
+    const completedAt = () =>
+      db.get<{ completed_at: string | null }>('SELECT completed_at FROM tasks WHERE id = ?', [Number(t3)])?.completed_at;
+    const comp = await call(tools.handlers, 'task_update_status', {
       agent: 'swe', task_id: t3, status: 'completed', commit_sha: 'abc1234',
-    }));
-    assert.ok(comp.completed_at, 'completed sets completed_at');
-    const reopened = parseResult(await call(tools.handlers, 'task_update_status', {
+    });
+    assert.ok(!comp.isError, comp.content[0].text);
+    assert.ok(completedAt(), 'completed sets completed_at');
+    const reopened = await call(tools.handlers, 'task_update_status', {
       agent: 'bro', task_id: t3, status: 'needs_validation',
-    }));
-    assert.equal(reopened.completed_at, null, 'reopening out of completed clears completed_at');
+    });
+    assert.ok(!reopened.isError, reopened.content[0].text);
+    assert.equal(completedAt(), null, 'reopening out of completed clears completed_at');
+
+    db.close();
+  });
+
+  it('task_update_status refuses bro completed → running and points to task_reopen (GH 2972)', async () => {
+    const db = tempDB();
+    const issueId = await createIssue(db);
+    const tools = taskTools(db);
+
+    const batch = await call(tools.handlers, 'task_create_batch', {
+      waive_scope_gate: true, waive_scope_gate_reason: 'unit-test synthetic scope; gate not under test',
+      waive_branch_gate: true, waive_branch_gate_reason: 'unit-test synthetic branch gate; not under test', waive_intent_gate: true, waive_intent_gate_reason: 'unit-test synthetic intent; not under test', waive_decision_gate: true, waive_decision_gate_reason: 'unit-test synthetic decision; not under test',
+      agent: 'bro',
+      issue_id: String(issueId),
+      tasks: [{ branch_id: 'feat/no-silent-rework', description: 'x' }],
+    });
+    const taskId = String(parseBatch(batch)[0].id);
+    await call(tools.handlers, 'task_update_status', { agent: 'swe', task_id: taskId, status: 'running' });
+    const comp = await call(tools.handlers, 'task_update_status', {
+      agent: 'swe', task_id: taskId, status: 'completed', commit_sha: 'abc1234',
+    });
+    assert.ok(!comp.isError, comp.content[0].text);
+
+    const rowCount = () => db.get<{ n: number }>('SELECT COUNT(*) AS n FROM audit')!.n;
+    const before = rowCount();
+    const r = await call(tools.handlers, 'task_update_status', { agent: 'bro', task_id: taskId, status: 'running' });
+    assert.equal(r.isError, true, 'bro must not move completed → running outside task_reopen');
+    assert.match(r.content[0].text, /task_reopen\(task_id, reason\)/);
+    const row = db.get<{ status: string }>('SELECT status FROM tasks WHERE id = ?', [Number(taskId)]);
+    assert.equal(row?.status, 'completed');
+    assert.equal(rowCount(), before, 'a refused transition writes no audit row');
 
     db.close();
   });
@@ -816,6 +864,12 @@ describe('taskTools', () => {
     assert.ok(result.isError, 'Expected isError=true');
     assert.match(data.error, /8000/);
     assert.match(data.error, /8001/);
+    const { error } = parseError(result);
+    assert.ok(
+      error.includes('Split into several tasks, or cite existing code/conventions instead of restating them.'),
+      error,
+    );
+    assert.doesNotMatch(error, /depends_on/);
 
     db.close();
   });
@@ -1094,6 +1148,10 @@ describe('taskTools', () => {
     assert.ok(result.isError, 'Expected isError=true');
     assert.match(data.error, /Invalid repo/);
     assert.match(data.error, /\.\./);
+    assert.equal(
+      parseError(result).error,
+      'Invalid repo "../escape": must not contain "..". Pass a registered repo name (from repos_list).',
+    );
 
     db.close();
   });
@@ -1119,6 +1177,10 @@ describe('taskTools', () => {
     const data = parseResult(result);
     assert.ok(result.isError, 'Expected isError=true');
     assert.match(data.error, /Invalid repo/);
+    assert.equal(
+      parseError(result).error,
+      'Invalid repo "/absolute/path": must not start with "/". Pass a registered repo name (from repos_list).',
+    );
 
     db.close();
   });
@@ -1207,8 +1269,8 @@ describe('taskTools', () => {
       db.run(`INSERT INTO repos (name, path, file_count) VALUES (?, ?, 0)`, ['repo-b', repoBDir]);
       const tools = taskTools(db);
 
-      const issueIdA = await createIssue(db, 'Subdir repo A branch ensure');
-      const issueIdB = await createIssue(db, 'Subdir repo B auto-create branch');
+      const issueIdA = await createIssue(db, 'Subdir repo A branch ensure', 'repo-a');
+      const issueIdB = await createIssue(db, 'Subdir repo B auto-create branch', 'repo-b');
 
       const acceptedResult = await call(tools.handlers, 'task_create_batch', {
         waive_scope_gate: true, waive_scope_gate_reason: 'unit-test synthetic scope; gate not under test',
@@ -1287,6 +1349,64 @@ describe('taskTools', () => {
     assert.ok(result.isError, 'Expected isError=true');
     const data = parseResult(result);
     assert.equal(data.error, 'branch_state_violation');
+    const { message } = parseError(result);
+    assert.ok(
+      message.includes(
+        'Run intent_start first (tmb_planning section 3); it emits branch_id_proposed. task_provision creates the branch.',
+      ),
+      message,
+    );
+
+    db.close();
+  });
+
+  it('task_create_batch scope gate names the question it needs (GH 2714)', async () => {
+    const db = tempDB();
+    const issueId = await createIssue(db);
+    const tools = taskTools(db);
+
+    const result = await call(tools.handlers, 'task_create_batch', {
+      agent: 'bro',
+      issue_id: String(issueId),
+      tasks: [{ branch_id: 'fix/scope-gate-text', description: 'd' }],
+    });
+
+    assert.ok(result.isError, 'Expected isError=true');
+    const data = parseError(result);
+    assert.equal(data.error, 'scope_gate_violation');
+    assert.ok(
+      data.message.includes(
+        "Before creating tasks, ask the Human at least one clarifying question and record it with discussion_append(kind='question').",
+      ),
+      data.message,
+    );
+    assert.doesNotMatch(data.message, /kind='answer'|architect/);
+
+    db.close();
+  });
+
+  it('task_create_batch intent gate routes to intent_start (GH 2714)', async () => {
+    const db = tempDB();
+    const issueId = await createIssue(db);
+    const tools = taskTools(db);
+
+    const result = await call(tools.handlers, 'task_create_batch', {
+      waive_scope_gate: true, waive_scope_gate_reason: 'unit-test synthetic scope; gate not under test',
+      waive_branch_gate: true, waive_branch_gate_reason: 'unit-test synthetic branch gate; not under test',
+      waive_registry_gate: true, waive_registry_gate_reason: 'unit-test synthetic registry; not under test',
+      agent: 'bro',
+      issue_id: String(issueId),
+      tasks: [{ branch_id: 'fix/intent-gate-text', description: 'd' }],
+    });
+
+    assert.ok(result.isError, 'Expected isError=true');
+    const data = parseError(result);
+    assert.equal(data.error, 'intent_gate_violation');
+    assert.ok(
+      data.message.includes('Log the intent with intent_start (tmb_planning section 3) before task_create_batch.'),
+      data.message,
+    );
+    assert.doesNotMatch(data.message, /Step 0/);
 
     db.close();
   });
@@ -1327,7 +1447,7 @@ describe('taskTools', () => {
     const db = tempDB();
     db.run(`INSERT INTO repos (name, path) VALUES ('a', '/ws/a')`);
     db.run(`INSERT INTO repos (name, path) VALUES ('b', '/ws/b')`);
-    const issueId = await createIssue(db);
+    const issueId = await createIssue(db, 'Test issue', 'a');
     const tools = taskTools(db);
 
     const result = await call(tools.handlers, 'task_create_batch', {
@@ -1682,7 +1802,7 @@ describe('taskTools', () => {
       tasks: [{
         branch_id: 'feat/no-files-section',
         description: 'spec with only ## Success Criteria',
-        spec_body: '## Description\ndo the thing\n\n## Success Criteria\n- it works',
+        spec_body: '## Description\ndo the thing\n\n## Success Criteria\n- SC1: it works',
         files: ['mcp/trajectory-server/src/tools/tasks.ts'],
         verification: ['bun test'],
       }],
@@ -1698,7 +1818,7 @@ describe('taskTools', () => {
     const issueId = await createIssue(db);
     const tools = taskTools(db);
 
-    const longBody = '## Files\n- file.ts\n\n## Success Criteria\n- done\n\n## Verification\n- run tests\n' +
+    const longBody = '## Files\n- file.ts\n\n## Success Criteria\n- SC1: done\n\n## Verification\n- run tests\n' +
       Array.from({ length: 195 }, (_, i) => `line ${i + 1}`).join('\n');
 
     const result = await call(tools.handlers, 'task_create_batch', {
@@ -1745,6 +1865,46 @@ describe('taskTools', () => {
       "SELECT event_type FROM audit WHERE event_type = 'spec_shape_gate_waived' LIMIT 1",
     );
     assert.ok(auditRow !== undefined, 'spec_shape_gate_waived audit row must be written when waived');
+
+    db.close();
+  });
+
+  it('task_create_batch spec-shape gate: refuses a ## Commit subject over 72 code points unless waive_spec_shape has a reason (GH 2667)', async () => {
+    const db = tempDB();
+    const issueId = await createIssue(db);
+    const tools = taskTools(db);
+    const batch = (branch_id: string, waiver: Record<string, unknown>) => call(tools.handlers, 'task_create_batch', {
+      waive_scope_gate: true, waive_scope_gate_reason: 'not under test',
+      waive_branch_gate: true, waive_branch_gate_reason: 'not under test',
+      waive_intent_gate: true, waive_intent_gate_reason: 'not under test',
+      waive_decision_gate: true, waive_decision_gate_reason: 'not under test',
+      ...waiver,
+      agent: 'bro',
+      issue_id: String(issueId),
+      tasks: [{
+        branch_id,
+        description: 'long commit subject',
+        spec_body: `## Description\nd\n\n## Success Criteria\n- SC1: works\n\n## Commit\n\n⚡ improvement(tools): ${'x'.repeat(51)}`,
+        files: ['a.ts'],
+        verification: ['true'],
+      }],
+    });
+    const taskCount = () => db.get<{ c: number }>('SELECT COUNT(*) AS c FROM tasks')!.c;
+
+    const refused = await batch('feat/long-subject', {});
+    assert.ok(refused.isError, 'Expected the spec-shape gate to refuse the long subject');
+    const message = String(parseResult(refused).error);
+    assert.match(message, /^Spec shape gate: task branch_id='feat\/long-subject' — commit_subject_invalid: .*73 chars/);
+    assert.match(message, /waive_spec_shape=true/);
+    assert.equal(taskCount(), 0);
+
+    const short = await batch('feat/short-reason', { waive_spec_shape: true, waive_spec_shape_reason: 'short' });
+    assert.ok(short.isError);
+    assert.equal(taskCount(), 0);
+
+    const waived = await batch('feat/waived-subject', { waive_spec_shape: true, waive_spec_shape_reason: 'subject check not under test' });
+    assert.ok(!waived.isError, JSON.stringify(parseResult(waived)));
+    assert.equal(taskCount(), 1);
 
     db.close();
   });
@@ -1801,7 +1961,7 @@ describe('taskTools', () => {
       waive_decision_gate: true, waive_decision_gate_reason: 'not under test',
       agent: 'bro',
       issue_id: String(issueId),
-      tasks: [{ branch_id: 'feat/unwaived', description: 'u', spec_body: '## Success Criteria\n- works' }],
+      tasks: [{ branch_id: 'feat/unwaived', description: 'u', spec_body: '## Success Criteria\n- SC1: works' }],
     });
     assert.ok(!result.isError, JSON.stringify(parseResult(result)));
     assert.equal(
@@ -1821,7 +1981,7 @@ describe('taskTools', () => {
       '- mcp/trajectory-server/src/tools/tasks.ts',
       '',
       '## Success Criteria',
-      '- Gate rejects invalid specs',
+      '- SC1: Gate rejects invalid specs',
       '',
       '## Verification',
       '- bun test',
@@ -1847,7 +2007,7 @@ describe('taskTools', () => {
     const issueId = await createIssue(db);
     const tools = taskTools(db);
 
-    const validSpec = '## Success Criteria\n- pass';
+    const validSpec = '## Success Criteria\n- SC1: pass';
 
     const result = await call(tools.handlers, 'task_create_batch', {
       waive_scope_gate: true, waive_scope_gate_reason: 'not under test',
@@ -1873,7 +2033,7 @@ describe('taskTools', () => {
     const issueId = await createIssue(db);
     const tools = taskTools(db);
 
-    const validSpec = '## Success Criteria\n- pass';
+    const validSpec = '## Success Criteria\n- SC1: pass';
 
     const result = await call(tools.handlers, 'task_create_batch', {
       waive_scope_gate: true, waive_scope_gate_reason: 'not under test',
@@ -1901,7 +2061,7 @@ describe('taskTools', () => {
     const issueId = await createIssue(db);
     const tools = taskTools(db);
 
-    const validSpec = '## Success Criteria\n- pass';
+    const validSpec = '## Success Criteria\n- SC1: pass';
 
     const result = await call(tools.handlers, 'task_create_batch', {
       waive_scope_gate: true, waive_scope_gate_reason: 'not under test',
@@ -2129,7 +2289,7 @@ describe('taskTools', () => {
 });
 
 describe('effort (GH 1349)', () => {
-  const SPEC = ['## Description', 'do the thing', '', '## Success Criteria', '- works'].join('\n');
+  const SPEC = ['## Description', 'do the thing', '', '## Success Criteria', '- SC1: works'].join('\n');
   const WAIVERS = {
     waive_scope_gate: true, waive_scope_gate_reason: 'unit-test synthetic scope; gate not under test',
     waive_branch_gate: true, waive_branch_gate_reason: 'unit-test synthetic branch gate; not under test',
@@ -2239,17 +2399,17 @@ describe('effort (GH 1349)', () => {
     }
   });
 
-  it('config_set validates both effort keys; resolveEffortDefaults reads medium/high when unset', async () => {
+  it('config_set validates both effort keys; resolveEffortDefaults reads medium for both when unset (GH 2344)', async () => {
     const { db, config, cleanup } = setup();
     try {
-      assert.deepEqual(resolveEffortDefaults(db), { swe: 'medium', reviewer: 'high' });
+      assert.deepEqual(resolveEffortDefaults(db), { swe: 'medium', reviewer: 'medium' });
       for (const key of ['swe_default_effort', 'reviewer_effort']) {
         const bad = await call(config.handlers, 'config_set', { agent: 'bro', key, value: 'max' });
         assert.equal(bad.isError, true, key);
         assert.match(String(parseResult(bad).error), new RegExp(`typed_field_violation: config key "${key}" must be one of low, medium, high`));
       }
-      await call(config.handlers, 'config_set', { agent: 'bro', key: 'reviewer_effort', value: 'medium' });
-      assert.deepEqual(resolveEffortDefaults(db), { swe: 'medium', reviewer: 'medium' });
+      await call(config.handlers, 'config_set', { agent: 'bro', key: 'reviewer_effort', value: 'high' });
+      assert.deepEqual(resolveEffortDefaults(db), { swe: 'medium', reviewer: 'high' });
     } finally {
       cleanup();
     }
@@ -2311,7 +2471,7 @@ describe('effort (GH 1349)', () => {
           task: { description: 'd', spec_body: SPEC, files, verification: ['true'], repo: 'app', ...extra },
         }));
 
-      const unset = await provisionWith('feat/ce-unset', ['scripts/hooks/x.sh']);
+      const unset = await provisionWith('feat/ce-unset', ['scripts/hooks/lib/x.sh']);
       assert.deepEqual([unset.effort, unset.effort_reason], ['medium', 'default']);
 
       const bearing = await provisionWith('feat/ce-bearing', ['docs/x.md'], { prompt_bearing: 1 });
@@ -2320,7 +2480,7 @@ describe('effort (GH 1349)', () => {
       const set = await call(config.handlers, 'config_set', { agent: 'bro', key: 'high_effort_paths', value: ['scripts/hooks/', 'src/api'] });
       assert.ok(!set.isError, JSON.stringify(parseResult(set)));
 
-      const hit = await provisionWith('feat/ce-hit', ['scripts/hooks/x.sh']);
+      const hit = await provisionWith('feat/ce-hit', ['scripts/hooks/lib/x.sh']);
       assert.deepEqual([hit.effort, hit.effort_reason], ['high', 'high_effort_paths']);
       assert.equal(effortOf(db, hit.task_id), 'high');
 
@@ -2333,7 +2493,7 @@ describe('effort (GH 1349)', () => {
       const miss = await provisionWith('feat/ce-miss', ['scripts/hooksy/x.sh', 'src/apis/x.ts']);
       assert.deepEqual([miss.effort, miss.effort_reason], ['medium', 'default'], 'a sibling sharing only a name prefix is no overlap');
 
-      const explicit = await provisionWith('feat/ce-explicit', ['scripts/hooks/x.sh'], { effort: 'low' });
+      const explicit = await provisionWith('feat/ce-explicit', ['scripts/hooks/lib/x.sh'], { effort: 'low' });
       assert.deepEqual([explicit.effort, explicit.effort_reason], ['low', 'explicit']);
     } finally {
       cleanup();
@@ -2405,5 +2565,253 @@ describe('effort (GH 1349)', () => {
     } finally {
       cleanup();
     }
+  });
+});
+
+describe('agent_runs finalize: a run closed without usage is unmeasured (GH 1673)', () => {
+  type RunRow = { exit_reason: string | null; usage_source: string | null; completed: number; tokens_in: number | null };
+
+  function seed(status: string, updatedAt = new Date().toISOString()) {
+    const db = tempDB();
+    const now = new Date().toISOString();
+    db.run(`INSERT INTO issues (objective, status, created_at, updated_at) VALUES ('o', 'open', ?, ?)`, [now, now]);
+    const issueId = db.get<{ id: number }>('SELECT MAX(id) AS id FROM issues')!.id;
+    db.run(
+      `INSERT INTO tasks (issue_id, branch_id, description, status, created_at, updated_at) VALUES (?, ?, 'd', ?, ?, ?)`,
+      [issueId, `fix/t-${Math.random().toString(36).slice(2)}`, status, now, updatedAt],
+    );
+    const taskId = db.get<{ id: number }>('SELECT MAX(id) AS id FROM tasks')!.id;
+    return { db, taskId };
+  }
+
+  function openRun(
+    db: ReturnType<typeof tempDB>,
+    taskId: number,
+    o: { agentType?: string; spawnId?: string | null; tokens?: number | null; usageSource?: string | null; startedAt?: string } = {},
+  ): number {
+    db.run(
+      `INSERT INTO agent_runs (task_id, agent_type, spawn_id, tokens_in, tokens_out, usage_source, started_at, host)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'claude')`,
+      [
+        taskId,
+        o.agentType ?? 'swe',
+        o.spawnId === undefined ? 'agent-1' : o.spawnId,
+        o.tokens ?? null,
+        o.tokens ?? null,
+        o.usageSource ?? null,
+        o.startedAt ?? new Date(Date.now() - 3_600_000).toISOString(),
+      ],
+    );
+    return db.get<{ id: number }>('SELECT MAX(id) AS id FROM agent_runs')!.id;
+  }
+
+  function runRow(db: ReturnType<typeof tempDB>, id: number): RunRow {
+    return db.get<RunRow>(
+      'SELECT exit_reason, usage_source, completed_at IS NOT NULL AS completed, tokens_in FROM agent_runs WHERE id = ?',
+      [id],
+    )!;
+  }
+
+  it('task_update_status failed closes a bound swe run with no usage as unmeasured', async () => {
+    const { db, taskId } = seed('running');
+    const run = openRun(db, taskId);
+    const r = await call(taskTools(db).handlers, 'task_update_status', { agent: 'bro', task_id: String(taskId), status: 'failed' });
+    assert.ok(!r.isError, r.content[0].text);
+    assert.deepEqual({ ...runRow(db, run) }, { exit_reason: 'failed', usage_source: 'unmeasured', completed: 1, tokens_in: null });
+    db.close();
+  });
+
+  it('task_update_status failed keeps the source of a run that carries usage', async () => {
+    const { db, taskId } = seed('running');
+    const run = openRun(db, taskId, { tokens: 50, usageSource: 'subagent_stop' });
+    await call(taskTools(db).handlers, 'task_update_status', { agent: 'swe', task_id: String(taskId), status: 'failed' });
+    assert.deepEqual({ ...runRow(db, run) }, { exit_reason: 'failed', usage_source: 'subagent_stop', completed: 1, tokens_in: 50 });
+    db.close();
+  });
+
+  it('the close path (task_recover with a commit, as bro_atomic_close) keeps measured runs and marks the rest unmeasured', async () => {
+    const { db, taskId } = seed('completed');
+    const metered = openRun(db, taskId, { tokens: 70, usageSource: 'subagent_stop' });
+    const unmetered = openRun(db, taskId, { agentType: 'code-reviewer', spawnId: 'rev-1' });
+    const r = await call(compositeTools(db, '/tmp/.claude/tmb/trajectory.db').handlers, 'task_recover', {
+      agent: 'bro', task_id: String(taskId), commit_sha: 'abc1234', verification_summary: 'verified',
+    });
+    assert.ok(!r.isError, r.content[0].text);
+    assert.deepEqual({ ...runRow(db, metered) }, { exit_reason: 'completed', usage_source: 'subagent_stop', completed: 1, tokens_in: 70 });
+    assert.deepEqual({ ...runRow(db, unmetered) }, { exit_reason: 'completed', usage_source: 'unmeasured', completed: 1, tokens_in: null });
+    db.close();
+  });
+
+  it('task_recover reaps open runs of terminal and stale tasks: unmeasured without usage, source kept with it', async () => {
+    const failed = seed('failed');
+    const db = failed.db;
+    const orphan = openRun(db, failed.taskId);
+    const now = new Date().toISOString();
+    db.run(
+      `INSERT INTO tasks (issue_id, branch_id, description, status, created_at, updated_at) VALUES (1, 'fix/esc', 'd', 'escalated', ?, ?)`,
+      [now, now],
+    );
+    const escalated = db.get<{ id: number }>('SELECT MAX(id) AS id FROM tasks')!.id;
+    const stale = openRun(db, escalated, { tokens: 9, usageSource: 'transcript' });
+    const old = new Date(Date.now() - 48 * 3_600_000).toISOString();
+    db.run(
+      `INSERT INTO tasks (issue_id, branch_id, description, status, created_at, updated_at) VALUES (1, 'fix/stale', 'd', 'running', ?, ?)`,
+      [old, old],
+    );
+    const running = db.get<{ id: number }>('SELECT MAX(id) AS id FROM tasks')!.id;
+    const reviewer = openRun(db, running, { agentType: 'code-reviewer', spawnId: 'rev-2' });
+
+    const r = await call(compositeTools(db, '/tmp/.claude/tmb/trajectory.db').handlers, 'task_recover', { agent: 'bro' });
+    assert.ok(!r.isError, r.content[0].text);
+    assert.deepEqual({ ...runRow(db, orphan) }, { exit_reason: 'swept_orphan', usage_source: 'unmeasured', completed: 1, tokens_in: null });
+    assert.deepEqual({ ...runRow(db, stale) }, { exit_reason: 'swept_stale', usage_source: 'transcript', completed: 1, tokens_in: 9 });
+    assert.deepEqual({ ...runRow(db, reviewer) }, { exit_reason: 'swept_stale', usage_source: 'unmeasured', completed: 1, tokens_in: null });
+    db.close();
+  });
+
+  it("openSweRun's orphan sweep closes an unbound swe run as unmeasured", () => {
+    const { db, taskId } = seed('running');
+    const run = openRun(db, taskId, { spawnId: 'tool_use:tu-1' });
+    const task = db.get<{ id: number; issue_id: number; repo: string | null }>('SELECT id, issue_id, repo FROM tasks WHERE id = ?', [taskId])!;
+    assert.equal(openSweRun(db, task, new Date().toISOString(), { host: 'claude', projectRoot: null }, null), true);
+    assert.deepEqual({ ...runRow(db, run) }, { exit_reason: 'swept_orphan', usage_source: 'unmeasured', completed: 1, tokens_in: null });
+    db.close();
+  });
+});
+
+describe('task_update_status report.concepts (GH 1680)', () => {
+  const SPEC = ['## Description', 'd', '', '## Success Criteria', '- SC1: works'].join('\n');
+  const CRITERIA = [{ id: 'SC1', status: 'met' }];
+  const STEP = { path: 'src/a.ts', qualified_name: 'run', kind: 'function', description: 'Starts the run.', handoff: 'calls' };
+  const CONCEPT = {
+    name: 'run flow',
+    kind: 'flow',
+    body: 'How a run starts.',
+    steps: [STEP, { path: 'src/b.ts', description: 'Finishes it.' }],
+    claims: [{ claim: 'exists', args: { path: 'src/a.ts', qualified_name: 'run' } }],
+  };
+
+  function seedTask(): { db: ReturnType<typeof tempDB>; id: number; complete: (report: unknown) => Promise<RawResult> } {
+    const db = tempDB();
+    db.run(`INSERT INTO repos (name, path) VALUES ('plugin', '/w/plugin')`);
+    db.run(
+      `INSERT INTO issues (id, objective, description, status, created_at, updated_at)
+       VALUES (1, 'o', 'd', 'open', datetime('now'), datetime('now'))`,
+    );
+    db.run(
+      `INSERT INTO tasks (issue_id, branch_id, title, description, status, spec_body, files, verification, commit_sha, repo, created_at, updated_at)
+       VALUES (1, 'feat/1-concepts', 't', 'd', 'running', ?, '[]', '[]', 'abc1234', 'plugin', datetime('now'), datetime('now'))`,
+      [SPEC],
+    );
+    const id = db.get<{ id: number }>('SELECT last_insert_rowid() AS id')!.id;
+    const handlers = taskTools(db).handlers;
+    const complete = (report: unknown) =>
+      call(handlers, 'task_update_status', { agent: 'swe', task_id: String(id), status: 'completed', commit_sha: 'abc1234', report });
+    return { db, id, complete };
+  }
+
+  const storedReport = (db: ReturnType<typeof tempDB>, id: number) =>
+    db.get<{ completion_report: string | null; status: string }>('SELECT completion_report, status FROM tasks WHERE id = ?', [id])!;
+
+  it('stores proposed concepts with the report, the repo defaulting to the task repo', async () => {
+    const { db, id, complete } = seedTask();
+    const r = await complete({ criteria: CRITERIA, concepts: [CONCEPT, { ...CONCEPT, name: 'other repo', repo: 'site' }] });
+    assert.ok(!r.isError, r.content[0].text);
+    const row = storedReport(db, id);
+    assert.equal(row.status, 'completed');
+    assert.deepEqual(JSON.parse(row.completion_report!), {
+      criteria: CRITERIA,
+      concepts: [
+        { ...CONCEPT, repo: 'plugin' },
+        { ...CONCEPT, name: 'other repo', repo: 'site' },
+      ],
+    });
+    db.close();
+  });
+
+  for (const [label, concepts, error] of [
+    ['missing steps', [{ name: 'no steps', kind: 'flow' }], /completion_report_invalid: report\.concepts\[0\]\.steps must be a non-empty array/],
+    ['an unknown kind', [{ ...CONCEPT, kind: 'saga' }], /completion_report_invalid: report\.concepts\[0\]\.kind must be one of flow, subsystem, invariant/],
+    ['more than 5 concepts', Array.from({ length: 6 }, (_, i) => ({ ...CONCEPT, name: `c${i}` })), /completion_report_invalid: report\.concepts holds 6 concepts \(max 5\)/],
+    ['a step without a description', [{ ...CONCEPT, steps: [{ path: 'src/a.ts' }] }], /completion_report_invalid: report\.concepts\[0\]\.steps\[0\]/],
+    ['a repeated name', [CONCEPT, CONCEPT], /completion_report_invalid: report\.concepts\[1\]\.name .*repeats an earlier concept/],
+  ] as const) {
+    it(`refuses ${label} with a named error and stores nothing`, async () => {
+      const { db, id, complete } = seedTask();
+      const r = await complete({ criteria: CRITERIA, concepts });
+      assert.equal(r.isError, true, r.content[0].text);
+      assert.match(String(parseResult(r).error), error);
+      assert.deepEqual({ ...storedReport(db, id) }, { completion_report: null, status: 'running' });
+      db.close();
+    });
+  }
+
+  it('leaves a report without concepts unchanged', async () => {
+    const { db, id, complete } = seedTask();
+    const r = await complete({ criteria: CRITERIA });
+    assert.ok(!r.isError, r.content[0].text);
+    assert.deepEqual(JSON.parse(storedReport(db, id).completion_report!), { criteria: CRITERIA });
+    db.close();
+  });
+});
+
+describe('task_update_status return_line (GH 1959)', () => {
+  function seedTask(commitSha: string | null): { db: ReturnType<typeof tempDB>; id: number } {
+    const db = tempDB();
+    db.run(
+      `INSERT INTO issues (id, objective, description, status, created_at, updated_at)
+       VALUES (1, 'o', 'd', 'open', datetime('now'), datetime('now'))`,
+    );
+    db.run(
+      `INSERT INTO tasks (issue_id, branch_id, title, description, status, files, verification, commit_sha, created_at, updated_at)
+       VALUES (1, 'feat/1959-return', 't', 'd', 'running', '[]', '[]', ?, datetime('now'), datetime('now'))`,
+      [commitSha],
+    );
+    return { db, id: db.get<{ id: number }>('SELECT last_insert_rowid() AS id')!.id };
+  }
+
+  for (const [status, extra, sha] of [
+    ['completed', { commit_sha: '0123456789abcdef0123456789abcdef01234567' }, '01234567'],
+    ['failed', {}, '-'],
+    ['running', { checkpoint: { done: 'half', left: 'rest', files: ['a.ts'] } }, '-'],
+  ] as const) {
+    it(`returns the swe return_line for a ${status} call`, async () => {
+      const { db, id } = seedTask(null);
+      const r = await call(taskTools(db).handlers, 'task_update_status', { agent: 'swe', task_id: String(id), status, ...extra });
+      assert.ok(!r.isError, r.content[0].text);
+      const line = parseResult(r).return_line as string;
+      assert.equal(line, `status=${status} task=${id} sha=${sha}`);
+      assert.match(line, new RegExp(`task=${id}`));
+      assert.match(line, /^[\x20-\x7e]+$/);
+      db.close();
+    });
+  }
+
+  it('cuts a stored commit_sha to its first 8 characters', async () => {
+    const { db, id } = seedTask('abcdef1234567');
+    const r = await call(taskTools(db).handlers, 'task_update_status', { agent: 'swe', task_id: String(id), status: 'failed' });
+    assert.equal(parseResult(r).return_line, `status=failed task=${id} sha=abcdef12`);
+    db.close();
+  });
+
+  it('returns only the outcome, not the task row, however long the spec (GH 3030)', async () => {
+    const { db, id } = seedTask(null);
+    const longSpec = '## Description\n\n' + 'x'.repeat(4000);
+    db.run('UPDATE tasks SET spec_body = ? WHERE id = ?', [longSpec, id]);
+    const sha = '0123456789abcdef0123456789abcdef01234567';
+    const r = await call(taskTools(db).handlers, 'task_update_status', {
+      agent: 'swe', task_id: String(id), status: 'completed', commit_sha: sha,
+    });
+    assert.ok(!r.isError, r.content[0].text);
+    const data = JSON.parse(r.content[0].text) as Record<string, unknown>;
+    assert.deepEqual(Object.keys(data).sort(), ['commit_sha', 'return_line', 'status', 'task_id']);
+    assert.deepEqual(data, {
+      task_id: id,
+      status: 'completed',
+      commit_sha: sha,
+      return_line: `status=completed task=${id} sha=01234567`,
+    });
+    assert.ok(Buffer.byteLength(r.content[0].text) < 300, `result is ${Buffer.byteLength(r.content[0].text)} bytes`);
+    db.close();
   });
 });

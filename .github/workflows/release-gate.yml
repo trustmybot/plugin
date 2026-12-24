@@ -1,8 +1,8 @@
 name: release-gate
 on:
-  # Release gate: fires ONLY on rc tags + manual dispatch.
-  # The stable tag is functionally identical to the green rc, so it isn't re-gated.
-  # Not on dev pushes/PRs — the full gate (incl. L6) is a release-time check.
+  # Release gate, rc/main-only: fires ONLY on rc tags + manual dispatch from rc or main
+  # (ref-guard refuses any other ref). The stable tag is functionally identical to the
+  # green rc, so it isn't re-gated. Dev merges never wait on it.
   push:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+-rc.[0-9]+'
@@ -25,8 +25,30 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  ref-guard:
+    name: Refuse refs other than rc/main
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Allow rc tags and dispatch from rc or main only
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          case "$EVENT:$REF" in
+            push:refs/tags/v*-rc.*|workflow_dispatch:refs/heads/rc|workflow_dispatch:refs/heads/main)
+              echo "release-gate allowed for $EVENT on $REF."
+              ;;
+            *)
+              echo "::error::release-gate is rc/main-only and refuses $EVENT on $REF. Dispatch it from rc instead: gh workflow run release-gate.yml --ref rc (see CONTRIBUTING, Release Phase B)."
+              exit 1
+              ;;
+          esac
+
   verdict-check:
     name: Same-SHA verdict check
+    needs: ref-guard
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -79,52 +101,21 @@ jobs:
           node-version: '22'
 
       - uses: oven-sh/setup-bun@v2
-
-      - name: Cache HuggingFace ONNX model
-        uses: actions/cache@v5
         with:
-          path: ~/.cache/huggingface
-          key: hf-bge-small-${{ hashFiles('mcp/trajectory-server/src/embeddings/model.ts') }}
-          restore-keys: hf-bge-small-
+          bun-version-file: .bun-version
 
       - name: Install deps
-        run: bun install --frozen-lockfile
-
-      - name: Build dist
-        run: bun run build
-
-      - name: Fetch bge-small model from CI-assets release (GitHub CDN — avoids HF 429)
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          set -e
-          MODEL_DIR="$HOME/.cache/huggingface/Xenova/bge-small-en-v1.5"
-          MODEL_FILE="$MODEL_DIR/onnx/model.onnx"
-          EXPECTED_SIZE=133093490   # bytes, verified locally 2026-05-22
-          mkdir -p "$MODEL_DIR/onnx"
-          if [ -f "$MODEL_FILE" ] && [ "$(stat -c%s "$MODEL_FILE" 2>/dev/null || stat -f%z "$MODEL_FILE")" = "$EXPECTED_SIZE" ]; then
-            echo "Model already cached with correct size; skipping download."
-          else
-            # Mirror in the ci-assets-bge-small-en-v1.5 release (Xenova/bge-small-en-v1.5,
-            # MIT). GitHub's asset CDN is token-authed and not rate-limited, unlike
-            # huggingface.co which 429s GH-Actions runners.
-            echo "Downloading model assets from the ci-assets release..."
-            gh release download ci-assets-bge-small-en-v1.5 --repo "$GITHUB_REPOSITORY" \
-              --pattern model.onnx --dir "$MODEL_DIR/onnx" --clobber
-            gh release download ci-assets-bge-small-en-v1.5 --repo "$GITHUB_REPOSITORY" \
-              --pattern 'config.json' --pattern 'tokenizer.json' --pattern 'tokenizer_config.json' \
-              --dir "$MODEL_DIR" --clobber
-            ACTUAL_SIZE=$(stat -c%s "$MODEL_FILE" 2>/dev/null || stat -f%z "$MODEL_FILE")
-            echo "Downloaded $ACTUAL_SIZE bytes (expected $EXPECTED_SIZE)"
-            if [ "$ACTUAL_SIZE" != "$EXPECTED_SIZE" ]; then
-              echo "FAIL: model.onnx size mismatch — asset truncated or wrong" >&2
-              exit 1
-            fi
-          fi
-          ls -la "$MODEL_DIR" "$MODEL_DIR/onnx"
+          bun install --frozen-lockfile
+          (cd dashboard && bun install --frozen-lockfile)
 
-      - name: Run L1-L4 sweep (run-all.sh)
-        run: bash tests/run-all.sh
+      - name: Build the generated payload
+        run: bun run build:payload
+
+      - uses: ./.github/actions/fetch-bge-model
+
+      - name: Run L1-L4 sweep (run-all.ts)
+        run: node --experimental-strip-types tests/run-all.ts
 
       - name: Install Claude Code CLI (required by L6 chain runner)
         if: ${{ inputs.skip_l6 != true && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) }}
@@ -138,9 +129,9 @@ jobs:
           L6_FROM_STEP: ${{ inputs.l6_from_step || '1' }}
         run: |
           if [ "$L6_FROM_STEP" = "1" ]; then
-            bash tests/l5-l6/run-l6-chain.sh --fresh
+            node --experimental-strip-types --experimental-sqlite tests/l5-l6/run-l6-chain.ts --fresh
           else
-            bash tests/l5-l6/run-l6-chain.sh --from "$L6_FROM_STEP"
+            node --experimental-strip-types --experimental-sqlite tests/l5-l6/run-l6-chain.ts --from "$L6_FROM_STEP"
           fi
 
       - name: Upload L6 chain artifacts (on success or failure)
@@ -170,12 +161,16 @@ jobs:
           node-version: '22'
 
       - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
 
       - name: Install deps
-        run: bun install --frozen-lockfile
+        run: |
+          bun install --frozen-lockfile
+          (cd dashboard && bun install --frozen-lockfile)
 
-      - name: Build dist
-        run: bun run build
+      - name: Build the generated payload
+        run: bun run build:payload
 
       - name: Install Claude Code CLI
         run: |
@@ -185,16 +180,43 @@ jobs:
       - name: Run sandbox network probe
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash tests/l5-l6/probes/sandbox-network-probe.sh --check-recorded
+        run: node --experimental-strip-types tests/l5-l6/probes/sandbox-network-probe.ts --check-recorded
 
   install-smoke:
-    name: L0 docker install-smoke
-    # L0 docker smoke stays release-only; PR gate is L1–L4 (run-all.sh).
+    name: L0 install-smoke (${{ matrix.os }})
+    # L0 is the installation test layer: contributors run it locally before a PR;
+    # release-gate also runs it on rc tags and dispatch. Linux runs the driver
+    # inside the Docker image; macOS and Windows run it host-native (GH 1749).
     needs: verdict-check
     if: ${{ needs.verdict-check.outputs.short_circuit != 'true' && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) }}
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v5
-      - name: Run install-smoke
-        run: bash tests/l0-install/run-install-smoke.sh
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+
+      - name: Run install-smoke in Docker
+        if: matrix.os == 'ubuntu-latest'
+        run: node --experimental-strip-types tests/l0-install/run-docker.ts install
+
+      - uses: oven-sh/setup-bun@v2
+        if: matrix.os != 'ubuntu-latest'
+        with:
+          bun-version-file: .bun-version
+
+      - name: Install Claude Code CLI
+        if: matrix.os != 'ubuntu-latest'
+        run: npm install -g @anthropic-ai/claude-code
+
+      - name: Run install-smoke host-native
+        if: matrix.os != 'ubuntu-latest'
+        run: node --experimental-strip-types tests/l0-install/install-smoke.ts

@@ -43,9 +43,9 @@ function wrapHandler(fn: (args: Record<string, unknown>) => Promise<CallToolResu
   };
 }
 
-// A completed task still waits on bro_atomic_close; only closed counts as done.
+// A completed task still waits on code-reviewer and then bro_atomic_close; only closed counts as done.
 function statusLabel(status: string): string {
-  return status === 'completed' ? 'completed (awaiting close)' : status;
+  return status === 'completed' ? 'completed (awaiting review and close)' : status;
 }
 
 export function branchReportMdTools(db: TrajectoryDB): {
@@ -56,7 +56,7 @@ export function branchReportMdTools(db: TrajectoryDB): {
     {
       name: 'branch_report_md',
       description:
-        'Assemble a markdown report scoped to a single (issue_id, branch_id) pair. mode="summary" (default) returns task status + counts + last 5 audit events (~500 tokens). mode="detail" returns full tasks, all audit events, and all validation attempts.',
+        'Markdown report of one (issue_id, branch_id): summary is task status, counts and the last 5 audit events; detail adds full tasks, every audit event and validation attempt.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -77,7 +77,7 @@ export function branchReportMdTools(db: TrajectoryDB): {
   const handlers: Record<string, Fn> = {
     branch_report_md: requireRoles(
       'branch_report_md',
-      ['bro', 'swe', 'pr-reviewer', 'consultant'],
+      ['bro', 'swe', 'code-reviewer', 'consultant'],
       wrapHandler(async (args) => {
         requireArg(args, 'agent');
         const issueId = requireArg(args, 'issue_id') as string;

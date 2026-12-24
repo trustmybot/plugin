@@ -6,13 +6,26 @@ import { normalizeAgent, redactIssue, requireRoles } from '../middleware/agent-s
 import { embedAndStore, topKByCosine } from '../embeddings/store.js';
 import { backfillMissing } from '../embeddings/backfill.js';
 import { resolveIssueRepo } from './audit.js';
+import { parseResponseFormat, responseFormatSchema } from './response-format.js';
 import { toFtsQuery, withFtsGuard } from '../fts-query.js';
 
 type Fn = (args: Record<string, unknown>) => Promise<CallToolResult>;
 
 const ALLOWED_KINDS = new Set(['intent', 'question', 'answer', 'decision', 'note', 'analysis']);
 
+const CROSS_ISSUE_TASK_KINDS = new Set(['note', 'analysis']);
+
 const MAX_BODY_BYTES = 65_536;
+
+// Concise discussion_list keeps decision and intent bodies whole (they carry the
+// issue's binding choices) and cuts every other body to a preview.
+const FULL_BODY_KINDS = new Set(['decision', 'intent']);
+const CONCISE_BODY_CHARS = 200;
+
+const HUMAN_AUTHOR = 'human';
+
+export const HUMAN_AUTHOR_REFUSED =
+  "author_forbidden: discussion_append never writes author='human'. Write the row under your own name and quote the Human verbatim.";
 
 function ok(data: unknown): CallToolResult {
   return { content: [{ type: 'text', text: JSON.stringify(data) }] };
@@ -30,6 +43,18 @@ function requireArg(args: Record<string, unknown>, name: string): unknown {
     throw new Error(`Missing required arg: ${name}`);
   }
   return args[name];
+}
+
+function optionalId(args: Record<string, unknown>, name: string): number | null {
+  const raw = args[name];
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (typeof raw === 'number' && Number.isInteger(raw) && raw > 0) return raw;
+  if (typeof raw === 'string' && /^[1-9][0-9]*$/.test(raw)) return Number(raw);
+  throw new Error(`${name} must be a positive integer id (got ${JSON.stringify(raw)})`);
+}
+
+function agentName(name: unknown): string {
+  return typeof name === 'string' ? name.toLowerCase().replace(/^tmb:/, '') : '';
 }
 
 function wrapHandler(fn: (args: Record<string, unknown>) => Promise<CallToolResult>): Fn {
@@ -56,6 +81,8 @@ export interface DiscussionEntry {
   body: string;
   created_at?: string;
   repo?: string | null;
+  task_id?: number | null;
+  supersedes?: number | null;
 }
 
 /**
@@ -89,10 +116,20 @@ export function insertDiscussion(
   const createdAt = entry.created_at ?? nowISO();
   const repo = entry.repo ?? resolveIssueRepo(db, entry.issue_id);
   const res = db.run(
-    `INSERT INTO discussions (issue_id, author, kind, body, created_at, repo, remote_comment_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO discussions (issue_id, author, kind, body, created_at, repo, remote_comment_id, task_id, supersedes)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT (remote_comment_id) WHERE remote_comment_id IS NOT NULL DO NOTHING`,
-    [entry.issue_id, entry.author, entry.kind, entry.body, createdAt, repo, entry.remote_comment_id ?? null],
+    [
+      entry.issue_id,
+      entry.author,
+      entry.kind,
+      entry.body,
+      createdAt,
+      repo,
+      entry.remote_comment_id ?? null,
+      entry.task_id ?? null,
+      entry.supersedes ?? null,
+    ],
   );
   if (Number(res.changes) === 0) return null;
   const id = Number(res.lastInsertRowid);
@@ -110,7 +147,7 @@ export function discussionTools(db: TrajectoryDB): {
     {
       name: 'discussion_search',
       description:
-        'Search discussions via keyword (FTS5), semantic (cosine), or hybrid (RRF) ranking. Default mode is hybrid. Returns top-K snippets. Use instead of issue_get_with_discussions when you want ranked snippets, not a full dump.',
+        'Search discussions, returning top-K ranked snippets rather than the full dump of issue_get_with_discussions.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -143,23 +180,28 @@ export function discussionTools(db: TrajectoryDB): {
     {
       name: 'discussion_append',
       description:
-        'Append a discussion entry to an issue. Captures conversational intent, questions, answers, decisions, or notes into the SQLite log. issue_id is optional — defaults to the newest open issue (excluding -1), or -1 if no open issues exist. body is capped at 64 KB; larger payloads return a named validation error.',
+        'Append an intent, question, answer, decision or note to an issue. issue_id defaults to the newest open issue other than -1, else -1. body is capped at 64 KB (a named error past it).',
       inputSchema: {
         type: 'object',
         properties: {
           agent: { type: 'string', description: 'Caller agent name' },
           issue_id: { type: 'string', description: 'The issue ID (integer as string). Optional — defaults to the newest open issue, else -1.' },
-          author: { type: 'string', description: 'Author of this entry (agent name or human)' },
+          author: { type: 'string', description: "Author of this entry: an agent name. 'human' is refused; quote the Human verbatim under your own name." },
           kind: {
             type: 'string',
             enum: ['intent', 'question', 'answer', 'decision', 'note', 'analysis'],
             description: 'Entry kind. Default: note',
           },
           body: { type: 'string', description: 'Markdown body of the discussion entry' },
-          verified_human: {
-            type: 'boolean',
+          task_id: {
+            type: 'string',
             description:
-              'Reserved for UserPromptSubmit hook captures only. Must be true when author="human"; agents must never set this on self-authored entries. Gate-only — not persisted.',
+              "Optional — the task the entry belongs to, on this issue (a note or analysis row may name a task on another issue, e.g. world-model feedback). That task's task_brief carries its decision/intent rows; an entry without task_id is issue-level.",
+          },
+          supersedes: {
+            type: 'string',
+            description:
+              'Optional — id of an earlier discussion on this issue that this entry replaces. Only bro or the author of the earlier row may set it. task_brief skips the superseded row; discussion_search still returns it.',
           },
         },
         required: ['agent', 'author', 'body'],
@@ -168,7 +210,7 @@ export function discussionTools(db: TrajectoryDB): {
     {
       name: 'discussion_list',
       description:
-        'Return discussion entries for an issue ordered by created_at ASC. Supports optional fields projection: pass fields=[\'id\',\'kind\',\'author\',\'body\'] to return only those columns (unknown fields return a named error). Used by bro at session resume and by snapshot generation.',
+        "An issue's discussion entries by created_at ASC. Concise by default.",
       inputSchema: {
         type: 'object',
         properties: {
@@ -182,6 +224,9 @@ export function discussionTools(db: TrajectoryDB): {
             items: { type: 'string' },
             description: 'Optional column projection. Allowed: id, issue_id, author, kind, body, created_at. Unknown fields return an error. Default: all columns.',
           },
+          response_format: responseFormatSchema(
+            `cuts body to ${CONCISE_BODY_CHARS} chars with body_truncated: true on rows whose kind is not decision or intent`,
+          ),
         },
         required: ['agent', 'issue_id'],
       },
@@ -189,7 +234,7 @@ export function discussionTools(db: TrajectoryDB): {
     {
       name: 'issue_get_with_discussions',
       description:
-        'Convenience call: returns the issue row + its discussion list + its task list in one round-trip. Default compact mode returns counts + last 10 discussions (configurable via last_n). Pass include_full=true to return all discussions (current full behavior). Respects agent-scoped description redaction.',
+        "An issue row with its discussions and tasks in one call: by default counts + the last_n discussions, all with include_full. The description is redacted per the calling agent's scope.",
       inputSchema: {
         type: 'object',
         properties: {
@@ -410,12 +455,13 @@ export function discussionTools(db: TrajectoryDB): {
 
     discussion_append: requireRoles(
       'discussion_append',
-      ['bro', 'swe', 'pr-reviewer', 'consultant'],
+      ['bro', 'swe', 'code-reviewer', 'consultant'],
       wrapHandler(async (args) => {
         normalizeAgent(args['agent'] as string | undefined);
         const rawIssueId = args['issue_id'] as string | undefined;
         const issueId = rawIssueId != null ? rawIssueId : String(resolveDefaultIssueId(db));
         const author = requireArg(args, 'author') as string;
+        if (String(author).trim().toLowerCase() === HUMAN_AUTHOR) return err(HUMAN_AUTHOR_REFUSED);
         const body = requireArg(args, 'body') as string;
         const kind = (args['kind'] as string | undefined) ?? 'note';
 
@@ -434,21 +480,46 @@ export function discussionTools(db: TrajectoryDB): {
           throw new Error('author must be a non-empty string');
         }
 
-        const verifiedHuman = Boolean(args['verified_human']);
-
-        if (author === 'human' && !verifiedHuman) {
-          throw new Error(
-            'precondition_failed: discussion_append with author="human" requires verified_human=true. This flag must only be set by legitimate UserPromptSubmit hook captures, never by agent self-attribution. Use author="bro" with body citing the human verbatim instead.',
-          );
-        }
-
         const issue = db.get<Issue>('SELECT id FROM issues WHERE id = ?', [issueId]);
         if (!issue) {
           throw new Error(`Not found: issue ${issueId}`);
         }
 
+        const taskId = optionalId(args, 'task_id');
+        if (taskId !== null) {
+          const task = db.get<{ issue_id: number }>('SELECT issue_id FROM tasks WHERE id = ?', [taskId]);
+          if (!task) throw new Error(`Not found: task ${taskId}`);
+          if (task.issue_id !== issue.id && !CROSS_ISSUE_TASK_KINDS.has(kind)) {
+            throw new Error(`task_id ${taskId} belongs to issue ${task.issue_id}, not issue ${issue.id}`);
+          }
+        }
+        const supersedes = optionalId(args, 'supersedes');
+        if (supersedes !== null) {
+          const prior = db.get<{ issue_id: number; author: string }>(
+            'SELECT issue_id, author FROM discussions WHERE id = ?',
+            [supersedes],
+          );
+          if (!prior) throw new Error(`Not found: discussion ${supersedes}`);
+          if (prior.issue_id !== issue.id) {
+            throw new Error(`supersedes ${supersedes} belongs to issue ${prior.issue_id}, not issue ${issue.id}`);
+          }
+          if (normalizeAgent(args['agent']) !== 'bro' && agentName(prior.author) !== agentName(args['agent'])) {
+            throw new Error(
+              `supersedes_forbidden: only bro or the row's author (${prior.author}) may supersede discussion ${supersedes}`,
+            );
+          }
+        }
+
         const now = nowISO();
-        const id = insertDiscussion(db, { issue_id: issueId, author, kind, body, created_at: now });
+        const id = insertDiscussion(db, {
+          issue_id: issueId,
+          author,
+          kind,
+          body,
+          created_at: now,
+          task_id: taskId,
+          supersedes,
+        });
 
         const row = db.get<Discussion>('SELECT * FROM discussions WHERE id = ?', [id]);
 
@@ -463,6 +534,7 @@ export function discussionTools(db: TrajectoryDB): {
       const cursorArg = args['cursor'] as string | undefined;
       const rawOffset = (args['offset'] as number | undefined) ?? 0;
       const fieldsArg = args['fields'] as string[] | undefined;
+      const concise = parseResponseFormat(args) === 'concise';
 
       const ALLOWED_DISCUSSION_FIELDS = new Set(['id', 'issue_id', 'author', 'kind', 'body', 'created_at']);
 
@@ -474,7 +546,11 @@ export function discussionTools(db: TrajectoryDB): {
       }
 
       function projectRow(row: Discussion): Record<string, unknown> {
-        if (!fieldsArg) return row as unknown as Record<string, unknown>;
+        if (!fieldsArg) {
+          const keepWhole = !concise || FULL_BODY_KINDS.has(row.kind) || row.body.length <= CONCISE_BODY_CHARS;
+          if (keepWhole) return row as unknown as Record<string, unknown>;
+          return { ...row, body: row.body.slice(0, CONCISE_BODY_CHARS), body_truncated: true };
+        }
         const out: Record<string, unknown> = {};
         for (const f of fieldsArg) out[f] = (row as unknown as Record<string, unknown>)[f];
         return out;

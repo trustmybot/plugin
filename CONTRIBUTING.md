@@ -1,164 +1,99 @@
 # Contributing to TMB Plugin
 
-Public MIT plugin for Claude Code. Issues, PRs, and real-use reports all welcome — the bugs you hit *using* the plugin are the highest-value reports.
+Public MIT plugin for Claude Code. Issues, PRs and real-use reports are welcome; bugs you hit *using* the plugin are the most valuable reports. You don't need to run TMB to contribute: git, node and bun are enough.
 
-## Ways to contribute
+## Quick start
 
-There are two paths, depending on whether you've been granted access to the repo. Both land the same way — a GitHub pull request into `dev` that a maintainer reviews and merges.
+1. Open or find an issue on `github.com/trustmybot/plugin` (canonical; a GitLab mirror is a backup).
+2. Branch off `dev` as `<type>/<issue>-<slug>` (e.g. `fix/45-gitguards-merge`; types `feat fix refactor chore docs test perf`): `git fetch origin dev && git switch -c <branch> origin/dev`. Without Write access, fork the repo and branch in your fork.
+   Install [Bun](https://bun.sh) at the version in `.bun-version`, then run `bun run setup` once: it installs any missing dependencies and builds the payload.
+3. Make the change with its tests. Locally, run the tests for the paths you touched, `bun run build:tsc` and the L1 lints you touched.
+4. `gh pr create --base dev` with `Closes #N` in the description.
 
-**Fork + pull request (no access needed).** Anyone can contribute this way, with zero permissions granted:
+A maintainer reviews and merges. Nobody pushes to `dev` or `main` directly: branch protection and `mcp/trajectory-server/src/hooks/git-guards.ts` block it. Merging, tagging, publishing and the L6 release gate are maintainer-only ([RELEASE.md](docs/contributing/RELEASE.md)).
 
-1. **Fork** `github.com/trustmybot/plugin` to your own account.
-2. In your fork, branch off `dev`: `<type>/<issue>-<slug>` (same convention as below).
-3. Make the change with tests; `bash tests/run-all.sh` must be green.
-4. Open a **cross-repo pull request** from your fork's branch into `trustmybot/plugin`'s `dev`.
-5. A maintainer reviews and merges it.
+## Branches
 
-A pull request is a *request* — you're asking a maintainer to pull your commits in, and they fulfil it by merging. You never push into `trustmybot/plugin` yourself, so you need no access to the repo at all.
-
-**Collaborator / org-team Write access (trusted members).** Trusted contributors are granted Write access either by a GitHub collaborator invite or by membership in a GitHub Team on the org. With Write access you branch directly inside `trustmybot/plugin` off `dev` — no fork — then open the pull request from that branch. Org and company teammates typically work this way, since access is managed at the team level, rather than each keeping a personal fork.
-
-Either way you still don't push to `dev` or `main` directly — branch protection and `scripts/hooks/git-guards.sh` block that. The pull request is always the merge path.
-
-**You don't need to run TMB itself to contribute** — plain git plus `bash tests/run-all.sh` (L1–L4) is all the local tooling a change requires.
-
-**Maintainer-only steps.** A contributor (fork or collaborator) cannot:
-
-- Merge a pull request into `dev` or `main`.
-- Run the L6 release-gate — it needs the `CLAUDE_CODE_OAUTH_TOKEN` repo secret (forks can't read repo secrets), and it fires only on rc tags plus manual `workflow_dispatch`.
-- Tag a release, publish to a marketplace channel, or cut a GitHub release.
-
-## Platform adapters
-
-Adapters for other agent platforms (Codex, Cursor, OpenCode, Gemini CLI) are welcome — the shared core is deliberately host-neutral so an adapter is edge work, not a fork.
-
-[`docs/adapters/ADAPTER_CONTRACT.md`](docs/adapters/ADAPTER_CONTRACT.md) is the binding standard for that work: read it before writing any adapter code, and walk its conformance checklist in your PR description.
-
-Two things trip up first-time adapter PRs: the full Claude Code suite must stay green on every adapter change (a red reference suite means the adapter reached into shared code), and adapter-doctrine PRs — the contract itself, parity matrices, capability declarations — are merged by a maintainer, never auto-merged.
-
-## TL;DR
-
-1. Open or find a **GitHub** issue. `github.com/trustmybot/plugin` is canonical (a GitLab mirror exists as backup).
-2. Branch off `dev`: `<type>/<issue>-<slug>` (e.g. `fix/45-gitguards-merge`). Types: `feat fix refactor chore docs test perf`. Working from a fork? Branch off `dev` in your fork (see [Ways to contribute](#ways-to-contribute)).
-3. Make the change **with tests**.
-4. `bash tests/run-all.sh` — must be green (L1–L4).
-5. `gh pr create --base dev` — reference the issue (`Closes #N`); pick from the existing [labels](docs/contributing/LABELS.md).
-
-Direct commits to `dev` and `main` are blocked by `scripts/hooks/git-guards.sh` + branch protection — always work on a branch and PR.
-
-## Branches & channels
-
-| Branch | Role | Marketplace channel |
+| Branch | Role | Channel |
 |---|---|---|
-| `main` | stable tip; version tags live here | `tmb@trustmybot` (catalog `trustmybot/marketplace`) |
-| `rc` | fast-forwarded to the `vX.Y.Z-rc.N` tag under validation | `tmb@trustmybot-rc` (catalog `trustmybot/marketplace-rc`) |
-| `dev` | integration trunk; all PRs land here first | — (not published) |
+| `dev` | integration trunk; every PR lands here | `tmb@trustmybot-dev`, served from `dev-build` |
+| `dev-build` | CI-stamped runtime-only copy of `dev`; never edited by hand | |
+| `rc` | the `vX.Y.Z-rc.N` tag under validation | `tmb@trustmybot-rc` |
+| `main` | stable; version tags live here | `tmb@trustmybot` |
 
-### Branching & merging
+- One concern per branch. Delete it on merge (`--delete-branch`).
+- All integration goes through PRs; never `git merge` into `dev` or `main` locally.
+- `dev` merges through the merge queue once checks are green; GitHub auto-merge is off. Prompt-surface PRs (`agents/`, `skills/`, `commands/`, `templates/`, `CLAUDE.md`) also need a maintainer's review of the PR itself.
+- Prompt engineering follows [`docs/prompt-engineering/`](docs/prompt-engineering/README.md): move every rule a check can decide into the [deterministic layer](docs/prompt-engineering/DETERMINISTIC_LAYER.md), and grade every new or changed prompt A on the [judgment-layer rubric](docs/prompt-engineering/JUDGMENT_LAYER.md#grading-a-prompt). While a batch of issues is worked autonomously, prompt surfaces freeze: prefer a hook, MCP or schema fix, or file an issue for maintainer review.
 
-1. **Feature branches come from `dev`** and are named by git convention (`feat/`, `fix/`, `docs/`, `chore/`, `test/` + slug). One concern per branch. Fetch in the same step you branch: `git fetch origin dev && git switch -c <branch> origin/dev`. A stale `origin/dev` makes `dist/` and CHANGELOG conflict at merge, and since local merges are blocked the only fix is redoing the work on a fresh branch.
-2. **Nothing merges to `main` except `dev`** — and only when `dev` carries an rc tag whose release-gate CI passed (Phases B–C of Release). Promotion is a **merge commit** (Phase D). *Exception:* docs-only changes that need no functionality test may merge to `main` directly — and must be mirrored back to `dev` in the same sitting so the branches never drift.
-3. **Typical feature workflow:** branch from `dev` → implement → local L0–L4 green → PR → `dev`. If your branch is the **last one planned before a release**, also run the local L6 chain — at that point you're in the Release workflow (Phase B); follow it.
-4. **All integration goes through GitHub PRs** — `gh pr create` / `gh pr merge`. Never `git merge` locally, never push directly to `dev` or `main`. Rule 5's merge-on-green is carried out by hand: GitHub auto-merge is disabled on this repo, so `--auto` merges at once instead of waiting. Wait for green checks, then merge without `--auto`.
-5. **Merge policy by surface:** code / docs / tests PRs auto-merge once checks are green. Prompt-surface PRs (`agents/`, `skills/`, `commands/`, `templates/`, `CLAUDE.md`) never auto-merge — a maintainer reviews the PR itself.
-6. **CI-affecting changes** (workflows, gate scripts, L5/L6 harness) must pass a full release-gate `workflow_dispatch` on the feature branch *before* merge — `dev` stays green at all times; a tag-triggered gate is never the first time CI sees your change. Also, after a PR touching `tests/`, `scripts/` or `.github/workflows/` merges, dispatch `release-gate.yml` on `dev` (`gh workflow run release-gate.yml --ref dev`) so CI-only breakage surfaces before rc time.
-7. **Delete branches on merge** (`--delete-branch`); a stale branch is a future wrong-base.
-8. **Prompt engineering follows [`docs/prompt-engineering/DETERMINISM.md`](docs/prompt-engineering/DETERMINISM.md)** — grade every new or changed prompt against its rubric; nothing ships below **A-**.
-9. **Prompt surfaces freeze during autonomous batches.** While a batch of issues is being worked autonomously, `agents/`, `skills/`, `commands/`, `templates/` and `CLAUDE.md` are frozen: prefer a hook, MCP or schema fix; if only a prompt change will do, file an issue for maintainer review instead.
+## CI
 
-## CI (GitHub Actions)
+- `pr-check.yml` runs the dashboard tests and the L1 lints. On a PR it runs only the L1 steps whose inputs the PR changes ([L1 lint bundles](#l1-lint-bundles)); a PR touching a shared input and every merge_group run get the full L1.
+- `.github/workflows/dev-build.yml` reruns L1 on every push to `dev` (its `l1` job), so a merge that breaks an L1 rule turns `dev` red; its `stamp` job publishes the dev build and is not a gate.
+- The full L1–L4 sweep, L6 and L0 run only at the rc release gate ([RELEASE.md](docs/contributing/RELEASE.md#release-gate)). CI-only breakage surfaces there.
 
-`.github/workflows/release-gate.yml` is **not** wired to dev pushes or PRs — it runs only on:
-- **rc tags (`vX.Y.Z-rc.N`) + manual dispatch** → L1–L4 **+ L6 chain** (`tests/l5-l6/run-l6-chain.sh`) **+ L0 docker install-smoke**. Stable tags do not fire the gate; the stable cut consumes the promoted rc's verdict.
+### L1 lint bundles
 
-Per-PR validation to `dev` is the **local L0–L4 sweep (`tests/run-all.sh`) + pr-reviewer** — there is no automatic PR-CI on `dev`. CI-affecting changes additionally run a `workflow_dispatch` release-gate on the feature branch before merge (rule 6 above).
-
-L6 needs the `CLAUDE_CODE_OAUTH_TOKEN` repo secret; chain logs upload as a run artifact.
+- Each L1 step declares its inputs: the globs of the repo paths it reads. A step that reads the whole tree declares `**`, and a step with no inputs fails the run.
+- `node --experimental-strip-types tests/run-all.ts --l1-changed --base origin/dev` runs only the steps whose inputs match a path changed in `origin/dev...HEAD`. Without `--base` it diffs against `TMB_LINT_BASE_SHA`; with neither, or when the diff fails, it runs the full L1.
+- A change to a shared input runs the full L1, because every step reads it: `package.json`, `bun.lock`, any `tsconfig*.json`, the test orchestrator, `tests/l1-lint/`, `tests/lib/` or `.config/tmb/`.
+- The docs bundle is what a Markdown-only change runs: markdownlint (rules in `.markdownlint-cli2.jsonc`, each disabled rule with its reason) and the Mermaid parse check, both over the tracked Markdown, plus the other lints that read Markdown or the whole tree, such as the link check.
 
 ## Issues & PRs
 
-### Milestones
+- Every issue and PR carries a milestone: the release expected to ship it. Re-milestone it if it slips.
+- A PR that resolves an issue says `Closes #N` in its description; a mention in a comment does not link. A PR with no issue says so in one line.
+- GitHub's auto-close does not fire on `dev`, so whoever merges closes the issue with a comment naming the PR and commit (e.g. "Fixed in #530 @ `af89a30`").
 
-- Every issue and every PR carries a milestone — the release expected to ship it. Assign at creation; re-milestone if it slips (never leave one unmilestoned).
-- Milestone hygiene is part of the release ritual: Phase A isn't done while the milestone has open items — close them, move them, or ship them.
+### Filing an issue
 
-### Issue ↔ PR linkage
-
-- A PR that resolves an issue (the normal case) declares it with a closing keyword in the PR **description** — `Closes #N` / `Fixes #N` — so GitHub links the two bidirectionally. Comment-mentions don't create links; use the description.
-- PRs merge into `dev`, where GitHub's auto-close does not fire. Whoever merges closes the issue manually with a comment naming the PR and landing commit (e.g. "Fixed in #530 @ `af89a30`"). The issue is closed only after its PR is merged, never before.
-- A PR with no issue (release mechanics, typo-class fixes) says so in its description in one line.
-
-### Filing issues
-
-- **Validate every new defect against `dev`, not the installed plugin cache** (which lags `dev`). Replay it against the `dev` source with an isolated `HOME`/`TMPDIR`, search `git log origin/dev` for an existing fix, and check open local tasks. Classify it VALID, FIXED_ON_DEV, FALSE_ALARM or NEEDS_DECISION, with file:line or commit evidence.
-- **Workflow breaches get an issue.** When any agent (bro included) breaks a documented workflow rule, file an issue whose title starts `workflow-violation:`, naming the rule, what happened, and a fix that moves enforcement into a hook or the MCP server.
-
-## Release
-
-`scripts/maintenance/bump-version.sh <version>` keeps the version in sync across the Claude manifest, Codex manifest, workspace package, MCP package, and lockfile.
-
-**Phase A — candidate**
-1. Land everything intended for the release on `dev` via the normal PR flow (auto-merge policy applies). A contributor's feature PR never sets a `-rc.N` or other prerelease suffix in a version bump; release identity is the maintainer's call.
-2. Bump PR on a branch off `dev`: `bump-version.sh X.Y.Z-rc.N` + a `## vX.Y.Z-rc.N` CHANGELOG section → PR → `dev`.
-
-**Phase B — local pre-flight**
-3. Run the full local L6 chain (`bash tests/l5-l6/run-l6-chain.sh`) on the exact `dev` tree you intend to tag. **15/15 green clears you to cut the rc tag** — this is pre-flight to keep the tagged CI gate from going red, not the sign-off itself (that's Phase C, step 8). Before tagging, also dispatch release-gate on `dev` (`gh workflow run release-gate.yml --ref dev`) and tag only on green.
-4. On any step failure: reproduce and debug with the matching L5 row (`bash tests/l5-l6/run-l5.sh <row>`), fix on `dev` through the normal flow, then **resume the chain from the failed step** (`run-l6-chain.sh --from <step>`). Iterate until the chain completes. An L6 step that needs the network is made hermetic (a fixture env var or fixture file), never re-rolled until it passes.
-5. Whether the resumed 15/15 clears you to tag depends on what the fix touched:
-   - Fix confined to **test fixtures, scorers, or docs** → the resumed pass stands; tag.
-   - Fix touched **runtime** (`mcp/`, `scripts/hooks/`, schema, `agents/`, `skills/`, `commands/`, `CLAUDE.md`) → finish with **one full fresh chain**, because steps before the failure ran on pre-fix code and their green doesn't transfer.
-
-**Phase C — rc**
-6. Tag `vX.Y.Z-rc.N` on `dev`, push — this fires the CI release-gate (L1–L4 + L6 + L0) that is the sign-off (step 8). Fast-forward the `rc` branch to the tag.
-7. **Publish to the rc channel**: run `bash scripts/publish-rc-channel.sh` — it clones `trustmybot/marketplace-rc`, points `plugins[].source.ref` at the new rc tag, writes the channel README if missing, and pushes. Installs of `tmb@trustmybot-rc` now serve the rc. (Refuses non-rc versions; verifies the tag is on origin first; idempotent; `--dry-run` previews, `--yes` skips the prompt.)
-8. The CI release-gate (L1–L4 + L6 + L0) on the exact tree you tag is the gate — the automated layers are the sole sign-off. If it goes red, re-pin the rc channel to the previous rc (`bash scripts/publish-rc-channel.sh <prev> --yes`) and delete the rc tag.
-
-**Phase D — stable**
-9. Final bump PR (`X.Y.Z`) → `dev`.
-10. **Functional-identity rule**: the stable tag must be functionally identical to the latest green rc — identical in what users install. Permitted deltas after the rc (non-shipping surfaces): version manifests, CHANGELOG, `docs/`, README-class files, `tests/`, `.github/workflows/`. Anything that ships — plugin code, prompts, hooks, MCP server, schema — invalidates the rc: cut `rc.N+1` and repeat Phases B–C.
-11. Promotion PR `dev → main` as a **merge commit**; merge.
-12. `git checkout main && git pull`, then `bash scripts/release.sh` — it tags `v<plugin.json version>` on `main` HEAD, pushes the tag, cuts the GitHub release from the matching CHANGELOG section, and runs the Docker install canary. Each step asks y/N and skips if already done (safe to re-run); it refuses off-`main`, on a dirty tree, or on a version/CHANGELOG mismatch.
-13. The stable catalog (`trustmybot/marketplace`) pins `ref: "main"` — promotion updates it automatically; no catalog edit.
-14. **Re-pin the rc channel to the stable tag**: `release.sh` step 6 does this automatically — it runs `bash scripts/publish-rc-channel.sh --stable-repin --yes <version>`, which points `trustmybot/marketplace-rc`'s `plugins[].source.ref` at the new `vX.Y.Z` so rc-channel installs converge on the released build between rc cycles (idempotent; fail-forward — the release is already public). Manual fallback if the step was skipped or failed: `bash scripts/publish-rc-channel.sh --stable-repin <version>`.
-15. **Canary red = fix-forward immediately** — the release is already public. Diagnose before announcing; never delete the tag.
+- Use an issue form (Bug, Improvement, Feature, Research); blank issues are disabled. Every issue carries one type, one priority and one area ([LABELS.md](docs/contributing/LABELS.md)); triage adds `needs-triage` until it does.
+- Validate a defect against `dev`, not the installed plugin, which lags it: replay it on the `dev` source with an isolated `HOME`/`TMPDIR`, search `git log origin/dev` for a fix, and classify it VALID, FIXED_ON_DEV, FALSE_ALARM or NEEDS_DECISION with file:line or commit evidence.
+- When an agent breaks a documented workflow rule, file an issue titled `workflow-violation: …` naming the rule, what happened, and a fix that moves the rule into a hook or the MCP server.
 
 ## Writing code & tests
 
-- Self-documenting code; prefer deletion over addition; match the file's existing patterns. TypeScript for the MCP server, Bash for hooks. Emoji + Conventional Commit messages.
-- Every change ships its test: MCP → `mcp/trajectory-server/src/test/*.test.ts`; hook → `tests/l3-integration/hooks/*.test.sh`; new enforcement → a lint in `tests/l1-lint/`.
-- Prompt / skill / doc changes have no automated test — they rely on the CI release-gate (L0–L6) and PR review for sign-off.
-- A task's `verification[]` exercises the layer that guards the surface it touches: hooks → the L3 hooks runner; migrations and destructive SQL → the L1 lints; `scripts/` or `mcp/trajectory-server/src/` → the whole `tests/l1-lint/` loop, not a hand-picked subset; MCP `dist/` → `dist-fresh`. Use at most one L3 runner per task, because the verification gate has one time budget (`verification_timeout_s`).
-- MCP unit tests run via `cd mcp/trajectory-server && bun run test`, never bare `bun test` (bun's runner cannot load `node:sqlite`).
-- Verify the committed bundle with `git show <sha>:mcp/trajectory-server/dist/<file>.js` before any probe that rebuilds, since a rebuild overwrites the working-tree copy.
-- A migration task's `files[]` covers every test that asserts the schema version or table set, the whole `mcp/trajectory-server/dist/` dir, and every reader of a changed key or column.
-- Prose and comment lines are not hard-wrapped at 80 columns.
+- Self-documenting code; prefer deletion over addition; match the file's patterns. Emoji + Conventional Commit messages. Prose lines are not hard-wrapped.
+- No new shell: hooks, scripts and tools are TypeScript unless nothing else can run (GH 1692).
+- Every change ships its test: MCP → `mcp/trajectory-server/src/test/*.test.ts`; hook → a node:test suite `mcp/trajectory-server/src/test/<name>-l3.test.ts` ([tests/README.md](tests/README.md)); new deterministic check → a lint in `tests/l1-lint/`. Prompt and doc changes rely on review and the rc gate.
+- Run MCP unit tests with `cd mcp/trajectory-server && bun run test`, never bare `bun test` (bun's runner cannot load `node:sqlite`).
+- A task's `verification[]` exercises the layer guarding what it touches: hooks → their `*-l3.test.ts` suites; migrations and destructive SQL → the L1 lints; `scripts/` or `mcp/trajectory-server/src/` → the whole `tests/l1-lint/` loop. Use at most one L3 runner per task (the gate has one `verification_timeout_s` budget).
+- A migration task's `files[]` covers every test asserting the schema version or table set and every reader of a changed key or column. A schema change also rebuilds `docs/architecture/ERD.md` and sets the tool's `requireRoles(...)` list.
+- A migration takes its schema version when it merges, not when it is planned. Docs, specs and issues name planned schema work by its issue number; the PR that merges second rebases and takes the next version. Only a real dependency fixes an order: session records merge before the lane registry, which stores the session that holds a lane.
+- Workflow state (issues, tasks, discussions, validation) goes through MCP tools into SQLite, never onto disk.
+- DB vocabularies live in [ENUMS.md](docs/contributing/ENUMS.md): a new value goes in the code and that doc in the same PR (`enums-stable.test.mjs`).
+- Rules about developing TMB stay in these dev docs and tests; shipped surfaces carry only what a user's project needs ([PHILOSOPHY.md §2](docs/architecture/PHILOSOPHY.md#2-dev-vs-user-runtime-boundary)).
 
-## Pre-PR checklist
+### Naming: one stem per feature
 
-- [ ] `bash tests/run-all.sh` green.
-- [ ] Tests added or updated.
-- [ ] Workflow state (issues, tasks, discussions, validation) goes through MCP tools into SQLite — never onto disk.
-- [ ] `CHANGELOG.md` updated for user-visible changes.
-- [ ] Schema change → rebuild `docs/architecture/ERD.md` + update the `requireRoles` matrix in `mcp/trajectory-server/src/middleware/agent-scope.ts`.
-- [ ] PR names the issue (`Closes #N`).
+Every surface of a feature uses one stem in its own case: `skills/tmb_<stem>/`, `<stem>_<verb>` MCP tools and audit events, `<stem>[-<verb>]` source and test files, `TMB_<STEM>_*` env vars. `cheatcode` is the model (`tmb_cheatcode`, `cheatcode_*`, `src/tools/cheatcode-*.ts`). Pick a short, vivid stem the codebase doesn't already use generically, and scope a rename to the feature's identifiers, never a blanket replace. `skill-frontmatter.test.mjs` and `skill-catalog-sync.test.mjs` hold skill names; review holds the rest.
 
-## Design principles
+### File headers
 
-1. **SQLite is canonical state.** Files are for SE convention (README / CHANGELOG / ADR) or agent context (prompts / skills / rules). Issues, tasks, discussions, and validation live in the trajectory DB.
-2. **No bypass.** Every code change runs Human → bro → SWE, with bro as the task gate (verifies SWE's return) and pr-reviewer as the push gate (fires at `git push`). Bro never edits source.
-3. **Two-layer agents.** bro is a CLAUDE.md persona; `swe` / `pr-reviewer` ship globally in `agents/`; consultants are templates instantiated per project. A local `.claude/agents/<name>.md` overrides the global.
-4. **Lego layering.** Agent file = identity (immutable); the `skills:` array = capabilities (extend via `tmb_skill-creator`); spawn prompt = per-call context. Add behavior through skills, not by editing the template body.
-5. **Server-enforced chain.** `requireRoles` in the MCP server rejects out-of-role calls — doctrine is wire-enforced, not prompt discipline.
-6. **Dev rules stay in dev docs.** Rules about developing TMB itself (release flow, L0–L6 harness, milestones, contributor workflow) live in `CONTRIBUTING.md`, `docs/`, the test-level READMEs and the tests themselves. Shipped surfaces (`CLAUDE.md`, `agents/`, `skills/`, `commands/`, `hooks/`, `templates/`) carry only what a user's project needs; TMB's own developers use TMB like any other user. See [`PHILOSOPHY.md` §3](docs/architecture/PHILOSOPHY.md#3-dev-vs-user-runtime-boundary).
+A new `*.ts`, `*.tsx` or `*.sh` file opens with a one-line comment saying what it is for; the world model shows that line as the file's purpose.
 
-## Scope
+```ts
+// Ranks cheatcode hits by embedding similarity and recency.
+```
 
-Enterprise features (SSO, RBAC, SOC2, multi-tenant) are deferred until real paying-customer demand; focus stays on the solo/small-team workflow. Only `.claude-plugin/` is implemented today — other platform manifests are placeholders (see [`docs/reference/MULTI_PLATFORM.md`](docs/reference/MULTI_PLATFORM.md)).
+Not a changelog line, a banner or the file name restated. `purpose-header.test.mjs` checks new files under `src/`, `mcp/*/src/`, `dashboard/web/`, `dashboard/server/`, `scripts/` and `skills/*/scripts/`; tests, fixtures, `dist/`, `.d.ts` and generated files are exempt.
 
-## Security
+### Changelog fragments
 
-Report vulnerabilities privately — see [`SECURITY.md`](SECURITY.md). Don't open public issues for them.
+A user-visible change adds one file under [`changelog.d/`](changelog.d/README.md) and never edits `CHANGELOG.md` (`changelog-current.test.mjs` fails that outside a version bump; a redaction-only edit passes, even beside a fragment). At release, `bump-version.ts` folds the fragments into the version's section.
 
-## License
+### Generated files
 
-MIT. By contributing, you agree your contribution is MIT-licensed. Be direct in reviews — engineering project, not a social graph.
+Never edit these by hand. All but the last are git-ignored and built by `bun run build:payload` (worktrees and the test runner build first):
+
+| File | Generated by |
+|---|---|
+| `mcp/trajectory-server/dist/**` | `npm run build` in `mcp/trajectory-server` |
+| `scripts/hooks/lib/audit-events.txt` | `npm run build` (`gen-enums-doc.mjs --txt`) |
+| `scripts/hooks/lib/data-contracts.json` | `emit-data-contracts.mjs` |
+| `dashboard/dist/**` | `bun run build` in `dashboard` |
+| the `audit.event_type` section of `docs/contributing/ENUMS.md` (committed) | `gen-enums-doc.mjs --doc`; rerun and commit after a merge changes `audit-events.ts` |
+
+## Security and license
+
+Report vulnerabilities privately per [`SECURITY.md`](SECURITY.md), never in a public issue. Contributions are MIT-licensed.

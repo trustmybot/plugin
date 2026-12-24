@@ -10,7 +10,8 @@ import { taskTools } from '../tools/tasks.js';
 import { compositeTools } from '../tools/composites.js';
 import { reportTools } from '../tools/reports.js';
 import { branchReportMdTools } from '../tools/branch_report_md.js';
-import { GATE_SKIP_RECORDED_SQL, HAS_PASS_SQL, taskHasPassingReview } from '../tools/lifecycle.js';
+import { AGILE_QUEUED_SQL, HAS_PASS_SQL } from '../review-sql.js';
+import { recordReviewQueuedIfUnreviewed, taskHasPassingReview } from '../tools/lifecycle.js';
 import { upsertRepoRemotes } from '../repos/remotes.js';
 
 type RawResult = { content: Array<{ type: string; text: string }>; isError?: boolean };
@@ -68,7 +69,7 @@ function openRun(db: TrajectoryDB, taskId: number, agentType: 'bro' | 'swe'): vo
 function recordVerdict(db: TrajectoryDB, taskId: number, verdict: 'pass' | 'fail', at: string): void {
   const n = (db.get<{ n: number }>('SELECT COUNT(*) AS n FROM validation_attempts WHERE task_id = ?', [taskId])?.n ?? 0) + 1;
   db.run(
-    `INSERT INTO validation_attempts (task_id, attempt_n, agent, verdict, mcp_available, created_at) VALUES (?, ?, 'pr-reviewer', ?, 1, ?)`,
+    `INSERT INTO validation_attempts (task_id, attempt_n, agent, verdict, mcp_available, created_at) VALUES (?, ?, 'code-reviewer', ?, 1, ?)`,
     [taskId, n, verdict, at],
   );
 }
@@ -76,6 +77,13 @@ function recordVerdict(db: TrajectoryDB, taskId: number, verdict: 'pass' | 'fail
 function recordVerificationPass(db: TrajectoryDB, issueId: number, taskId: number, sha: string, at: string): void {
   db.run(
     `INSERT INTO audit (issue_id, from_node, event_type, summary, content_json, created_at) VALUES (?, 'bro', 'bro_verification_pass', 'ok', ?, ?)`,
+    [issueId, JSON.stringify({ task_id: taskId, commit_sha: sha }), at],
+  );
+}
+
+function recordHandoff(db: TrajectoryDB, issueId: number, taskId: number, sha: string, at: string): void {
+  db.run(
+    `INSERT INTO audit (issue_id, from_node, event_type, summary, content_json, created_at) VALUES (?, 'bro', 'review_handoff', 'handoff', ?, ?)`,
     [issueId, JSON.stringify({ task_id: taskId, commit_sha: sha }), at],
   );
 }
@@ -271,6 +279,21 @@ describe('issue_close: review evidence for closed tasks', () => {
     db.close();
   });
 
+  it('GH 2412: the newest verdict gates: a fail after an anchored pass is no pass until a newer pass is appended', () => {
+    const db = tempDB();
+    const issue = seedIssue(db);
+    const t = seedTask(db, issue, 'closed', { commit: 'abc1234' });
+    recordVerificationPass(db, issue, t, 'abc1234', iso(-4 * HOUR));
+    recordVerdict(db, t, 'pass', iso(-3 * HOUR));
+    assert.equal(taskHasPassingReview(db, t), true);
+    recordVerdict(db, t, 'fail', iso(-2 * HOUR));
+    assert.equal(taskHasPassingReview(db, t), false, 'the newest row is a fail');
+    assert.equal(db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM tasks t WHERE t.id = ? AND NOT ${HAS_PASS_SQL}`, [t])!.n, 1, 'NOT HAS_PASS_SQL negates the whole rule');
+    recordVerdict(db, t, 'pass', iso(-HOUR));
+    assert.equal(taskHasPassingReview(db, t), true, 'a newer pass counts again');
+    db.close();
+  });
+
   it('a pass at an escalated commit A never covers a close at commit B', async () => {
     const db = tempDB();
     const issue = seedIssue(db);
@@ -313,38 +336,88 @@ describe('issue_close: review evidence for closed tasks', () => {
     db.close();
   });
 
-  it('close-issue-on-merge.sh carries byte-identical copies of the review rule', () => {
-    const hook = readFileSync(
-      join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..', 'scripts', 'hooks', 'close-issue-on-merge.sh'),
-      'utf8',
+  const recordLegacyIntegrated = (db: TrajectoryDB, issueId: number, taskId: number, reviewed: string, next: string, at: string, fromNode = 'hook:integrate'): void => {
+    db.run(
+      `INSERT INTO audit (issue_id, from_node, event_type, summary, content_json, created_at) VALUES (?, ?, 'task_integrated', 'integrated', ?, ?)`,
+      [issueId, fromNode, JSON.stringify({ task_id: taskId, reviewed_sha: reviewed, commit_sha: next, base: 'dev', run_id: 1 }), at],
     );
-    const shellVar = (name: string): string => {
-      const m = new RegExp(`^${name}="([^"]*)"$`, 'm').exec(hook);
-      assert.ok(m, `${name} not found in close-issue-on-merge.sh`);
-      return m[1]!.replace(/\\\$/g, '$');
+    db.run('UPDATE tasks SET commit_sha = ? WHERE id = ?', [next, taskId]);
+  };
+
+  it('GH 2546: a legacy hook:integrate row with no review_anchor_at carries the reviewed SHA anchor, so issue_close closes', async () => {
+    const db = tempDB();
+    const issue = seedIssue(db);
+    const t = seedTask(db, issue, 'closed', { commit: 'aaaaaaa' });
+    recordVerificationPass(db, issue, t, 'aaaaaaa', iso(-3 * HOUR));
+    recordVerdict(db, t, 'pass', iso(-2 * HOUR));
+    recordLegacyIntegrated(db, issue, t, 'aaaaaaa', 'bbbbbbb', iso(-HOUR));
+    assert.equal(taskHasPassingReview(db, t), true);
+    const close = await call(issueTools(db, DB_PATH).handlers, 'issue_close', { agent: 'bro', issue_id: String(issue) });
+    assert.ok(!close.isError, JSON.stringify(parse(close)));
+    assert.equal(issueStatus(db, issue), 'closed');
+    db.close();
+  });
+
+  it('GH 2546: a chain of legacy rows A→B, B→C carries the pass on A to C', () => {
+    const db = tempDB();
+    const issue = seedIssue(db);
+    const t = seedTask(db, issue, 'closed', { commit: 'aaaaaaa' });
+    recordVerificationPass(db, issue, t, 'aaaaaaa', iso(-4 * HOUR));
+    recordVerdict(db, t, 'pass', iso(-3 * HOUR));
+    recordLegacyIntegrated(db, issue, t, 'aaaaaaa', 'bbbbbbb', iso(-2 * HOUR));
+    recordLegacyIntegrated(db, issue, t, 'bbbbbbb', 'ccccccc', iso(-HOUR));
+    assert.equal(taskHasPassingReview(db, t), true);
+    db.close();
+  });
+
+  it('GH 2546: a legacy row stays fail-closed for another author, an unanchored reviewed SHA, a newer fail and an early pass', async () => {
+    const legacyTask = (fromNode = 'hook:integrate', anchorSha = 'aaaaaaa', passAt = iso(-2 * HOUR)): { db: TrajectoryDB; issue: number; t: number } => {
+      const db = tempDB();
+      const issue = seedIssue(db);
+      const t = seedTask(db, issue, 'closed', { commit: 'aaaaaaa' });
+      recordVerificationPass(db, issue, t, anchorSha, iso(-3 * HOUR));
+      recordVerdict(db, t, 'pass', passAt);
+      recordLegacyIntegrated(db, issue, t, 'aaaaaaa', 'bbbbbbb', iso(-HOUR), fromNode);
+      return { db, issue, t };
     };
-    assert.equal(shellVar('_CIM_HAS_PASS'), HAS_PASS_SQL);
-    assert.equal(shellVar('_CIM_SKIP_RECORDED'), GATE_SKIP_RECORDED_SQL);
+    const cases: Array<[string, () => { db: TrajectoryDB; issue: number; t: number }]> = [
+      ['another author', () => legacyTask('hook:other')],
+      ['an unanchored reviewed SHA', () => legacyTask('hook:integrate', 'fffffff')],
+      ['a pass before the reviewed SHA bro_verification_pass', () => legacyTask('hook:integrate', 'aaaaaaa', iso(-4 * HOUR))],
+      ['a newer fail', () => {
+        const c = legacyTask();
+        recordVerdict(c.db, c.t, 'fail', iso(-HOUR / 2));
+        return c;
+      }],
+    ];
+    for (const [name, build] of cases) {
+      const { db, issue, t } = build();
+      assert.equal(taskHasPassingReview(db, t), false, name);
+      const close = await call(issueTools(db, DB_PATH).handlers, 'issue_close', { agent: 'bro', issue_id: String(issue) });
+      assert.equal(parse(close)['error'], 'tasks_without_review', name);
+      db.close();
+    }
   });
 
-  it('cleanup-worktree-on-task-close.sh carries a byte-identical copy of the pass rule', () => {
-    const hook = readFileSync(
-      join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..', 'scripts', 'hooks', 'cleanup-worktree-on-task-close.sh'),
-      'utf8',
-    );
-    const m = /^_CWC_HAS_PASS="([^"]*)"$/m.exec(hook);
-    assert.ok(m, '_CWC_HAS_PASS not found in cleanup-worktree-on-task-close.sh');
-    assert.equal(m[1]!.replace(/\\\$/g, '$'), HAS_PASS_SQL);
+  const gateSource = (gate: string): string =>
+    readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'src', 'hooks', `${gate}.ts`), 'utf8');
+
+  it('the close-issue-on-merge gate queries the shared review rule', () => {
+    const src = gateSource('close-issue-on-merge');
+    assert.match(src, /^import \{ GATE_SKIP_RECORDED_SQL, HAS_PASS_SQL \} from '\.\.\/review-sql\.js';$/m);
+    assert.match(src, /AND NOT \$\{HAS_PASS_SQL\} AND NOT \$\{GATE_SKIP_RECORDED_SQL\}/);
   });
 
-  it('integrate.sh carries a byte-identical copy of the pass rule', () => {
-    const script = readFileSync(
-      join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..', 'skills', 'tmb_planning', 'scripts', 'integrate.sh'),
-      'utf8',
-    );
-    const m = /^_INT_HAS_PASS="([^"]*)"$/m.exec(script);
-    assert.ok(m, '_INT_HAS_PASS not found in integrate.sh');
-    assert.equal(m[1]!.replace(/\\\$/g, '$'), HAS_PASS_SQL);
+  it('the cleanup-worktree-on-task-close gate queries the shared pass rule', () => {
+    const src = gateSource('cleanup-worktree-on-task-close');
+    assert.match(src, /^import \{ HAS_PASS_SQL \} from '\.\.\/review-sql\.js';$/m);
+    assert.match(src, /t\.status='closed' AND \$\{HAS_PASS_SQL\}/);
+  });
+
+  it('cli.js integrate queries the shared pass rule', () => {
+    const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'src', 'cli', 'integrate.ts'), 'utf8');
+    assert.match(src, /^import \{ HAS_PASS_SQL, REVIEW_ANCHOR_AT_SQL \} from '\.\.\/review-sql\.js';$/m);
+    assert.match(src, /\|\| COALESCE\(\$\{REVIEW_ANCHOR_AT_SQL\}, ''\) \|\| char\(10\) \|\| \$\{HAS_PASS_SQL\}\n  FROM tasks t WHERE t\.id = /);
   });
 
   it('waive_review + reason closes and writes review_gate_waived per task', async () => {
@@ -392,7 +465,7 @@ describe('issue_close: review evidence for closed tasks', () => {
     db.close();
   });
 
-  for (const [event, author] of [['review_gate_waived', 'pr-reviewer'], ['review_gate_bypassed', 'pr-reviewer'], ['review_gate_waived', 'hook:close-issue-on-merge']]) {
+  for (const [event, author] of [['review_gate_waived', 'code-reviewer'], ['review_gate_bypassed', 'code-reviewer'], ['review_gate_waived', 'hook:close-issue-on-merge']]) {
     it(`a ${event} row authored by ${author} does not unblock the close`, async () => {
       const db = tempDB();
       const issue = seedIssue(db);
@@ -450,6 +523,68 @@ describe('review_gate_bypassed on non-atomic closes', () => {
     ]);
     db.close();
   });
+});
+
+describe('GH 2225 T5: task_update_status under workflow_mode agile queues the close', () => {
+  const setMode = (db: TrajectoryDB, mode: string): void => {
+    db.run(
+      `INSERT INTO plugin_config (key, value_json) VALUES ('workflow_mode', ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json`,
+      [JSON.stringify(mode)],
+    );
+  };
+  const modeOf = (db: TrajectoryDB, id: number): string | null =>
+    db.get<{ m: string | null }>('SELECT workflow_mode AS m FROM tasks WHERE id = ?', [id])!.m;
+
+  it('a close without a pass writes one bro review_queued row, no review_gate_bypassed row, and stamps the task agile', async () => {
+    const db = tempDB();
+    setMode(db, 'agile');
+    const issue = seedIssue(db);
+    const t = seedTask(db, issue, 'escalated', { commit: 'abc1234' });
+    const tasks = taskTools(db).handlers;
+    const r = await call(tasks, 'task_update_status', { agent: 'bro', task_id: String(t), status: 'closed' });
+    assert.ok(!r.isError, JSON.stringify(parse(r)));
+    assert.equal(taskStatus(db, t), 'closed');
+    assert.deepEqual(auditRows(db, 'review_queued'), [{ content: { task_id: t, commit_sha: 'abc1234' }, from_node: 'bro' }]);
+    assert.equal(auditRows(db, 'review_gate_bypassed').length, 0);
+    assert.equal(modeOf(db, t), 'agile');
+    assert.equal(db.get<{ ok: number }>(`SELECT ${AGILE_QUEUED_SQL} AS ok FROM tasks t WHERE t.id = ?`, [t])!.ok, 1);
+
+    await call(tasks, 'task_update_status', { agent: 'bro', task_id: String(t), status: 'escalated' });
+    await call(tasks, 'task_update_status', { agent: 'bro', task_id: String(t), status: 'closed' });
+    assert.equal(auditRows(db, 'review_queued').length, 1, 'one row per (task, commit)');
+    assert.equal(auditRows(db, 'review_gate_bypassed').length, 0);
+    db.close();
+  });
+
+  it('a close with a pass writes neither row; a non-closing move stamps nothing', async () => {
+    const db = tempDB();
+    setMode(db, 'agile');
+    const issue = seedIssue(db);
+    const reviewed = seedTask(db, issue, 'escalated', { commit: 'abc1234' });
+    recordVerificationPass(db, issue, reviewed, 'abc1234', iso(-2 * HOUR));
+    recordVerdict(db, reviewed, 'pass', iso(-HOUR));
+    await call(taskTools(db).handlers, 'task_update_status', { agent: 'bro', task_id: String(reviewed), status: 'closed' });
+    assert.equal(auditRows(db, 'review_queued').length, 0);
+    assert.equal(auditRows(db, 'review_gate_bypassed').length, 0);
+    const moving = seedTask(db, issue, 'escalated', { commit: 'def5678' });
+    await call(taskTools(db).handlers, 'task_update_status', { agent: 'bro', task_id: String(moving), status: 'pending' });
+    assert.equal(modeOf(db, moving), null);
+    db.close();
+  });
+
+  for (const mode of ['truest', null]) {
+    it(`with workflow_mode ${mode ?? 'unset'} a close without a pass still writes review_gate_bypassed and no review_queued row, and stamps truest`, async () => {
+      const db = tempDB();
+      if (mode !== null) setMode(db, mode);
+      const issue = seedIssue(db);
+      const t = seedTask(db, issue, 'escalated', { commit: 'abc1234' });
+      await call(taskTools(db).handlers, 'task_update_status', { agent: 'bro', task_id: String(t), status: 'closed' });
+      assert.deepEqual(auditRows(db, 'review_gate_bypassed').map((r) => r.content), [{ task_id: t, commit_sha: 'abc1234', closed_by: 'task_update_status' }]);
+      assert.equal(auditRows(db, 'review_queued').length, 0);
+      assert.equal(modeOf(db, t), 'truest', 'the close stamps the mode it resolved (GH 3281)');
+      db.close();
+    });
+  }
 });
 
 describe('a bypass is recorded once per (task, commit)', () => {
@@ -525,29 +660,62 @@ describe('task_recover anchors its own bro_verification_pass before judging bypa
 });
 
 describe('bro_atomic_close', () => {
-  it('returns review_pending and writes no review_gate_bypassed', async () => {
+  const closeArgs = (t: number, extra: Record<string, unknown> = {}) => ({
+    agent: 'bro', task_id: String(t), commit_sha: 'abc1234', verification_summary: 'ok',
+    waive_scope_gate: true, scope_waiver_reason: 'test fixture: scope not under test', ...extra,
+  });
+
+  it('refuses review_pass_missing until code-reviewer passes the handed-off commit, then closes with no review_gate_bypassed', async () => {
     const db = tempDB();
     const issue = seedIssue(db);
-    const t = seedTask(db, issue, 'completed', { commit: 'abc1234', completedAt: iso(-HOUR) });
-    const out = parse(await call(compositeTools(db, DB_PATH, null).handlers, 'bro_atomic_close', {
-      agent: 'bro', task_id: String(t), commit_sha: 'abc1234', verification_summary: 'ok', waive_scope_gate: true, scope_waiver_reason: 'test fixture: scope not under test',
-    }));
-    assert.equal(out['review_pending'], true);
+    const t = seedTask(db, issue, 'completed', { commit: 'abc1234', completedAt: iso(-3 * HOUR) });
+    const handlers = compositeTools(db, DB_PATH, null).handlers;
+    const early = await call(handlers, 'bro_atomic_close', closeArgs(t));
+    assert.equal(early.isError, true);
+    assert.match(String(parse(early)['error']), /^review_pass_missing: /);
+    assert.equal(taskStatus(db, t), 'completed');
+
+    recordHandoff(db, issue, t, 'abc1234', iso(-2 * HOUR));
+    recordVerdict(db, t, 'fail', iso(-1.5 * HOUR));
+    const afterFail = await call(handlers, 'bro_atomic_close', closeArgs(t));
+    assert.match(String(parse(afterFail)['error']), /^review_pass_missing: /, 'a FAIL is no pass');
+
+    recordVerdict(db, t, 'pass', iso(-HOUR));
+    const out = parse(await call(handlers, 'bro_atomic_close', closeArgs(t)));
+    assert.equal(out['task_id'], t);
+    assert.equal(out['review_pending'], undefined);
     assert.equal(taskStatus(db, t), 'closed');
     assert.equal(auditRows(db, 'review_gate_bypassed').length, 0);
+    assert.ok(taskHasPassingReview(db, t), 'the close anchor leaves the pass standing');
+    db.close();
+  });
+
+  it('refuses a commit_sha other than the task commit code-reviewer passed', async () => {
+    const db = tempDB();
+    const issue = seedIssue(db);
+    const t = seedTask(db, issue, 'completed', { commit: 'abc1234', completedAt: iso(-3 * HOUR) });
+    recordHandoff(db, issue, t, 'abc1234', iso(-2 * HOUR));
+    recordVerdict(db, t, 'pass', iso(-HOUR));
+    const r = await call(compositeTools(db, DB_PATH, null).handlers, 'bro_atomic_close', closeArgs(t, { commit_sha: 'def5678' }));
+    assert.equal(r.isError, true);
+    assert.match(String(parse(r)['error']), /^commit_sha_mismatch: /);
+    assert.equal(taskStatus(db, t), 'completed');
     db.close();
   });
 
   it('close_issue_if_last_task with a live sibling leaves the issue open and names the sibling', async () => {
     const db = tempDB();
     const issue = seedIssue(db);
-    const t = seedTask(db, issue, 'completed', { commit: 'abc1234', completedAt: iso(-HOUR) });
+    const t = seedTask(db, issue, 'completed', { commit: 'abc1234', completedAt: iso(-3 * HOUR) });
+    recordHandoff(db, issue, t, 'abc1234', iso(-2 * HOUR));
+    recordVerdict(db, t, 'pass', iso(-HOUR));
     const sibling = seedTask(db, issue, 'running');
     const out = parse(await call(compositeTools(db, DB_PATH, null).handlers, 'bro_atomic_close', {
       agent: 'bro', task_id: String(t), commit_sha: 'abc1234', verification_summary: 'ok',
       waive_scope_gate: true, scope_waiver_reason: 'test fixture: scope not under test', close_issue_if_last_task: true,
     }));
     assert.equal(out['issue_closed'], false);
+    assert.equal(out['issue_close_deferred'], undefined);
     assert.deepEqual(out['issue_left_open'], {
       reason: 'issue_has_open_tasks', tasks: [{ task_id: sibling, status: 'running' }],
     });
@@ -556,24 +724,23 @@ describe('bro_atomic_close', () => {
     db.close();
   });
 
-  it('close_issue_if_last_task leaves the issue open while the closed task awaits review', async () => {
+  it('close_issue_if_last_task leaves the issue open while a sibling closed under the old order awaits review', async () => {
     const db = tempDB();
     const issue = seedIssue(db);
-    const reviewed = seedTask(db, issue, 'closed', { commit: 'aaaaaaa' });
-    recordVerificationPass(db, issue, reviewed, 'aaaaaaa', iso(-2 * HOUR));
-    recordVerdict(db, reviewed, 'pass', iso(-HOUR));
-    const t = seedTask(db, issue, 'completed', { commit: 'abc1234', completedAt: iso(-HOUR) });
+    const legacy = seedTask(db, issue, 'closed', { commit: 'aaaaaaa' });
+    recordVerificationPass(db, issue, legacy, 'aaaaaaa', iso(-2 * HOUR));
+    const t = seedTask(db, issue, 'completed', { commit: 'abc1234', completedAt: iso(-3 * HOUR) });
+    recordHandoff(db, issue, t, 'abc1234', iso(-2 * HOUR));
+    recordVerdict(db, t, 'pass', iso(-HOUR));
     const auditBefore = db.get<{ n: number }>('SELECT COUNT(*) AS n FROM audit')!.n;
     let spawned = 0;
-    const out = parse(await call(compositeTools(db, DB_PATH, null).handlers, 'bro_atomic_close', {
-      agent: 'bro', task_id: String(t), commit_sha: 'abc1234', verification_summary: 'ok',
-      waive_scope_gate: true, scope_waiver_reason: 'test fixture: scope not under test', close_issue_if_last_task: true,
+    const out = parse(await call(compositeTools(db, DB_PATH, null).handlers, 'bro_atomic_close', closeArgs(t, {
+      close_issue_if_last_task: true,
       _spawnFn: () => { spawned++; return { status: 0, stdout: '', stderr: '' }; },
-    }));
+    })));
     assert.equal(out['issue_closed'], false);
-    assert.equal(out['review_pending'], true);
     assert.deepEqual(out['issue_left_open'], {
-      reason: 'tasks_without_review', tasks: [{ task_id: t, commit_sha: 'abc1234' }], review_pending: true,
+      reason: 'tasks_without_review', tasks: [{ task_id: legacy, commit_sha: 'aaaaaaa' }], review_pending: true,
     });
     assert.equal(taskStatus(db, t), 'closed');
     assert.equal(issueStatus(db, issue), 'open');
@@ -582,26 +749,27 @@ describe('bro_atomic_close', () => {
     assert.equal(auditAfter - auditBefore, 2, 'only scope_gate_waived + bro_verification_pass');
     assert.equal(auditRows(db, 'review_gate_bypassed').length, 0);
 
-    recordVerdict(db, t, 'pass', iso(HOUR));
+    recordVerdict(db, legacy, 'pass', iso(HOUR));
     const close = await call(issueTools(db, DB_PATH).handlers, 'issue_close', { agent: 'bro', issue_id: String(issue) });
     assert.ok(!close.isError, JSON.stringify(parse(close)));
     db.close();
   });
 
-  it('close_issue_if_last_task closes the issue when every closed task of it carries a pass', async () => {
+  it('close_issue_if_last_task defers the issue close to merge when every closed task of it carries a pass (GH 3234)', async () => {
     const db = tempDB();
     const issue = seedIssue(db);
     const t = seedTask(db, issue, 'completed', { commit: 'abc1234', completedAt: iso(-3 * HOUR) });
-    recordVerificationPass(db, issue, t, 'abc1234', iso(-2 * HOUR));
+    recordHandoff(db, issue, t, 'abc1234', iso(-2 * HOUR));
     recordVerdict(db, t, 'pass', iso(-HOUR));
     const out = parse(await call(compositeTools(db, DB_PATH, null).handlers, 'bro_atomic_close', {
       agent: 'bro', task_id: String(t), commit_sha: 'abc1234', verification_summary: 'ok',
       waive_scope_gate: true, scope_waiver_reason: 'test fixture: scope not under test', close_issue_if_last_task: true,
       _spawnFn: () => ({ status: 0, stdout: '', stderr: '' }),
     }));
-    assert.equal(out['issue_closed'], true);
+    assert.equal(out['issue_closed'], false);
+    assert.equal(out['issue_close_deferred'], 'merge');
     assert.equal(out['issue_left_open'], undefined);
-    assert.equal(issueStatus(db, issue), 'closed');
+    assert.equal(issueStatus(db, issue), 'open');
     db.close();
   });
 });
@@ -698,7 +866,7 @@ describe('progress counters count closed only', () => {
     db.close();
   });
 
-  it('branch_report_md labels completed tasks as awaiting close', async () => {
+  it('branch_report_md labels completed tasks as awaiting review and close', async () => {
     const db = tempDB();
     const issue = seedIssue(db);
     seedTask(db, issue, 'completed', { branch: 'fix/one', completedAt: iso(-HOUR) });
@@ -707,7 +875,81 @@ describe('progress counters count closed only', () => {
     }));
     const md = String(out['markdown']);
     assert.match(md, /\*\*Done:\*\* 0 of 1 closed, 1 awaiting close/);
-    assert.match(md, /completed \(awaiting close\)/);
+    assert.match(md, /completed \(awaiting review and close\)/);
+    db.close();
+  });
+});
+
+describe('AGILE_QUEUED_SQL: a closed agile task queued by bro for its current commit (GH 2225)', () => {
+  const queuedRow = (db: TrajectoryDB, issueId: number, taskId: number, sha: string, fromNode = 'bro'): void => {
+    db.run(
+      `INSERT INTO audit (issue_id, from_node, event_type, summary, content_json, created_at) VALUES (?, ?, 'review_queued', 'queued', ?, ?)`,
+      [issueId, fromNode, JSON.stringify({ task_id: taskId, commit_sha: sha }), iso(0)],
+    );
+  };
+  const isQueued = (db: TrajectoryDB, taskId: number): boolean =>
+    db.get<{ ok: number }>(`SELECT ${AGILE_QUEUED_SQL} AS ok FROM tasks t WHERE t.id = ?`, [taskId])!.ok === 1;
+  const agileTask = (db: TrajectoryDB, issue: number, status = 'closed', commit = 'abc1234'): number => {
+    const t = seedTask(db, issue, status, { commit });
+    db.run(`UPDATE tasks SET workflow_mode = 'agile' WHERE id = ?`, [t]);
+    return t;
+  };
+
+  it('holds for a closed agile task with a bro review_queued row naming its commit_sha', () => {
+    const db = tempDB();
+    const issue = seedIssue(db);
+    const t = agileTask(db, issue);
+    assert.equal(isQueued(db, t), false, 'no row, no queue');
+    queuedRow(db, issue, t, 'abc1234');
+    assert.equal(isQueued(db, t), true);
+    db.close();
+  });
+
+  it('SC4: a review_queued row authored by any agent other than bro does not satisfy it', () => {
+    const db = tempDB();
+    const issue = seedIssue(db);
+    const t = agileTask(db, issue);
+    for (const author of ['swe', 'code-reviewer', 'hook:integrate', 'security', 'server']) queuedRow(db, issue, t, 'abc1234', author);
+    assert.equal(isQueued(db, t), false);
+    db.close();
+  });
+
+  it('does not hold for another commit, a truest or unset mode, or a task that is not closed', () => {
+    const db = tempDB();
+    const issue = seedIssue(db);
+    const moved = agileTask(db, issue);
+    queuedRow(db, issue, moved, 'abc1234');
+    db.run(`UPDATE tasks SET commit_sha = 'def5678' WHERE id = ?`, [moved]);
+    assert.equal(isQueued(db, moved), false, 'a row for an earlier commit does not queue the new one');
+
+    for (const mode of ['truest', null]) {
+      const t = agileTask(db, issue);
+      db.run(`UPDATE tasks SET workflow_mode = ? WHERE id = ?`, [mode, t]);
+      queuedRow(db, issue, t, 'abc1234');
+      assert.equal(isQueued(db, t), false, `mode ${mode}`);
+    }
+
+    const open = agileTask(db, issue, 'completed');
+    queuedRow(db, issue, open, 'abc1234');
+    assert.equal(isQueued(db, open), false);
+    db.close();
+  });
+
+  it('recordReviewQueuedIfUnreviewed writes one row per (task, commit) and none for a reviewed commit', () => {
+    const db = tempDB();
+    const issue = seedIssue(db);
+    const t = agileTask(db, issue);
+    const task = { id: t, issue_id: issue, branch_id: 'feat/q', status: 'closed', commit_sha: 'abc1234' };
+    assert.equal(recordReviewQueuedIfUnreviewed(db, task, iso(0)), true);
+    assert.equal(recordReviewQueuedIfUnreviewed(db, task, iso(0)), true);
+    assert.equal(auditRows(db, 'review_queued').length, 1);
+    assert.deepEqual(auditRows(db, 'review_queued')[0], { content: { task_id: t, commit_sha: 'abc1234' }, from_node: 'bro' });
+
+    const reviewed = agileTask(db, issue, 'closed', 'fed4321');
+    recordHandoff(db, issue, reviewed, 'fed4321', iso(-2 * HOUR));
+    recordVerdict(db, reviewed, 'pass', iso(-HOUR));
+    assert.equal(recordReviewQueuedIfUnreviewed(db, { ...task, id: reviewed, commit_sha: 'fed4321' }, iso(0)), false);
+    assert.equal(auditRows(db, 'review_queued').length, 1);
     db.close();
   });
 });

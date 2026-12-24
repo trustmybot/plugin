@@ -1,11 +1,16 @@
-import { describe, it } from 'node:test';
+import { after, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { TrajectoryDB } from '../db.js';
 import { onboardTools } from '../tools/onboard.js';
+import { configTools, readWorkflowMode } from '../tools/config.js';
+import { prepushSwitchedOff } from '../hooks/lib/prepush-hook.js';
+import { envTools } from '../tools/env.js';
+import { readVerificationDefaults, VERIFICATION_DEFAULTS_FILE } from '../tools/verification-defaults.js';
+import { parsePathClasses, PATH_CLASSES_FILE, readPathClasses } from '../path-classes.js';
 import { tempDB } from './helpers.js';
 import { repoRemotes, upsertRepoRemotes } from '../repos/remotes.js';
 import {
@@ -35,6 +40,48 @@ function call(
 function parse(result: unknown): Record<string, unknown> {
   const r = result as { content: Array<{ text: string }>; isError?: boolean };
   return JSON.parse(r.content[0].text) as Record<string, unknown>;
+}
+
+interface ProjectSettings {
+  model?: string;
+  env?: Record<string, string>;
+  hooks?: { PreToolUse?: Array<{ matcher?: string; hooks: Array<{ command: string; _tmb_project?: string }> }> };
+  sandbox?: {
+    enabled?: boolean;
+    enableWeakerNetworkIsolation?: boolean;
+    excludedCommands?: string[];
+    filesystem?: { allowWrite?: string[] };
+    network?: { allowedDomains?: string[]; allowLocalBinding?: boolean };
+  };
+}
+
+function readSettings(path: string): ProjectSettings {
+  return JSON.parse(readFileSync(path, 'utf8')) as ProjectSettings;
+}
+
+const GIT_ISOLATED_ENV = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+const remoteRepoDirs: string[] = [];
+after(() => {
+  for (const dir of remoteRepoDirs) rmSync(dir, { recursive: true, force: true });
+});
+
+// A git repo with exactly these remotes (name -> url), in insertion order.
+function gitRepoWithRemotes(remotes: Record<string, string>): string {
+  const dir = mkdtempSync(join(tmpdir(), 'onboard-remotes-'));
+  remoteRepoDirs.push(dir);
+  const run = (args: string[]): void => {
+    const r = spawnSync('git', args, { cwd: dir, encoding: 'utf8', env: GIT_ISOLATED_ENV });
+    assert.equal(r.status, 0, r.stderr);
+  };
+  run(['init', '-q']);
+  for (const [name, url] of Object.entries(remotes)) run(['remote', 'add', name, url]);
+  return dir;
+}
+
+function dbWithRepo(remotes: Record<string, string>, name = 'widget'): TrajectoryDB {
+  const db = tempDB();
+  db.run(`INSERT INTO repos (path, name) VALUES (?, ?)`, [gitRepoWithRemotes(remotes), name]);
+  return db;
 }
 
 describe('onboard tools', () => {
@@ -70,7 +117,7 @@ describe('onboard tools', () => {
       db.close();
     });
 
-    it('reports the repo\'s remotes from repo_remotes as {name, provider, url}, primary first', async () => {
+    it('reports the repo\'s remotes from repo_remotes as {name, provider, url, sync}, primary first', async () => {
       const db = tempDB();
       db.run(`INSERT INTO repos (path, name) VALUES ('/repo/x', 'x')`);
       upsertRepoRemotes(db, 'x', [
@@ -80,8 +127,8 @@ describe('onboard tools', () => {
       const tools = onboardTools(db);
       const current = parse(await call(tools.handlers, 'onboard_state_get', {})).current as Record<string, unknown>;
       assert.deepEqual(current.remotes, [
-        { name: 'origin', provider: 'gitlab', url: 'git@gitlab.com:me/x.git' },
-        { name: 'upstream', provider: 'github', url: 'https://github.com/up/x.git' },
+        { name: 'origin', provider: 'gitlab', url: 'git@gitlab.com:me/x.git', sync: true },
+        { name: 'upstream', provider: 'github', url: 'https://github.com/up/x.git', sync: false },
       ]);
       db.close();
     });
@@ -412,6 +459,45 @@ describe('onboard tools', () => {
       db.close();
     });
 
+    it('audits each config key it changes, key only, and nothing on an identical re-apply (GH 2619)', async () => {
+      const db = tempDB();
+      const tools = onboardTools(db);
+      const audits = () =>
+        db.all<{ from_node: string; summary: string; content_json: string; issue_id: number }>(
+          "SELECT from_node, summary, content_json, issue_id FROM audit WHERE event_type = 'config_changed' ORDER BY id",
+        );
+      const changedKeys = (rows: ReturnType<typeof audits>) =>
+        rows.map((r) => (JSON.parse(r.content_json) as { key: string }).key).sort();
+      const args = { shape: 'local', sandbox_enforcement: 'no', bug_report_consent: 'yes' };
+      db.run(`UPDATE plugin_config SET value_json = '"auto"' WHERE key = 'issue_sync'`);
+
+      assert.equal(parse(await call(tools.handlers, 'onboard_apply', args)).ok, true);
+      const first = audits();
+      assert.deepEqual(changedKeys(first), [
+        'bug_report_consent',
+        'headless_enforcement',
+        'issue_sync',
+        'onboarded',
+        'sandbox_enforcement',
+      ]);
+      for (const row of first) {
+        const key = (JSON.parse(row.content_json) as { key: string }).key;
+        assert.deepEqual({ ...row }, {
+          from_node: 'bro',
+          summary: `Config changed: ${key}`,
+          content_json: JSON.stringify({ key }),
+          issue_id: -1,
+        });
+      }
+
+      assert.equal(parse(await call(tools.handlers, 'onboard_apply', args)).ok, true);
+      assert.equal(audits().length, first.length);
+
+      assert.equal(parse(await call(tools.handlers, 'onboard_apply', { ...args, bug_report_consent: 'no' })).ok, true);
+      assert.deepEqual(changedKeys(audits().slice(first.length)), ['bug_report_consent']);
+      db.close();
+    });
+
     it('local + gitflow: pr_target derives to dev, protected_branches gets both main + dev (#2878)', async () => {
       const db = tempDB();
       const tools = onboardTools(db);
@@ -427,11 +513,11 @@ describe('onboard tools', () => {
       db.close();
     });
 
-    it('remote shape with no detectable origin URL emits a blank-URL warning (#675)', async () => {
-      // Sole (registered) repo path points at a NON-git directory → probe finds no remote
-      // → origin URL blank. onboard_apply must surface a warning (not throw) so
-      // issue-sync silence is visible to the operator. (An empty dir, rather
-      // than the test cwd which IS a git repo with a real origin.)
+    it('remote shape with no detectable git remote emits a warning (#675)', async () => {
+      // Sole (registered) repo path points at a NON-git directory → probe finds no remote.
+      // onboard_apply must surface a warning (not throw) so issue-sync silence
+      // is visible to the operator. (An empty dir, rather than the test cwd
+      // which IS a git repo with a real origin.)
       const noGitDir = mkdtempSync(join(tmpdir(), 'onboard-nogit-'));
       try {
         const db = tempDB();
@@ -445,7 +531,7 @@ describe('onboard tools', () => {
         });
         const data = parse(result);
         assert.equal(data.ok, true);
-        assert.match(String(data.warning), /remote URL not detected for github/);
+        assert.match(String(data.warning), /no git remote detected on any repo/);
         const applied = data.applied as Record<string, unknown>;
         assert.match(String(applied.warning), /issues will not sync/);
         db.close();
@@ -454,8 +540,8 @@ describe('onboard tools', () => {
       }
     });
 
-    it('remote shape: persists single-provider array', async () => {
-      const db = tempDB();
+    it('remote=["gitlab"]: the gitlab origin is the sync remote', async () => {
+      const db = dbWithRepo({ origin: 'git@gitlab.com:acme/widget.git' });
       const tools = onboardTools(db);
       const result = await call(tools.handlers, 'onboard_apply', {
         shape: 'remote',
@@ -466,16 +552,13 @@ describe('onboard tools', () => {
       });
       const data = parse(result);
       const applied = data.applied as Record<string, unknown>;
-      const remotes = applied.remotes as Array<{ provider: string; name: string }>;
-      assert.equal(remotes.length, 1);
-      assert.equal(remotes[0].provider, 'gitlab');
-      assert.equal(remotes[0].name, 'origin');
+      assert.deepEqual(applied.remotes, [{ name: 'origin', provider: 'gitlab', url: 'git@gitlab.com:acme/widget.git', sync: true }]);
       assert.equal(applied.issue_sync, 'auto');
       db.close();
     });
 
-    it('remote=[github,gitlab]: writes both provider entries with stable github-first order', async () => {
-      const db = tempDB();
+    it('remote=[github,gitlab]: syncs one remote of each under its real git name, primary first', async () => {
+      const db = dbWithRepo({ mirror: 'git@gitlab.com:acme/widget.git', origin: 'https://github.com/acme/widget.git' });
       const tools = onboardTools(db);
       const result = await call(tools.handlers, 'onboard_apply', {
         shape: 'remote',
@@ -486,17 +569,15 @@ describe('onboard tools', () => {
       });
       const data = parse(result);
       const applied = data.applied as Record<string, unknown>;
-      const remotes = applied.remotes as Array<{ provider: string; name: string }>;
-      assert.equal(remotes.length, 2);
-      assert.equal(remotes[0].provider, 'github');
-      assert.equal(remotes[0].name, 'origin');
-      assert.equal(remotes[1].provider, 'gitlab');
-      assert.equal(remotes[1].name, 'gitlab');
+      assert.deepEqual(applied.remotes, [
+        { name: 'origin', provider: 'github', url: 'https://github.com/acme/widget.git', sync: true },
+        { name: 'mirror', provider: 'gitlab', url: 'git@gitlab.com:acme/widget.git', sync: true },
+      ]);
       db.close();
     });
 
-    it('remote=["gitlab","github"] order is normalized — github still first', async () => {
-      const db = tempDB();
+    it('remote=["gitlab","github"]: answer order does not change the synced remotes', async () => {
+      const db = dbWithRepo({ mirror: 'git@gitlab.com:acme/widget.git', origin: 'https://github.com/acme/widget.git' });
       const tools = onboardTools(db);
       const result = await call(tools.handlers, 'onboard_apply', {
         shape: 'remote',
@@ -508,13 +589,12 @@ describe('onboard tools', () => {
       const data = parse(result);
       const applied = data.applied as Record<string, unknown>;
       const remotes = applied.remotes as Array<{ provider: string; name: string }>;
-      assert.equal(remotes[0].provider, 'github');
-      assert.equal(remotes[1].provider, 'gitlab');
+      assert.deepEqual(remotes.map((r) => [r.name, r.provider]), [['origin', 'github'], ['mirror', 'gitlab']]);
       db.close();
     });
 
     it('remote shape: legacy string form ("gitlab") is still accepted for backward compat', async () => {
-      const db = tempDB();
+      const db = dbWithRepo({ origin: 'git@gitlab.com:acme/widget.git' });
       const tools = onboardTools(db);
       const result = await call(tools.handlers, 'onboard_apply', {
         shape: 'remote',
@@ -637,7 +717,7 @@ describe('onboard tools', () => {
     });
 
     it('remote label "GitHub" resolves to wire value github', async () => {
-      const db = tempDB();
+      const db = dbWithRepo({ origin: 'https://github.com/acme/widget.git' });
       const tools = onboardTools(db);
       const result = await call(tools.handlers, 'onboard_apply', {
         shape: 'remote',
@@ -655,7 +735,7 @@ describe('onboard tools', () => {
     });
 
     it('remote label "GitHub (CLI not installed)" resolves to wire value github', async () => {
-      const db = tempDB();
+      const db = dbWithRepo({ origin: 'https://github.com/acme/widget.git' });
       const tools = onboardTools(db);
       const result = await call(tools.handlers, 'onboard_apply', {
         shape: 'remote',
@@ -1028,13 +1108,13 @@ describe('onboard tools', () => {
       const data = parse(await call(tools.handlers, 'onboard_apply', { shape: 'local', sandbox_enforcement: 'yes' }));
       const applied = data.applied as Record<string, unknown>;
       assert.equal(applied.sandbox_enforcement, 'yes');
-      const written = JSON.parse(readFileSync(settings, 'utf8'));
+      const written = readSettings(settings);
       assert.equal(written.model, 'x', 'other keys kept');
-      assert.equal(written.sandbox.enabled, true);
-      assert.equal(written.sandbox.filesystem.allowWrite[0], '/user/own', 'the user entry is kept first');
-      assert.ok(written.sandbox.filesystem.allowWrite.includes(proj), 'the project is writable');
-      assert.equal(written.sandbox.filesystem.allowWrite.length, 3, 'project + model cache added');
-      assert.equal(written.sandbox.enableWeakerNetworkIsolation, true, 'macOS: gh can reach the TLS trust service');
+      assert.equal(written.sandbox?.enabled, true);
+      assert.equal(written.sandbox?.filesystem?.allowWrite?.[0], '/user/own', 'the user entry is kept first');
+      assert.ok(written.sandbox?.filesystem?.allowWrite?.includes(proj), 'the project is writable');
+      assert.equal(written.sandbox?.filesystem?.allowWrite?.length, 3, 'project + model cache added');
+      assert.equal(written.sandbox?.enableWeakerNetworkIsolation, true, 'macOS: gh can reach the TLS trust service');
       assert.deepEqual(written.env, {
         npm_config_cache: join(proj, '.claude', 'tmb', 'cache', 'npm'),
         BUN_INSTALL_CACHE_DIR: join(proj, '.claude', 'tmb', 'cache', 'bun'),
@@ -1045,6 +1125,8 @@ describe('onboard tools', () => {
       const sandboxResult = applied.sandbox as Record<string, unknown>;
       assert.deepEqual(sandboxResult.env, written.env);
       assert.equal(sandboxResult.weaker_network_isolation, true);
+      assert.equal(written.sandbox?.network?.allowLocalBinding, true, '/dashboard can listen on loopback');
+      assert.equal(sandboxResult.allow_local_binding, true);
 
       await call(tools.handlers, 'onboard_apply', { shape: 'local' });
       assert.deepEqual(JSON.parse(readFileSync(settings, 'utf8')), written, 'a re-apply keeps the stored yes and is idempotent');
@@ -1066,7 +1148,8 @@ describe('onboard tools', () => {
       const { base, proj, dbPath, settings } = project();
       const tools = onboardTools(db, dbPath, { platform: 'linux' });
       await call(tools.handlers, 'onboard_apply', { shape: 'local', sandbox_enforcement: 'yes' });
-      const written = JSON.parse(readFileSync(settings, 'utf8'));
+      const written = readSettings(settings);
+      assert.ok(written.sandbox);
       assert.equal(written.sandbox.enableWeakerNetworkIsolation, undefined);
       assert.deepEqual(written.env, sandboxToolEnv(join(proj, '.claude', 'tmb', 'cache')));
       await call(tools.handlers, 'onboard_apply', { shape: 'local', sandbox_enforcement: 'no' });
@@ -1086,11 +1169,11 @@ describe('onboard tools', () => {
       writeFileSync(settings, JSON.stringify(user));
       const tools = onboardTools(db, dbPath, { platform: 'darwin' });
       await call(tools.handlers, 'onboard_apply', { shape: 'local', sandbox_enforcement: 'yes' });
-      const written = JSON.parse(readFileSync(settings, 'utf8'));
-      assert.equal(written.env.npm_config_cache, '/user/npm-cache', "the user's npm cache is kept");
-      assert.equal(written.env.FOO, 'bar');
-      assert.equal(written.env.BUN_INSTALL_CACHE_DIR, join(proj, '.claude', 'tmb', 'cache', 'bun'));
-      assert.equal(written.sandbox.enableWeakerNetworkIsolation, false, "the user's explicit false is kept");
+      const written = readSettings(settings);
+      assert.equal(written.env?.npm_config_cache, '/user/npm-cache', "the user's npm cache is kept");
+      assert.equal(written.env?.FOO, 'bar');
+      assert.equal(written.env?.BUN_INSTALL_CACHE_DIR, join(proj, '.claude', 'tmb', 'cache', 'bun'));
+      assert.equal(written.sandbox?.enableWeakerNetworkIsolation, false, "the user's explicit false is kept");
       const record = sandboxRecord(db);
       assert.deepEqual(record.env, { BUN_INSTALL_CACHE_DIR: join(proj, '.claude', 'tmb', 'cache', 'bun') });
       assert.equal(record.weaker_network_isolation_set, false);
@@ -1168,9 +1251,9 @@ describe('onboard tools', () => {
         }),
       );
       assert.equal(data.ok, true);
-      const written = JSON.parse(readFileSync(settings, 'utf8'));
-      assert.deepEqual(written.sandbox.excludedCommands, ['docker'], 'the user excludedCommands is kept');
-      assert.deepEqual(written.sandbox.network.allowedDomains, [
+      const written = readSettings(settings);
+      assert.deepEqual(written.sandbox?.excludedCommands, ['docker'], 'the user excludedCommands is kept');
+      assert.deepEqual(written.sandbox?.network?.allowedDomains, [
         'example.org',
         'github.com',
         'api.github.com',
@@ -1202,9 +1285,10 @@ describe('onboard tools', () => {
       const db = tempDB();
       const { base, dbPath, settings } = project();
       await call(onboardTools(db, dbPath).handlers, 'onboard_apply', { shape: 'local', sandbox_enforcement: 'Yes (Recommended)' });
-      const written = JSON.parse(readFileSync(settings, 'utf8'));
+      const written = readSettings(settings);
+      assert.ok(written.sandbox);
       assert.equal(written.sandbox.excludedCommands, undefined);
-      assert.deepEqual(written.sandbox.network.allowedDomains, [...TMB_ALLOWED_DOMAINS]);
+      assert.deepEqual(written.sandbox.network?.allowedDomains, [...TMB_ALLOWED_DOMAINS]);
       rmSync(base, { recursive: true, force: true });
       db.close();
     });
@@ -1282,8 +1366,8 @@ describe('onboard tools', () => {
     const HOOKS_JSON = {
       hooks: {
         PreToolUse: [
-          { matcher: 'Bash', hooks: [{ type: 'command', command: '${CLAUDE_PLUGIN_ROOT}/scripts/hooks/git-guards.sh', timeout: 10 }] },
-          { matcher: 'Edit|Write', hooks: [{ type: 'command', command: '${CLAUDE_PLUGIN_ROOT}/scripts/hooks/no-source-edit-from-main.sh', timeout: 5 }] },
+          { matcher: 'Bash', hooks: [{ type: 'command', command: 'node "${CLAUDE_PLUGIN_ROOT}/mcp/trajectory-server/dist/hooks.js" PreToolUse', timeout: 19, onFailure: 'block' }] },
+          { matcher: 'Edit|Write', hooks: [{ type: 'command', command: 'node "${CLAUDE_PLUGIN_ROOT}/mcp/trajectory-server/dist/hooks.js" PreToolUse', timeout: 12, onFailure: 'block' }] },
         ],
       },
     };
@@ -1292,9 +1376,9 @@ describe('onboard tools', () => {
       const base = mkdtempSync(join(tmpdir(), 'onboard-headless-'));
       const pluginRoot = join(base, 'claude-home', 'plugins', 'cache', 'trustmybot', 'tmb', '1.0.0');
       mkdirSync(join(pluginRoot, 'hooks'), { recursive: true });
-      mkdirSync(join(pluginRoot, 'scripts', 'lib'), { recursive: true });
+      mkdirSync(join(pluginRoot, 'mcp', 'trajectory-server', 'dist'), { recursive: true });
       writeFileSync(join(pluginRoot, 'hooks', 'hooks.json'), JSON.stringify(HOOKS_JSON));
-      writeFileSync(join(pluginRoot, 'scripts', 'lib', 'resolve-hook.sh'), '#!/usr/bin/env bash\nexit 0\n');
+      writeFileSync(join(pluginRoot, 'mcp', 'trajectory-server', 'dist', 'resolve-hook.mjs'), 'process.exitCode = 0;\n');
       const project = join(base, 'proj');
       mkdirSync(project);
       const dbPath = join(project, '.claude', 'tmb', 'trajectory.db');
@@ -1311,7 +1395,7 @@ describe('onboard tools', () => {
       assert.match(String(parse(result).error), /unknown round 'headless'/);
       const def = tools.definitions.find((d) => d.name === 'onboard_get_questions');
       const roundSchema = (def?.inputSchema.properties as Record<string, { enum: string[] }>)['round'];
-      assert.deepEqual(roundSchema.enum, ['shape', 'main', 'sync', 'sandbox']);
+      assert.deepEqual(roundSchema.enum, ['shape', 'main', 'remote', 'sync', 'sandbox', 'bug_report', 'review_mode', 'prepush_hook', 'verification_defaults', 'path_classes']);
       rmSync(base, { recursive: true, force: true });
       db.close();
     });
@@ -1327,7 +1411,7 @@ describe('onboard tools', () => {
       assert.equal((applied.headless_shim as Record<string, unknown>).written, true);
       const state = parse(await call(tools.handlers, 'onboard_state_get', {}));
       assert.equal((state.current as Record<string, unknown>).headless_enforcement, 'yes');
-      const entries = JSON.parse(readFileSync(settings, 'utf8')).hooks.PreToolUse.flatMap((g: { hooks: unknown[] }) => g.hooks);
+      const entries = readSettings(settings).hooks?.PreToolUse?.flatMap((g) => g.hooks) ?? [];
       assert.equal(entries.length, 2);
       rmSync(base, { recursive: true, force: true });
       db.close();
@@ -1357,6 +1441,7 @@ describe('onboard tools', () => {
         'sandbox.enabled',
         'sandbox.filesystem.allowWrite',
         'sandbox.network.allowedDomains',
+        'sandbox.network.allowLocalBinding',
         'sandbox.enableWeakerNetworkIsolation',
         'env.npm_config_cache',
         'env.BUN_INSTALL_CACHE_DIR',
@@ -1386,19 +1471,48 @@ describe('onboard tools', () => {
       const { base, pluginRoot, project, dbPath, settings } = sandbox();
       const tools = onboardTools(db, dbPath, { pluginRoot });
       await call(tools.handlers, 'onboard_apply', { shape: 'local', headless_enforcement: 'yes' });
-      const written = JSON.parse(readFileSync(settings, 'utf8'));
-      const entries = written.hooks.PreToolUse.flatMap((g: { hooks: unknown[] }) => g.hooks) as Array<{ command: string; _tmb_project: string }>;
+      const entries = readSettings(settings).hooks?.PreToolUse?.flatMap((g) => g.hooks) ?? [];
       assert.equal(entries.length, 2);
       for (const e of entries) {
         assert.equal(e._tmb_project, project);
+        assert.ok(e.command.startsWith(`node ${join(project, '.claude', 'tmb', 'resolve-hook.mjs')} --marketplace trustmybot `), e.command);
         assert.ok(e.command.endsWith(`--shim --project ${project}`), e.command);
       }
-      assert.ok(existsSync(join(project, '.claude', 'tmb', 'resolve-hook.sh')));
+      assert.ok(existsSync(join(project, '.claude', 'tmb', 'resolve-hook.mjs')));
       const state = parse(await call(tools.handlers, 'onboard_state_get', {}));
       assert.equal((state.current as Record<string, unknown>).headless_enforcement, 'yes');
 
       await call(tools.handlers, 'onboard_apply', { shape: 'local', headless_enforcement: 'no' });
       assert.deepEqual(JSON.parse(readFileSync(settings, 'utf8')), {});
+      assert.ok(!existsSync(join(project, '.claude', 'tmb', 'resolve-hook.mjs')));
+      rmSync(base, { recursive: true, force: true });
+      db.close();
+    });
+
+    function seedLegacyShim(project: string, settings: string): void {
+      const legacy = join(project, '.claude', 'tmb', 'resolve-hook.sh');
+      mkdirSync(dirname(legacy), { recursive: true });
+      writeFileSync(legacy, '#!/usr/bin/env bash\nexit 0\n');
+      const entry = { type: 'command', command: `bash ${legacy} --marketplace trustmybot --hook PreToolUse --shim --project ${project}`, _tmb_managed: true, _tmb_project: project };
+      writeFileSync(settings, JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [entry] }] } }));
+    }
+
+    it('yes migrates a project holding resolve-hook.sh entries and copy to resolve-hook.mjs; no purges both forms', async () => {
+      const db = tempDB();
+      const { base, pluginRoot, project, dbPath, settings } = sandbox();
+      const tools = onboardTools(db, dbPath, { pluginRoot });
+      seedLegacyShim(project, settings);
+      await call(tools.handlers, 'onboard_apply', { shape: 'local', headless_enforcement: 'yes' });
+      const commands = (readSettings(settings).hooks?.PreToolUse ?? []).flatMap((g) => g.hooks.map((h) => h.command));
+      assert.equal(commands.length, 2);
+      assert.ok(commands.every((c) => c.startsWith(`node ${join(project, '.claude', 'tmb', 'resolve-hook.mjs')} `)), commands.join('\n'));
+      assert.ok(existsSync(join(project, '.claude', 'tmb', 'resolve-hook.mjs')));
+      assert.ok(!existsSync(join(project, '.claude', 'tmb', 'resolve-hook.sh')));
+
+      seedLegacyShim(project, settings);
+      await call(tools.handlers, 'onboard_apply', { shape: 'local', headless_enforcement: 'no' });
+      assert.deepEqual(JSON.parse(readFileSync(settings, 'utf8')), {});
+      assert.ok(!existsSync(join(project, '.claude', 'tmb', 'resolve-hook.mjs')));
       assert.ok(!existsSync(join(project, '.claude', 'tmb', 'resolve-hook.sh')));
       rmSync(base, { recursive: true, force: true });
       db.close();
@@ -2038,7 +2152,7 @@ describe('onboard_apply workspace vs per-repo writers (GH 1580)', () => {
     });
   }
 
-  it('shape=remote with remote omitted probes the repo\'s GitHub origin into applied.remotes and repo_remotes', async () => {
+  it('shape=remote with remote omitted records the repo\'s GitHub origin; the new primary row starts synced', async () => {
     const solo = gitRepo({ origin: 'https://github.com/acme/solo.git' });
     const db = tempDB();
     db.run(`INSERT INTO repos (path, name) VALUES (?, 'solo')`, [solo]);
@@ -2046,7 +2160,7 @@ describe('onboard_apply workspace vs per-repo writers (GH 1580)', () => {
     assert.equal(data.ok, true, String(data.error));
     assert.equal(data.warning, undefined);
     const applied = data.applied as Record<string, unknown>;
-    assert.deepEqual(applied.remotes, [{ name: 'origin', provider: 'github', url: 'https://github.com/acme/solo.git' }]);
+    assert.deepEqual(applied.remotes, [{ name: 'origin', provider: 'github', url: 'https://github.com/acme/solo.git', sync: true }]);
     assert.equal(repoRemotes(db, 'solo')[0]!.url, 'https://github.com/acme/solo.git');
     db.close();
   });
@@ -2090,5 +2204,943 @@ describe('onboard_apply workspace vs per-repo writers (GH 1580)', () => {
 
   it('cleans up its temp repos', () => {
     for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+  });
+});
+
+describe('onboard records the Remote choice on repo_remotes.sync (GH 1590)', () => {
+  const GH = (repo: string): string => `https://github.com/acme/${repo}.git`;
+  const GL = (repo: string): string => `git@gitlab.com:acme/${repo}.git`;
+
+  const apply = async (tools: ReturnType<typeof onboardTools>, args: Record<string, unknown>): Promise<Record<string, unknown>> =>
+    parse(await call(tools.handlers, 'onboard_apply', args));
+
+  const syncState = (db: TrajectoryDB, repo: string): Array<[string, string, boolean]> =>
+    repoRemotes(db, repo).map((r) => [r.name, r.provider, r.sync]);
+
+  // Three repos: alpha has a github origin and a gitlab mirror, beta a gitlab
+  // origin and a github fork remote, gamma only a gitlab origin.
+  function workspace(): TrajectoryDB {
+    const db = tempDB();
+    db.run(`INSERT INTO repos (path, name) VALUES (?, 'alpha'), (?, 'beta'), (?, 'gamma')`, [
+      gitRepoWithRemotes({ origin: GH('alpha'), mirror: GL('alpha') }),
+      gitRepoWithRemotes({ origin: GL('beta'), fork: GH('beta') }),
+      gitRepoWithRemotes({ origin: GL('gamma') }),
+    ]);
+    return db;
+  }
+
+  it("round='remote' returns only the Remote question, and only on remote shape", async () => {
+    const db = workspace();
+    const tools = onboardTools(db);
+    const data = parse(await call(tools.handlers, 'onboard_get_questions', { shape: 'remote', round: 'remote' }));
+    const questions = data.questions as Array<{ header: string; options: Array<{ wire: string }> }>;
+    assert.deepEqual(questions.map((q) => q.header), ['Remote']);
+    assert.ok(questions[0]!.options.some((o) => o.wire === 'github'));
+    assert.ok(questions[0]!.options.some((o) => o.wire === 'gitlab'));
+    const local = parse(await call(tools.handlers, 'onboard_get_questions', { shape: 'local', round: 'remote' }));
+    assert.match(String(local.error), /round='remote' only valid for shape='remote'/);
+    db.close();
+  });
+
+  it("per-repo applies then a final apply with remote=['github'] sync only each repo's github remote, real names kept", async () => {
+    const db = workspace();
+    const tools = onboardTools(db);
+    for (const repo of ['alpha', 'beta', 'gamma']) {
+      assert.equal((await apply(tools, { shape: 'remote', repo, branching_model: 'github-flow', pr_target: 'main' })).ok, true);
+    }
+    const data = await apply(tools, { shape: 'remote', remote: ['github'], issue_sync: 'auto' });
+    assert.equal(data.ok, true, String(data.error));
+
+    assert.deepEqual(syncState(db, 'alpha'), [['origin', 'github', true], ['mirror', 'gitlab', false]]);
+    assert.deepEqual(syncState(db, 'beta'), [['origin', 'gitlab', false], ['fork', 'github', true]]);
+    assert.deepEqual(syncState(db, 'gamma'), [['origin', 'gitlab', false]]);
+    assert.equal(data.warning, 'no github remote on repo "gamma"; issues for it will not sync to GitHub');
+    const applied = data.applied as Record<string, unknown>;
+    const repos = applied.repos as Array<{ repo: string; remotes: unknown }>;
+    assert.equal(applied.remotes, undefined);
+    assert.deepEqual(repos.map((r) => r.repo), ['alpha', 'beta', 'gamma']);
+    assert.deepEqual(repos[0]!.remotes, [
+      { name: 'origin', provider: 'github', url: GH('alpha'), sync: true },
+      { name: 'mirror', provider: 'gitlab', url: GL('alpha'), sync: false },
+    ]);
+    db.close();
+  });
+
+  it('a final apply with remote omitted records the git remotes and leaves the sync choice as it is', async () => {
+    const db = workspace();
+    const tools = onboardTools(db);
+    await apply(tools, { shape: 'remote', remote: ['gitlab'], issue_sync: 'auto' });
+    const before = ['alpha', 'beta', 'gamma'].map((r) => syncState(db, r));
+    assert.deepEqual(before[0], [['origin', 'github', false], ['mirror', 'gitlab', true]]);
+
+    const data = await apply(tools, { shape: 'remote', issue_sync: 'auto' });
+    assert.equal(data.ok, true, String(data.error));
+    assert.equal(data.warning, undefined);
+    assert.deepEqual(['alpha', 'beta', 'gamma'].map((r) => syncState(db, r)), before);
+    db.close();
+  });
+
+  it('a per-repo apply with remote records it on that repo only and echoes it', async () => {
+    const db = workspace();
+    const tools = onboardTools(db);
+    await apply(tools, { shape: 'remote', remote: ['github', 'gitlab'], issue_sync: 'auto' });
+    const betaBefore = syncState(db, 'beta');
+
+    const data = await apply(tools, { shape: 'remote', repo: 'alpha', branching_model: 'github-flow', remote: ['GitLab'] });
+    assert.equal(data.ok, true, String(data.error));
+    assert.deepEqual((data.applied as Record<string, unknown>).remote, ['gitlab']);
+    assert.deepEqual(syncState(db, 'alpha'), [['origin', 'github', false], ['mirror', 'gitlab', true]]);
+    assert.deepEqual(syncState(db, 'beta'), betaBefore);
+
+    const missing = await apply(tools, { shape: 'remote', repo: 'gamma', branching_model: 'github-flow', remote: ['github'] });
+    assert.equal(missing.warning, 'no github remote on repo "gamma"; issues for it will not sync to GitHub');
+    assert.deepEqual(syncState(db, 'gamma'), [['origin', 'gitlab', false]]);
+    db.close();
+  });
+});
+
+describe('onboard reports policy per repo in a multi-repo workspace (GH 1589)', () => {
+  const POLICY_KEYS = ['branching_model', 'pr_target', 'protected_branches', 'remotes'];
+  const GH_PLUGIN = 'https://github.com/acme/plugin.git';
+  const GL_BENCH = 'git@gitlab.com:acme/benchmarks.git';
+
+  const stateCurrent = async (tools: ReturnType<typeof onboardTools>): Promise<Record<string, unknown>> =>
+    parse(await call(tools.handlers, 'onboard_state_get', {})).current as Record<string, unknown>;
+
+  function twoRepoWorkspace(): TrajectoryDB {
+    const db = tempDB();
+    db.run(
+      `INSERT INTO repos (path, name, target_branch, branching_model, protected_branches) VALUES
+         (?, 'plugin', 'dev', 'gitflow', '["main","dev"]'),
+         (?, 'benchmarks', 'main', 'github-flow', '["main"]')`,
+      [gitRepoWithRemotes({ origin: GH_PLUGIN }), gitRepoWithRemotes({ origin: GL_BENCH })],
+    );
+    upsertRepoRemotes(db, 'plugin', [{ name: 'origin', provider: 'github', url: GH_PLUGIN }]);
+    upsertRepoRemotes(db, 'benchmarks', [{ name: 'origin', provider: 'gitlab', url: GL_BENCH }]);
+    return db;
+  }
+
+  it('two repos: current drops the workspace-level policy keys and lists each repo with its own values', async () => {
+    const db = twoRepoWorkspace();
+    const current = await stateCurrent(onboardTools(db));
+    for (const key of POLICY_KEYS) assert.equal(key in current, false, `current.${key} must be absent`);
+    const repos = current.repos as unknown[];
+    assert.equal(repos.length, 2);
+    assert.deepEqual(repos, [
+      {
+        repo: 'benchmarks',
+        branching_model: 'github-flow',
+        pr_target: 'main',
+        protected_branches: ['main'],
+        remotes: [{ name: 'origin', provider: 'gitlab', url: GL_BENCH, sync: true }],
+      },
+      {
+        repo: 'plugin',
+        branching_model: 'gitflow',
+        pr_target: 'dev',
+        protected_branches: ['main', 'dev'],
+        remotes: [{ name: 'origin', provider: 'github', url: GH_PLUGIN, sync: true }],
+      },
+    ]);
+    db.close();
+  });
+
+  it('one repo: current keeps the top-level policy keys and has no repos list', async () => {
+    const db = tempDB();
+    db.run(
+      `INSERT INTO repos (path, name, target_branch, branching_model, protected_branches)
+       VALUES ('/repo/plugin', 'plugin', 'dev', 'gitflow', '["main","dev"]')`,
+    );
+    upsertRepoRemotes(db, 'plugin', [{ name: 'origin', provider: 'github', url: GH_PLUGIN }]);
+    const current = await stateCurrent(onboardTools(db));
+    assert.equal('repos' in current, false);
+    assert.equal(current.branching_model, 'gitflow');
+    assert.equal(current.pr_target, 'dev');
+    assert.deepEqual(current.protected_branches, ['main', 'dev']);
+    assert.deepEqual(current.remotes, [{ name: 'origin', provider: 'github', url: GH_PLUGIN, sync: true }]);
+    db.close();
+  });
+
+  it('one repo: the final workspace apply returns the remotes onboard_state_get then reports, unsynced ones included', async () => {
+    const db = dbWithRepo({ origin: GH_PLUGIN, mirror: GL_BENCH }, 'plugin');
+    const tools = onboardTools(db);
+    const data = parse(await call(tools.handlers, 'onboard_apply', { shape: 'remote', remote: ['github'], issue_sync: 'auto' }));
+    assert.equal(data.ok, true, String(data.error));
+    const applied = data.applied as Record<string, unknown>;
+    assert.deepEqual(applied.remotes, [
+      { name: 'origin', provider: 'github', url: GH_PLUGIN, sync: true },
+      { name: 'mirror', provider: 'gitlab', url: GL_BENCH, sync: false },
+    ]);
+    assert.deepEqual(applied.remotes, (await stateCurrent(tools)).remotes);
+    db.close();
+  });
+
+  it('two repos: the final workspace apply returns the same per-repo list onboard_state_get then reports', async () => {
+    const db = twoRepoWorkspace();
+    const tools = onboardTools(db);
+    const data = parse(await call(tools.handlers, 'onboard_apply', { shape: 'remote', remote: ['github'], issue_sync: 'auto' }));
+    assert.equal(data.ok, true, String(data.error));
+    const applied = data.applied as Record<string, unknown>;
+    for (const key of POLICY_KEYS) assert.equal(key in applied, false, `applied.${key} must be absent`);
+    const current = await stateCurrent(tools);
+    assert.deepEqual(applied.repos, current.repos);
+    const bench = (current.repos as Array<{ repo: string; remotes: unknown }>).find((r) => r.repo === 'benchmarks')!;
+    assert.deepEqual(bench.remotes, [{ name: 'origin', provider: 'gitlab', url: GL_BENCH, sync: false }]);
+    db.close();
+  });
+});
+
+describe('bug_report_consent (GH 2034)', () => {
+  type Option = { label: string; description: string; wire: string; recommended?: boolean };
+  type Question = { question: string; header: string; options: Option[]; default_index: number };
+
+  const QUESTION =
+    'When TMB itself breaks, bro can draft a bug report for github.com/trustmybot/plugin. You see each report in full and it is filed only if you say yes, from your GitHub account. Reports are public. Bro strips paths, tokens and your code from the draft.';
+
+  async function question(tools: ReturnType<typeof onboardTools>): Promise<Question> {
+    const data = parse(await call(tools.handlers, 'onboard_get_questions', { round: 'bug_report' }));
+    const questions = data.questions as Question[];
+    assert.equal(questions.length, 1);
+    return questions[0];
+  }
+
+  it('GH 2034 V1: the bug_report round carries the copy, defaults to No on a fresh project, and a fresh apply stores no', async () => {
+    const db = tempDB();
+    try {
+      const tools = onboardTools(db);
+      const q = await question(tools);
+      assert.equal(q.header, 'Bug reports');
+      assert.equal(q.question, QUESTION);
+      assert.deepEqual(
+        q.options.map((o) => ({ label: o.label, description: o.description, wire: o.wire })),
+        [
+          { label: 'No', description: 'Bro never offers to file a report.', wire: 'no' },
+          { label: 'Yes', description: 'Bro drafts each report and files it only after you approve.', wire: 'yes' },
+        ],
+      );
+      assert.ok(!q.options.some((o) => o.recommended));
+      assert.equal(q.default_index, 0);
+      assert.equal(q.options[q.default_index].label, 'No');
+
+      const data = parse(await call(tools.handlers, 'onboard_apply', { shape: 'local' }));
+      assert.equal((data.applied as Record<string, unknown>).bug_report_consent, 'no');
+      assert.equal(db.get<{ value_json: string }>(`SELECT value_json FROM plugin_config WHERE key = 'bug_report_consent'`)?.value_json, '"no"');
+      const state = parse(await call(tools.handlers, 'onboard_state_get', {}));
+      assert.equal((state.current as Record<string, unknown>).bug_report_consent, 'no');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('GH 2034 V2: re-onboard offers Keep first, and bug_report_consent alone applies on an onboarded project', async () => {
+    const db = tempDB();
+    try {
+      const tools = onboardTools(db);
+      await call(tools.handlers, 'onboard_apply', { shape: 'local', bug_report_consent: 'Yes' });
+      const q = await question(tools);
+      assert.equal(q.options[0].label, 'Keep "yes"');
+      assert.equal(q.options[0].wire, '__keep__');
+      assert.equal(q.default_index, 0);
+
+      const kept = parse(await call(tools.handlers, 'onboard_apply', { shape: 'local', bug_report_consent: '__keep__' }));
+      assert.equal((kept.applied as Record<string, unknown>).bug_report_consent, 'yes');
+
+      const alone = parse(await call(tools.handlers, 'onboard_apply', { bug_report_consent: 'no' }));
+      assert.deepEqual(alone.applied, { bug_report_consent: 'no' });
+      const state = parse(await call(tools.handlers, 'onboard_state_get', {}));
+      assert.equal((state.current as Record<string, unknown>).bug_report_consent, 'no');
+
+      const extra = (await call(tools.handlers, 'onboard_apply', { bug_report_consent: 'yes', issue_sync: 'off' })) as { isError?: boolean };
+      assert.equal(extra.isError, true);
+      assert.match(String(parse(extra).error), /applied alone — drop issue_sync/);
+      const after = parse(await call(tools.handlers, 'onboard_state_get', {}));
+      assert.equal((after.current as Record<string, unknown>).bug_report_consent, 'no');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('bug_report_consent alone before onboarding is refused, naming /onboard', async () => {
+    const db = tempDB();
+    try {
+      const result = (await call(onboardTools(db).handlers, 'onboard_apply', { bug_report_consent: 'yes' })) as { isError?: boolean };
+      assert.equal(result.isError, true);
+      assert.match(String(parse(result).error), /\/onboard/);
+      assert.equal(db.get(`SELECT 1 AS one FROM plugin_config WHERE key = 'bug_report_consent'`), undefined);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('full apply keeps the stored value when omitted, takes labels, and rejects anything else', async () => {
+    const db = tempDB();
+    try {
+      const tools = onboardTools(db);
+      await call(tools.handlers, 'onboard_apply', { shape: 'local', bug_report_consent: 'yes' });
+      const omitted = parse(await call(tools.handlers, 'onboard_apply', { shape: 'local' }));
+      assert.equal((omitted.applied as Record<string, unknown>).bug_report_consent, 'yes');
+      const label = parse(await call(tools.handlers, 'onboard_apply', { shape: 'local', bug_report_consent: 'NO' }));
+      assert.equal((label.applied as Record<string, unknown>).bug_report_consent, 'no');
+      const bad = (await call(tools.handlers, 'onboard_apply', { shape: 'local', bug_report_consent: 'maybe' })) as { isError?: boolean };
+      assert.equal(bad.isError, true);
+      assert.match(String(parse(bad).error), /bug_report_consent must be 'yes' or 'no' \(got 'maybe'\)/);
+      const state = parse(await call(tools.handlers, 'onboard_state_get', {}));
+      assert.equal((state.current as Record<string, unknown>).bug_report_consent, 'no');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('headless_enforcement and bug_report_consent may be applied alone together', async () => {
+    const db = tempDB();
+    const base = mkdtempSync(join(tmpdir(), 'onboard-bug-report-'));
+    try {
+      const dbPath = join(base, 'proj', '.claude', 'tmb', 'trajectory.db');
+      const tools = onboardTools(db, dbPath, { pluginRoot: null });
+      await call(tools.handlers, 'onboard_apply', { shape: 'local' });
+      const data = parse(await call(tools.handlers, 'onboard_apply', { headless_enforcement: 'no', bug_report_consent: 'yes' }));
+      const applied = data.applied as Record<string, unknown>;
+      assert.equal(applied.headless_enforcement, 'no');
+      assert.equal(applied.bug_report_consent, 'yes');
+    } finally {
+      db.close();
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('review_mode round (GH 2225)', () => {
+  type Option = { label: string; wire: string; recommended?: boolean };
+  type Question = { header: string; multiSelect: boolean; options: Option[]; default_index: number };
+
+  async function question(tools: ReturnType<typeof onboardTools>): Promise<Question> {
+    const data = parse(await call(tools.handlers, 'onboard_get_questions', { round: 'review_mode' }));
+    const questions = data.questions as Question[];
+    assert.equal(questions.length, 1);
+    return questions[0];
+  }
+
+  const storedMode = (db: TrajectoryDB): string | undefined =>
+    db.get<{ value_json: string }>(`SELECT value_json FROM plugin_config WHERE key = 'workflow_mode'`)?.value_json;
+
+  it('SC1: offers truest first and recommended, then agile; no Keep while no mode is stored', async () => {
+    const db = tempDB();
+    try {
+      const q = await question(onboardTools(db));
+      assert.equal(q.header, 'Review mode');
+      assert.equal(q.multiSelect, false);
+      assert.deepEqual(q.options.map((o) => o.wire), ['truest', 'agile']);
+      assert.equal(q.options[0].recommended, true);
+      assert.ok(!q.options[1].recommended);
+      assert.equal(q.default_index, 0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('SC1: a stored mode adds Keep first and pre-selects it', async () => {
+    const db = tempDB();
+    try {
+      const tools = onboardTools(db);
+      await call(tools.handlers, 'onboard_apply', { shape: 'local', review_mode: 'agile' });
+      const q = await question(tools);
+      assert.deepEqual(q.options.map((o) => o.wire), ['__keep__', 'truest', 'agile']);
+      assert.equal(q.options[0].label, 'Keep "agile"');
+      assert.equal(q.default_index, 0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('SC2: apply stores agile with the other answers; omitted or Keep leaves it; labels resolve', async () => {
+    const db = tempDB();
+    try {
+      const tools = onboardTools(db);
+      const fresh = parse(await call(tools.handlers, 'onboard_apply', { shape: 'local' }));
+      assert.equal((fresh.applied as Record<string, unknown>).review_mode, 'truest');
+      assert.equal(storedMode(db), undefined, 'an omitted answer writes no workflow_mode row');
+
+      const data = parse(await call(tools.handlers, 'onboard_apply', { shape: 'local', review_mode: 'agile' }));
+      assert.equal((data.applied as Record<string, unknown>).review_mode, 'agile');
+      assert.equal(readWorkflowMode(db), 'agile');
+
+      await call(tools.handlers, 'onboard_apply', { shape: 'local' });
+      assert.equal(readWorkflowMode(db), 'agile', 'omitting the answer keeps the stored mode');
+      await call(tools.handlers, 'onboard_apply', { shape: 'local', review_mode: '__keep__' });
+      assert.equal(readWorkflowMode(db), 'agile', 'Keep keeps the stored mode');
+      await call(tools.handlers, 'onboard_apply', { shape: 'local', review_mode: 'Truest' });
+      assert.equal(readWorkflowMode(db), 'truest', 'a label resolves to its mode');
+
+      const state = parse(await call(tools.handlers, 'onboard_state_get', {}));
+      assert.equal((state.current as Record<string, unknown>).review_mode, 'truest');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('SC2: a failure later in the apply transaction rolls the review mode back', async () => {
+    const db = tempDB();
+    try {
+      const tools = onboardTools(db);
+      db.run(`INSERT INTO repos (path, name) VALUES ('/repo/x', 'x')`);
+      db.run(`CREATE TRIGGER forced_failure BEFORE UPDATE ON repos BEGIN SELECT RAISE(ABORT, 'forced failure'); END`);
+      const result = (await call(tools.handlers, 'onboard_apply', { shape: 'local', review_mode: 'agile' })) as { isError?: boolean };
+      assert.equal(result.isError, true);
+      assert.match(String(parse(result).error), /forced failure/);
+      assert.equal(storedMode(db), undefined);
+      assert.equal(readWorkflowMode(db), 'truest');
+      assert.equal(db.get(`SELECT 1 AS one FROM plugin_config WHERE key = 'onboarded' AND value_json = 'true'`), undefined);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('SC3: refuses any other value, naming the allowed ones, and writes nothing', async () => {
+    const db = tempDB();
+    try {
+      const tools = onboardTools(db);
+      for (const bad of ['fast', 'AGILE-ish', '', 1]) {
+        const result = (await call(tools.handlers, 'onboard_apply', {
+          shape: 'local',
+          bug_report_consent: 'yes',
+          review_mode: bad,
+        })) as { isError?: boolean };
+        assert.equal(result.isError, true, JSON.stringify(bad));
+        assert.match(String(parse(result).error), /review_mode must be 'truest', 'agile' or '__keep__' \(got /);
+      }
+      assert.equal(storedMode(db), undefined);
+      assert.equal(db.get(`SELECT 1 AS one FROM plugin_config WHERE key = 'bug_report_consent'`), undefined);
+      assert.equal(db.get(`SELECT 1 AS one FROM plugin_config WHERE key = 'onboarded' AND value_json = 'true'`), undefined);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe('prepush_hook round (GH 3281)', () => {
+  type Option = { label: string; wire: string; recommended?: boolean };
+  type Question = { header: string; multiSelect: boolean; options: Option[]; default_index: number };
+
+  async function question(tools: ReturnType<typeof onboardTools>): Promise<Question> {
+    const data = parse(await call(tools.handlers, 'onboard_get_questions', { round: 'prepush_hook' }));
+    const questions = data.questions as Question[];
+    assert.equal(questions.length, 1);
+    return questions[0];
+  }
+
+  const stored = (db: TrajectoryDB): string | undefined =>
+    db.get<{ value_json: string }>(`SELECT value_json FROM plugin_config WHERE key = 'prepush_hook'`)?.value_json;
+
+  it('SC1: offers on first and recommended, then off; a stored value adds Keep first and pre-selects it', async () => {
+    const db = tempDB();
+    try {
+      const tools = onboardTools(db);
+      const fresh = await question(tools);
+      assert.equal(fresh.header, 'Pre-push hook');
+      assert.equal(fresh.multiSelect, false);
+      assert.deepEqual(fresh.options.map((o) => o.wire), ['on', 'off']);
+      assert.equal(fresh.options[0].recommended, true);
+      assert.equal(fresh.default_index, 0);
+
+      await call(tools.handlers, 'onboard_apply', { shape: 'local', prepush_hook: 'off' });
+      const kept = await question(tools);
+      assert.deepEqual(kept.options.map((o) => o.wire), ['__keep__', 'on', 'off']);
+      assert.equal(kept.options[0].label, 'Keep "off"');
+      assert.equal(kept.default_index, 0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('GH 3327: the card opens with the feature, and each option carries a benefit and a risk or cost within the length limits', async () => {
+    const db = tempDB();
+    try {
+      const tools = onboardTools(db);
+      const data = parse(await call(tools.handlers, 'onboard_get_questions', { round: 'prepush_hook' }));
+      const card = (data.questions as Array<{ question: string; recommended_reason: string | null; options: Array<Option & { description: string }> }>)[0];
+      assert.equal(
+        card.question,
+        'TMB installs a git pre-push hook in each repo. It records every agent push and never blocks one. Keep it on?',
+      );
+      assert.equal(card.options[0].wire, 'on');
+      assert.equal(card.options[0].recommended, true);
+      assert.ok(card.recommended_reason, 'On is recommended with a reason');
+      const description = (wire: string): string | undefined => card.options.find((o) => o.wire === wire)?.description;
+      assert.equal(description('on'), 'TMB records what its push check would decide. Cost: none, it never blocks.');
+      assert.equal(description('off'), 'TMB adds nothing to your pushes. Cost: pushes go unrecorded; each session says so.');
+
+      await call(tools.handlers, 'onboard_apply', { shape: 'local', prepush_hook: 'off' });
+      const kept = parse(await call(tools.handlers, 'onboard_get_questions', { round: 'prepush_hook' }));
+      const words = (text: string): number => text.trim().split(/\s+/).filter(Boolean).length;
+      for (const q of [data, kept].map((d) => (d.questions as typeof card[])[0])) {
+        for (const option of q.options.filter((o) => o.wire !== '__keep__')) {
+          assert.ok(words(option.label) <= 5, `label "${option.label}" is over 5 words`);
+          assert.ok(words(option.description) <= 15, `description "${option.description}" is over 15 words`);
+        }
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  it('SC1: apply writes off and on; omitted or Keep keeps it; the hook installer reads the stored value', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'onboard-prepush-'));
+    const dbFile = join(base, 'trajectory.db');
+    const db = new TrajectoryDB(dbFile);
+    const hookEnv = (): NodeJS.ProcessEnv => ({ ...process.env, TRAJECTORY_DB_PATH: dbFile });
+    try {
+      const tools = onboardTools(db);
+      const fresh = parse(await call(tools.handlers, 'onboard_apply', { shape: 'local' }));
+      assert.equal((fresh.applied as Record<string, unknown>).prepush_hook, 'on');
+      assert.equal(stored(db), undefined, 'an omitted answer writes no prepush_hook row');
+      assert.equal(prepushSwitchedOff(hookEnv()), false);
+
+      const off = parse(await call(tools.handlers, 'onboard_apply', { shape: 'local', prepush_hook: 'off' }));
+      assert.equal((off.applied as Record<string, unknown>).prepush_hook, 'off');
+      assert.equal(stored(db), '"off"');
+      assert.equal(prepushSwitchedOff(hookEnv()), true);
+
+      await call(tools.handlers, 'onboard_apply', { shape: 'local' });
+      assert.equal(stored(db), '"off"', 'omitting the answer keeps it');
+      await call(tools.handlers, 'onboard_apply', { shape: 'local', prepush_hook: '__keep__' });
+      assert.equal(stored(db), '"off"', 'Keep keeps it');
+      await call(tools.handlers, 'onboard_apply', { shape: 'local', prepush_hook: 'On' });
+      assert.equal(stored(db), '"on"', 'a label resolves to its value');
+      assert.equal(prepushSwitchedOff(hookEnv()), false);
+
+      const state = parse(await call(tools.handlers, 'onboard_state_get', {}));
+      assert.equal((state.current as Record<string, unknown>).prepush_hook, 'on');
+    } finally {
+      db.close();
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it('SC1: refuses any other value and writes nothing; without shape it is no lone answer', async () => {
+    const db = tempDB();
+    try {
+      const tools = onboardTools(db);
+      for (const bad of ['disabled', 'yes', '', 1]) {
+        const result = (await call(tools.handlers, 'onboard_apply', { shape: 'local', prepush_hook: bad })) as { isError?: boolean };
+        assert.equal(result.isError, true, JSON.stringify(bad));
+        assert.match(String(parse(result).error), /prepush_hook must be 'on', 'off' or '__keep__' \(got /);
+      }
+      const alone = (await call(tools.handlers, 'onboard_apply', { prepush_hook: 'off' })) as { isError?: boolean };
+      assert.equal(alone.isError, true);
+      assert.equal(stored(db), undefined);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('SC1: config_set refuses prepush_hook, before and after /onboard stores it', async () => {
+    const db = tempDB();
+    try {
+      for (const value of ['off', 'on']) {
+        const r = (await call(configTools(db).handlers, 'config_set', { agent: 'bro', key: 'prepush_hook', value })) as { isError?: boolean };
+        assert.equal(r.isError, true);
+        assert.match(String(parse(r).error), /^human_only_config_key: .*\/onboard/);
+      }
+      assert.equal(stored(db), undefined);
+      await call(onboardTools(db).handlers, 'onboard_apply', { shape: 'local', prepush_hook: 'off' });
+      const r = (await call(configTools(db).handlers, 'config_set', { agent: 'bro', key: 'prepush_hook', value: 'on' })) as { isError?: boolean };
+      assert.equal(r.isError, true);
+      assert.equal(stored(db), '"off"');
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe('verification defaults from the env profile (GH 2866)', () => {
+  type Option = { label: string; description: string; wire: string };
+  type Question = { header: string; multiSelect: boolean; options: Option[]; evidence: string[] };
+
+  const candidate = (command: string, source: string) => ({
+    command,
+    source,
+    confidence: 0.9,
+    probe: null,
+    provenance: { kind: 'existing_repo' },
+  });
+
+  // A committed Python + Makefile repo on main, with origin/main at the same commit.
+  function pythonRepo(extra: Record<string, string> = {}): { dir: string; git: (...a: string[]) => string } {
+    const dir = mkdtempSync(join(tmpdir(), 'onboard-defaults-'));
+    remoteRepoDirs.push(dir);
+    const git = (...a: string[]): string => {
+      const r = spawnSync('git', ['-c', 'user.email=t@t.t', '-c', 'user.name=t', ...a], { cwd: dir, encoding: 'utf8', env: GIT_ISOLATED_ENV });
+      assert.equal(r.status, 0, r.stderr);
+      return r.stdout.trim();
+    };
+    const files: Record<string, string> = {
+      Makefile: 'lint:\n\truff check .\ntest:\n\tpytest\n',
+      'pyproject.toml': '[project]\nname = "app"\n',
+      'src/app.py': 'x = 1\n',
+      ...extra,
+    };
+    for (const [p, body] of Object.entries(files)) {
+      mkdirSync(join(dir, dirname(p)), { recursive: true });
+      writeFileSync(join(dir, p), body);
+    }
+    git('init', '-q', '-b', 'main');
+    git('add', '.');
+    git('commit', '-q', '-m', 'base');
+    git('update-ref', 'refs/remotes/origin/main', git('rev-parse', 'HEAD'));
+    return { dir, git };
+  }
+
+  async function recordProfile(db: TrajectoryDB, repo: string, commands: Record<string, unknown[]>): Promise<void> {
+    const r = (await envTools(db).handlers['env_record']({
+      agent: 'bro',
+      repo,
+      profiles: [
+        { package_path: '.', ecosystem: 'python', package_manager: 'pip', commands, globs: ['**/*.py'], status: 'detected', evidence_hash: 'h1' },
+      ],
+    })) as { isError?: boolean; content: Array<{ text: string }> };
+    assert.notEqual(r.isError, true, r.content[0].text);
+  }
+
+  const MAKE_PROFILE = {
+    install: [candidate('pip install -e .', 'pyproject.toml:1')],
+    lint: [candidate('make lint', 'Makefile:1')],
+    typecheck: [candidate('python -m mypy src', 'pyproject.toml:1')],
+    test: [candidate('make test', 'Makefile:3')],
+  };
+
+  function setup(extra: Record<string, string> = {}) {
+    const repo = pythonRepo(extra);
+    const db = tempDB();
+    db.run(`INSERT INTO repos (path, name) VALUES (?, 'pyapp')`, [repo.dir]);
+    const tools = onboardTools(db);
+    const questions = async (args: Record<string, unknown> = {}) =>
+      parse(await call(tools.handlers, 'onboard_get_questions', { round: 'verification_defaults', ...args }));
+    const apply = async (args: Record<string, unknown>) => (await call(tools.handlers, 'onboard_apply', args)) as { isError?: boolean };
+    return { ...repo, db, tools, questions, apply };
+  }
+
+  it('asks one multiSelect question over lint, typecheck and test when the PR target has no defaults file', async () => {
+    const { db, questions } = setup();
+    try {
+      await recordProfile(db, 'pyapp', MAKE_PROFILE);
+      const data = await questions();
+      const qs = data.questions as Question[];
+      assert.equal(qs.length, 1, JSON.stringify(data));
+      assert.equal(qs[0].multiSelect, true);
+      assert.deepEqual(
+        qs[0].options.map((o) => [o.wire, o.description]),
+        [
+          ['make lint', 'lint, from Makefile:1'],
+          ['python -m mypy src', 'typecheck, from pyproject.toml:1'],
+          ['make test', 'test, from Makefile:3'],
+        ],
+      );
+      assert.match(qs[0].evidence[0], /has no \.config\/tmb\/verification-defaults\.json on origin\/main/);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('with no recorded profile omits the question and notes env_detect and env_record', async () => {
+    const { db, questions } = setup();
+    try {
+      const data = await questions();
+      assert.deepEqual(data.questions, []);
+      assert.equal(data.reason, 'no_env_profile');
+      assert.match(String((data.notes as string[])[0]), /env_detect.*env_record/);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('omits the question when the PR target already has the file', async () => {
+    const { db, questions } = setup({ [VERIFICATION_DEFAULTS_FILE]: JSON.stringify({ version: 1, commands: ['make test'] }) });
+    try {
+      await recordProfile(db, 'pyapp', MAKE_PROFILE);
+      const data = await questions();
+      assert.deepEqual(data.questions, []);
+      assert.match(String((data.notes as string[])[0]), /already has/);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('keeps every question within 2-4 options: one candidate gets None, five split 3 + 2', async () => {
+    const one = setup();
+    try {
+      await recordProfile(one.db, 'pyapp', { test: [candidate('make test', 'Makefile:3')] });
+      const qs = (await one.questions()).questions as Question[];
+      assert.deepEqual(qs.map((q) => q.options.map((o) => o.wire)), [['make test', '__none__']]);
+    } finally {
+      one.db.close();
+    }
+    const five = setup();
+    try {
+      await recordProfile(five.db, 'pyapp', {
+        lint: [candidate('make lint', 'Makefile:1'), candidate('ruff check .', 'Makefile:2')],
+        typecheck: [candidate('python -m mypy src', 'pyproject.toml:1')],
+        test: [candidate('make test', 'Makefile:3'), candidate('pytest', 'Makefile:4')],
+      });
+      const qs = (await five.questions()).questions as Question[];
+      assert.deepEqual(qs.map((q) => q.options.length), [3, 2]);
+      assert.deepEqual(qs.map((q) => q.header), ['Checks 1/2', 'Checks 2/2']);
+    } finally {
+      five.db.close();
+    }
+  });
+
+  it('onboard_apply writes a file parseDefaults accepts, in the working tree only, and says to commit it', async () => {
+    const { db, dir, git, apply } = setup();
+    try {
+      const head = git('rev-parse', 'HEAD');
+      const result = await apply({ verification_defaults: ['make lint', 'make test', 'make lint', '__none__'] });
+      const body = parse(result);
+      assert.notEqual(result.isError, true, JSON.stringify(body));
+      const written = body.verification_defaults as Record<string, unknown>;
+      assert.ok(written, 'verification_defaults key is non-null');
+      assert.equal(written.path, join(dir, VERIFICATION_DEFAULTS_FILE));
+      assert.deepEqual(written.commands, ['make lint', 'make test']);
+      assert.equal(written.written, true);
+      assert.equal(written.commit_needed, true);
+      assert.match(String(written.message), /committed to the PR target \(origin\/main\)/);
+      assert.deepEqual(JSON.parse(readFileSync(join(dir, VERIFICATION_DEFAULTS_FILE), 'utf8')), { version: 1, commands: ['make lint', 'make test'] });
+      assert.equal(git('rev-parse', 'HEAD'), head, 'nothing committed');
+
+      git('add', VERIFICATION_DEFAULTS_FILE);
+      git('commit', '-q', '-m', 'defaults');
+      assert.deepEqual(readVerificationDefaults(dir, 'main'), { commands: ['make lint', 'make test'] });
+
+      const again = parse(await apply({ verification_defaults: ['make lint', 'make test'] })).verification_defaults as Record<string, unknown>;
+      assert.deepEqual(
+        { written: again.written, refused: again.refused, commit_needed: again.commit_needed },
+        { written: false, refused: false, commit_needed: false },
+        'same content is left as is; local main, ahead of origin/main, is the cut base and has it',
+      );
+      assert.match(String(again.message), /already committed on main/);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('onboard_apply refuses to overwrite a different file and the rest of the apply still lands', async () => {
+    const { db, dir, apply } = setup();
+    try {
+      const path = join(dir, VERIFICATION_DEFAULTS_FILE);
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, '{"version":1,"commands":["make check"]}\n');
+      const body = parse(await apply({ shape: 'local', bug_report_consent: 'yes', verification_defaults: ['make test'] }));
+      const refused = body.verification_defaults as Record<string, unknown>;
+      assert.equal(refused.refused, true);
+      assert.equal(refused.written, false);
+      assert.match(String(refused.message), /already exists with other content/);
+      assert.equal(readFileSync(path, 'utf8'), '{"version":1,"commands":["make check"]}\n');
+      assert.equal((body.applied as Record<string, unknown>).bug_report_consent, 'yes');
+      assert.equal((body.applied as Record<string, unknown>).onboarded, true);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('onboard_apply alone refuses other answers, and an unknown or ambiguous repo', async () => {
+    const { db, apply } = setup();
+    try {
+      const mixed = await apply({ verification_defaults: ['make test'], issue_sync: 'off' });
+      assert.equal(mixed.isError, true);
+      assert.match(String(parse(mixed).error), /applied alone — drop issue_sync/);
+      const unknown = await apply({ verification_defaults: ['make test'], repo: 'nope' });
+      assert.match(String(parse(unknown).error), /unknown repo 'nope'/);
+      db.run(`INSERT INTO repos (path, name) VALUES ('/tmp/other', 'other')`);
+      const ambiguous = await apply({ verification_defaults: ['make test'] });
+      assert.match(String(parse(ambiguous).error), /needs repo/);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe('path classes round (GH 3074)', () => {
+  type Option = { label: string; wire: string; recommended?: boolean };
+  type Question = { header: string; multiSelect: boolean; options: Option[]; default_index: number; evidence: string[] };
+
+  // A committed repo on main, with origin/main at the same commit.
+  function committedRepo(files: Record<string, string>): { dir: string; git: (...a: string[]) => string } {
+    const dir = mkdtempSync(join(tmpdir(), 'onboard-path-classes-'));
+    remoteRepoDirs.push(dir);
+    const git = (...a: string[]): string => {
+      const r = spawnSync('git', ['-c', 'user.email=t@t.t', '-c', 'user.name=t', ...a], { cwd: dir, encoding: 'utf8', env: GIT_ISOLATED_ENV });
+      assert.equal(r.status, 0, r.stderr);
+      return r.stdout.trim();
+    };
+    for (const [p, body] of Object.entries({ 'src/app.ts': 'export {};\n', ...files })) {
+      mkdirSync(join(dir, dirname(p)), { recursive: true });
+      writeFileSync(join(dir, p), body);
+    }
+    git('init', '-q', '-b', 'main');
+    git('add', '.');
+    git('commit', '-q', '-m', 'base');
+    git('update-ref', 'refs/remotes/origin/main', git('rev-parse', 'HEAD'));
+    return { dir, git };
+  }
+
+  function setup(files: Record<string, string>) {
+    const repo = committedRepo(files);
+    const db = tempDB();
+    db.run(`INSERT INTO repos (path, name) VALUES (?, 'app')`, [repo.dir]);
+    const tools = onboardTools(db);
+    const questions = async (args: Record<string, unknown> = {}) =>
+      parse(await call(tools.handlers, 'onboard_get_questions', { round: 'path_classes', ...args }));
+    const apply = async (args: Record<string, unknown>) => (await call(tools.handlers, 'onboard_apply', args)) as { isError?: boolean };
+    return { ...repo, db, questions, apply };
+  }
+
+  const FULL_REPO = {
+    'README.md': '# app\n',
+    'docs/guide.md': '# guide\n',
+    'CLAUDE.md': 'rules\n',
+    '.claude/agents/helper.md': 'agent\n',
+    '.claude-plugin/plugin.json': '{}\n',
+    'agents/reviewer.md': 'agent\n',
+    'skills/s/SKILL.md': 'skill\n',
+  };
+  const FULL_PROPOSAL = {
+    docs: { paths: ['docs/**/*.md', 'README.md'] },
+    prompts: { paths: ['CLAUDE.md', '.claude/agents/**/*.md', 'agents/**/*.md', 'skills/**/*.md'], rubric: [] },
+  };
+
+  it('proposes docs and prompts globs only from the files on the PR target', async () => {
+    const { db, questions } = setup(FULL_REPO);
+    try {
+      const data = await questions();
+      const qs = data.questions as Question[];
+      assert.equal(qs.length, 1, JSON.stringify(data));
+      assert.equal(qs[0].multiSelect, false);
+      assert.deepEqual(qs[0].options.map((o) => o.wire), ['proposed', 'code'], 'no Keep without a committed file');
+      assert.equal(qs[0].options[0].recommended, true);
+      assert.equal(qs[0].default_index, 0);
+      assert.deepEqual(qs[0].evidence, [
+        'docs: docs/**/*.md, README.md',
+        'prompts: CLAUDE.md, .claude/agents/**/*.md, agents/**/*.md, skills/**/*.md',
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('leaves out what the repo lacks: no docs/, no .claude/agents/, no plugin manifest', async () => {
+    const { db, questions } = setup({ 'README.md': '# app\n', 'agents/reviewer.md': 'agent\n' });
+    try {
+      const qs = (await questions()).questions as Question[];
+      assert.deepEqual(qs[0].evidence, ['docs: README.md'], 'agents/ is not a prompt dir without .claude-plugin/plugin.json');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('with nothing detected asks no question and says why', async () => {
+    const { db, questions } = setup({ 'agents/reviewer.md': 'agent\n' });
+    try {
+      const data = await questions();
+      assert.deepEqual(data.questions, []);
+      assert.match(String((data.notes as string[])[0]), /no docs or prompt files detected on origin\/main/);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('the proposal reads the PR target, not the working tree', async () => {
+    const { db, dir, questions } = setup({ 'README.md': '# app\n' });
+    try {
+      mkdirSync(join(dir, 'docs'), { recursive: true });
+      writeFileSync(join(dir, 'docs', 'new.md'), '# new\n');
+      const qs = (await questions()).questions as Question[];
+      assert.deepEqual(qs[0].evidence, ['docs: README.md']);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('onboard_apply writes the proposal uncommitted, then Keep appears once it is committed', async () => {
+    const { db, dir, git, questions, apply } = setup(FULL_REPO);
+    try {
+      const head = git('rev-parse', 'HEAD');
+      const result = await apply({ path_classes: 'proposed' });
+      const body = parse(result);
+      assert.notEqual(result.isError, true, JSON.stringify(body));
+      const written = body.path_classes as Record<string, unknown>;
+      assert.equal(written.path, join(dir, PATH_CLASSES_FILE));
+      assert.equal(written.choice, 'proposed');
+      assert.deepEqual(written.classes, FULL_PROPOSAL);
+      assert.deepEqual([written.written, written.refused, written.commit_needed], [true, false, true]);
+      assert.match(String(written.message), /committed to the PR target \(origin\/main\)/);
+      assert.deepEqual(parsePathClasses(readFileSync(join(dir, PATH_CLASSES_FILE), 'utf8')), { classes: FULL_PROPOSAL });
+      assert.equal(git('rev-parse', 'HEAD'), head, 'nothing committed');
+      assert.deepEqual(readPathClasses(dir, 'main'), { classes: null });
+
+      git('add', PATH_CLASSES_FILE);
+      git('commit', '-q', '-m', 'classes');
+      assert.deepEqual(readPathClasses(dir, 'main'), { classes: FULL_PROPOSAL });
+      const again = parse(await apply({ path_classes: 'Use the detected classes' })).path_classes as Record<string, unknown>;
+      assert.deepEqual([again.written, again.refused, again.commit_needed], [false, false, false]);
+      assert.match(String(again.message), /already committed on main/);
+
+      const qs = (await questions()).questions as Question[];
+      assert.deepEqual(qs[0].options.map((o) => o.wire), ['__keep__', 'proposed', 'code']);
+      assert.equal(qs[0].default_index, 0);
+      const kept = parse(await apply({ path_classes: '__keep__' })).path_classes as Record<string, unknown>;
+      assert.deepEqual([kept.choice, kept.written], ['__keep__', false]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('onboard_apply refuses to overwrite a different file and the rest of the apply still lands', async () => {
+    const { db, dir, apply } = setup(FULL_REPO);
+    try {
+      const path = join(dir, PATH_CLASSES_FILE);
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, '{"version":1,"docs":{"paths":["**/*.md"]}}\n');
+      const body = parse(await apply({ shape: 'local', bug_report_consent: 'yes', path_classes: 'proposed' }));
+      const refused = body.path_classes as Record<string, unknown>;
+      assert.deepEqual([refused.refused, refused.written], [true, false]);
+      assert.match(String(refused.message), /already exists with other content/);
+      assert.equal(readFileSync(path, 'utf8'), '{"version":1,"docs":{"paths":["**/*.md"]}}\n');
+      assert.equal((body.applied as Record<string, unknown>).onboarded, true);
+      assert.equal((body.applied as Record<string, unknown>).bug_report_consent, 'yes');
+    } finally {
+      db.close();
+    }
+  });
+
+  it("'code' writes nothing", async () => {
+    const { db, dir, apply } = setup(FULL_REPO);
+    try {
+      const done = parse(await apply({ path_classes: 'code' })).path_classes as Record<string, unknown>;
+      assert.deepEqual([done.choice, done.written, done.commit_needed], ['code', false, false]);
+      assert.equal(existsSync(join(dir, PATH_CLASSES_FILE)), false);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('applies alone beside verification_defaults, and refuses other answers, a bad answer and an ambiguous repo', async () => {
+    const { db, dir, apply } = setup(FULL_REPO);
+    try {
+      const both = parse(await apply({ path_classes: 'proposed', verification_defaults: ['make test'], repo: 'app' }));
+      assert.equal((both.path_classes as Record<string, unknown>).written, true);
+      assert.equal((both.verification_defaults as Record<string, unknown>).written, true);
+      assert.equal(existsSync(join(dir, VERIFICATION_DEFAULTS_FILE)), true);
+      const mixed = await apply({ path_classes: 'proposed', issue_sync: 'off' });
+      assert.equal(mixed.isError, true);
+      assert.match(String(parse(mixed).error), /path_classes without shape is applied alone — drop issue_sync/);
+      const bad = await apply({ path_classes: 'docs' });
+      assert.match(String(parse(bad).error), /path_classes must be 'proposed', 'code' or '__keep__'/);
+      db.run(`INSERT INTO repos (path, name) VALUES ('/tmp/other', 'other')`);
+      const ambiguous = await apply({ path_classes: 'code' });
+      assert.match(String(parse(ambiguous).error), /path_classes needs repo/);
+      const ambiguousRound = (await call(onboardTools(db).handlers, 'onboard_get_questions', { round: 'path_classes' })) as { isError?: boolean };
+      assert.equal(ambiguousRound.isError, true);
+    } finally {
+      db.close();
+    }
   });
 });

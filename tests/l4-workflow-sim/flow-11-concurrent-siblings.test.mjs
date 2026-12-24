@@ -11,9 +11,9 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { startClient, call } from '../l3-integration/mcp/harness.mjs';
+import { startClient, call, seedPassingVerificationRun, reviewHandoffAndPass } from '../l3-integration/mcp/harness.mjs';
 
-const SPEC = ['## Description', 'do the thing', '', '## Success Criteria', '- works'].join('\n');
+const SPEC = ['## Description', 'do the thing', '', '## Success Criteria', '- SC1: works'].join('\n');
 
 function git(cwd, ...args) {
   return execFileSync('git', ['-C', cwd, ...args], { stdio: ['ignore', 'pipe', 'pipe'] }).toString().trim();
@@ -91,9 +91,11 @@ test('Flow 11 — sibling tasks: distinct branches and worktrees; closing one le
   }
 
   const swe = await call(client, 'task_update_status', {
-    agent: 'swe', task_id: a.data.task_id, status: 'completed', commit_sha: project.sha,
+    agent: 'swe', task_id: a.data.task_id, status: 'completed', commit_sha: project.sha, report: { criteria: [{ id: 'SC1', status: 'met' }] },
   });
   assert.equal(swe.ok, true, `swe completes a: ${JSON.stringify(swe)}`);
+  seedPassingVerificationRun(dbPath, a.data.task_id, project.sha);
+  await reviewHandoffAndPass(client, dbPath, a.data.task_id);
   const closed = await call(client, 'bro_atomic_close', {
     agent: 'bro', task_id: a.data.task_id, commit_sha: project.sha,
     verification_summary: 'V1 verified; closing sibling a.',
@@ -101,6 +103,8 @@ test('Flow 11 — sibling tasks: distinct branches and worktrees; closing one le
     waive_scope_gate: true, scope_waiver_reason: 'test fixture: scope not under test',
   });
   assert.equal(closed.ok, true, `bro_atomic_close: ${JSON.stringify(closed)}`);
+  assert.equal(closed.data.issue_closed, false, 'a task close never closes the issue');
+  assert.equal(closed.data.issue_close_deferred, undefined, 'no close is deferred while sibling b is live');
 
   const status = async (id) => (await call(client, 'task_brief', { agent: 'bro', task_id: id })).data.status;
   assert.equal(await status(a.data.task_id), 'closed');

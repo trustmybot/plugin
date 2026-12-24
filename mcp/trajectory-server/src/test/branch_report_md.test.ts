@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { seedReviewerObservation, tempDB } from './helpers.js';
+import { TEST_PROBES, seedPassingRun, seedReviewerObservation, tempDB } from './helpers.js';
 import { branchReportMdTools } from '../tools/branch_report_md.js';
 import { issueTools } from '../tools/issues.js';
 import { taskTools } from '../tools/tasks.js';
@@ -102,13 +102,14 @@ describe('branchReportMdTools', () => {
       summary: 'SWE began work on feature',
     });
 
+    seedPassingRun(db, taskId);
     seedReviewerObservation(db, taskId, 1);
     const validation = validationTools(db);
     await call(validation.handlers, 'validation_record', {
-      agent: 'pr-reviewer',
+      agent: 'code-reviewer',
       task_id: taskId,
       attempt_n: 1,
-      verdict: 'pass',
+      verdict: 'pass', probes: TEST_PROBES,
       feedback: 'Looks good',
       mcp_available: true,
       subagent_session_id: 'test-session-abc',
@@ -258,12 +259,12 @@ describe('branchReportMdTools', () => {
 
     assert.ok(result.isError, 'Expected error result for malformed agent');
     const data = parseResult(result);
-    assert.equal(data.error, 'forbidden', `Expected forbidden error: ${JSON.stringify(data)}`);
+    assert.equal(data.error, 'missing_argument', `Expected missing_argument error: ${JSON.stringify(data)}`);
 
     db.close();
   });
 
-  it('all allowed agents are accepted (bro, consultant agents, swe, pr-reviewer)', async () => {
+  it('all allowed agents are accepted (bro, consultant agents, swe, code-reviewer)', async () => {
     const db = tempDB();
     const issueId = await createIssue(db);
     const branchId = 'feat/agent-test';
@@ -271,7 +272,7 @@ describe('branchReportMdTools', () => {
 
     const tools = branchReportMdTools(db);
 
-    for (const agent of ['bro', 'architect', 'cto', 'legal-reviewer', 'swe', 'pr-reviewer']) {
+    for (const agent of ['bro', 'architect', 'cto', 'legal-reviewer', 'swe', 'code-reviewer']) {
       const result = await call(tools.handlers, 'branch_report_md', {
         agent,
         issue_id: String(issueId),

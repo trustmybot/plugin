@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { tempDB } from './helpers.js';
 import { issueTools } from '../tools/issues.js';
 import { configTools } from '../tools/config.js';
-import { upsertRepoRemotes } from '../repos/remotes.js';
+import { setRemoteSync, upsertRepoRemotes } from '../repos/remotes.js';
 
 type RawResult = { content: Array<{ type: string; text: string }>; isError?: boolean };
 type Handlers = Record<string, (args: Record<string, unknown>) => Promise<unknown>>;
@@ -69,6 +69,42 @@ describe('issue_update', () => {
     const result = await call(tools.handlers, 'issue_update', { agent: 'bro', issue_id: String(id), labels: ['nonsense'] });
     assert.ok(result.isError);
     assert.match(parseResult(result).error, /missing_required_labels: issue_update requires/);
+    db.close();
+  });
+
+  it('requires exactly one area label when issue_area_labels is configured (GH 1770)', async () => {
+    const db = tempDB();
+    const tools = issueTools(db);
+    const id = await seed(db, tools);
+    await call(configTools(db).handlers, 'config_set', {
+      agent: 'bro',
+      key: 'issue_area_labels',
+      value: ['Area: Alpha', 'Area: Beta'],
+    });
+
+    const none = await call(tools.handlers, 'issue_update', { agent: 'bro', issue_id: String(id), labels: VALID_LABELS });
+    assert.ok(none.isError);
+    assert.match(parseResult(none).error, /^missing_required_labels: issue_update requires an area label \(one of: Area: Alpha, Area: Beta\)/);
+
+    const two = await call(tools.handlers, 'issue_update', {
+      agent: 'bro',
+      issue_id: String(id),
+      labels: [...VALID_LABELS, 'Area: Alpha', 'Area: Beta'],
+    });
+    assert.ok(two.isError);
+    assert.match(parseResult(two).error, /^multiple_area_labels: issue_update requires exactly one area label/);
+
+    const one = await call(tools.handlers, 'issue_update', {
+      agent: 'bro',
+      issue_id: String(id),
+      labels: [...VALID_LABELS, 'Area: Beta'],
+    });
+    assert.ok(!one.isError, parseResult(one).error);
+    const row = db.get<{ labels: string }>('SELECT labels FROM issues WHERE id = ?', [id]);
+    assert.deepEqual(JSON.parse(row!.labels), [...VALID_LABELS, 'Area: Beta']);
+
+    const objectiveOnly = await call(tools.handlers, 'issue_update', { agent: 'bro', issue_id: String(id), objective: 'renamed' });
+    assert.ok(!objectiveOnly.isError, parseResult(objectiveOnly).error);
     db.close();
   });
 
@@ -262,3 +298,47 @@ describe('issue_adopt_remote metadata copy', () => {
   });
 });
 
+
+describe('issue_update skip reasons (GH 1601)', () => {
+  it('an issue linked only on an unsynced provider reports not_synced with the /onboard hint', async () => {
+    const db = tempDB();
+    registerSoleRepo(db);
+    setRemoteSync(db, 'app', ['gitlab']);
+    const tools = issueTools(db);
+    const id = await seed(db, tools);
+    await setSync(db, 'gh');
+    db.run('UPDATE issues SET gh_iid = 42 WHERE id = ?', [id]);
+    const { calls, spawnFn } = recordingSpawn();
+
+    const result = await call(tools.handlers, 'issue_update', { agent: 'bro', issue_id: String(id), objective: 'renamed', _spawnFn: spawnFn });
+    const sync = parseResult(result)._sync;
+    assert.equal(sync.sync_skipped, true);
+    assert.equal(sync.reason, 'not_synced');
+    assert.match(sync.hint, /\/onboard/);
+    assert.equal(calls.length, 0);
+    db.close();
+  });
+
+  for (const [label, synced] of [
+    ['both remotes synced', ['github', 'gitlab']],
+    ['only GitLab synced', ['gitlab']],
+  ] as const) {
+    it(`issue_sync=gh with a GitLab-only link and ${label} reports no_remote_iid`, async () => {
+      const db = tempDB();
+      registerSoleRepo(db);
+      setRemoteSync(db, 'app', synced);
+      const tools = issueTools(db);
+      const id = await seed(db, tools);
+      await setSync(db, 'gh');
+      db.run('UPDATE issues SET gl_iid = 7 WHERE id = ?', [id]);
+      const { calls, spawnFn } = recordingSpawn();
+
+      const result = await call(tools.handlers, 'issue_update', { agent: 'bro', issue_id: String(id), objective: 'renamed', _spawnFn: spawnFn });
+      const sync = parseResult(result)._sync;
+      assert.equal(sync.sync_skipped, true);
+      assert.equal(sync.reason, 'no_remote_iid');
+      assert.equal(calls.length, 0);
+      db.close();
+    });
+  }
+});

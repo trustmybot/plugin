@@ -3,26 +3,23 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { startClient, call, seedReviewerObservation } from './harness.mjs';
+import { startClient, call, seedReviewerObservation, seedPassingVerificationRun, REVIEW_PROBES } from './harness.mjs';
 
-// Role matrix coverage for tools that currently wrap handlers with `requireRoles`.
-// Tools without requireRoles (task_*, validation_*, issue_*, audit_*, audit_*,
-// skill_*) accept any caller — that's tracked as a protection gap (see issue
-// filed alongside this test file). When requireRoles is added there, add tests
-// to this file covering them.
+// Role matrix coverage for tools that wrap handlers with `requireRoles`. Every
+// registered tool, gated or not, rejects a missing or invalid `agent`.
 
-test('onboard_apply — bro allowed, others forbidden, missing agent forbidden', async (t) => {
+test('onboard_apply — bro allowed, others forbidden, missing agent a missing argument', async (t) => {
   const { client, close } = await startClient();
   t.after(async () => { await close(); });
 
   const missing = await call(client, 'onboard_apply', { shape: 'local' });
   assert.equal(missing.ok, false, 'call without agent must fail');
-  assert.equal(missing.error?.error, 'forbidden');
-  assert.equal(missing.error?.caller_role, 'unknown');
+  assert.equal(missing.error?.error, 'missing_argument');
+  assert.equal(missing.error?.argument, 'agent');
 
   // Architect normalizes to 'consultant' role; first-class roles keep their literal name.
   const expectedRole = (n) => (n === 'architect' ? 'consultant' : n);
-  for (const wrongRole of ['architect', 'swe', 'pr-reviewer']) {
+  for (const wrongRole of ['architect', 'swe', 'code-reviewer']) {
     const res = await call(client, 'onboard_apply', { agent: wrongRole, shape: 'local' });
     assert.equal(res.ok, false, `${wrongRole} must be forbidden from onboard_apply`);
     assert.equal(res.error?.error, 'forbidden');
@@ -34,7 +31,7 @@ test('onboard_apply — bro allowed, others forbidden, missing agent forbidden',
   assert.equal(allowed.data?.applied?.onboarded, true);
 });
 
-test('config_set — bro only; architect/swe/pr-reviewer all forbidden', async (t) => {
+test('config_set — bro only; architect/swe/code-reviewer all forbidden', async (t) => {
   const { client, close } = await startClient();
   t.after(async () => { await close(); });
 
@@ -45,7 +42,7 @@ test('config_set — bro only; architect/swe/pr-reviewer all forbidden', async (
   });
   assert.equal(allowed.ok, true, `bro should set config; got ${JSON.stringify(allowed)}`);
 
-  for (const wrongRole of ['architect', 'swe', 'pr-reviewer']) {
+  for (const wrongRole of ['architect', 'swe', 'code-reviewer']) {
     const res = await call(client, 'config_set', {
       agent: wrongRole,
       key: 'smoke',
@@ -56,22 +53,57 @@ test('config_set — bro only; architect/swe/pr-reviewer all forbidden', async (
   }
 });
 
-test('issue_snapshot_md — bro & pr-reviewer only; consultants forbidden', async (t) => {
+test('issue_snapshot_md — bro, code-reviewer and consultants; swe forbidden', async (t) => {
   const { client, close } = await startClient();
   t.after(async () => { await close(); });
 
-  // Seed an issue so the handler has something to snapshot.
   const seed = await call(client, 'issue_create', { agent: 'bro', objective: 'x', description: 'y', labels: ['Feature', 'Priority: Medium'] });
   assert.equal(seed.ok, true, `seed issue: ${JSON.stringify(seed)}`);
   const issueId = seed.data.id;
 
-  // Architect (now consultant role under the new doctrine) is dropped from the
-  // requireRoles list; only bro + pr-reviewer can call this report tool.
-  for (const wrongRole of ['swe', 'architect', 'cto']) {
-    const res = await call(client, 'issue_snapshot_md', { agent: wrongRole, issue_id: issueId });
-    assert.equal(res.ok, false, `${wrongRole} must be forbidden`);
-    assert.equal(res.error?.error, 'forbidden');
+  const res = await call(client, 'issue_snapshot_md', { agent: 'swe', issue_id: issueId });
+  assert.equal(res.ok, false, 'swe must be forbidden');
+  assert.equal(res.error?.error, 'forbidden');
+
+  for (const role of ['pm', 'tmb:pm']) {
+    const gate = await call(client, 'issue_snapshot_md', { agent: role, issue_id: issueId });
+    assert.notEqual(gate.error?.error, 'forbidden', `${role} passes the role gate; got ${JSON.stringify(gate)}`);
   }
+});
+
+test('consultants read world_model_get, world_model_search, repos_list, task_brief; not task_update_status', async (t) => {
+  const { client, close } = await startClient();
+  t.after(async () => { await close(); });
+
+  for (const [tool, args] of [
+    ['world_model_get', {}],
+    ['world_model_search', { query: 'x' }],
+    ['repos_list', {}],
+    ['task_brief', { task_id: 999999 }],
+  ]) {
+    const res = await call(client, tool, { agent: 'pm', ...args });
+    assert.notEqual(res.error?.error, 'forbidden', `pm passes the ${tool} gate; got ${JSON.stringify(res)}`);
+  }
+
+  const write = await call(client, 'task_update_status', { agent: 'pm', task_id: '1', status: 'running' });
+  assert.equal(write.ok, false);
+  assert.equal(write.error?.error, 'forbidden');
+  assert.equal(write.error?.caller_role, 'consultant');
+});
+
+test('missing agent is rejected on a tool with no role gate', async (t) => {
+  const { client, close } = await startClient();
+  t.after(async () => { await close(); });
+
+  const res = await call(client, 'issue_list', {});
+  assert.equal(res.ok, false, 'issue_list without agent must fail');
+  assert.equal(res.error?.error, 'missing_argument');
+  assert.equal(res.error?.argument, 'agent');
+  assert.equal(res.error?.reason, 'agent_missing_or_invalid');
+  assert.equal(res.error?.tool, 'issue_list');
+
+  const prefixed = await call(client, 'issue_list', { agent: 'tmb:swe' });
+  assert.equal(prefixed.ok, true, `tmb:swe is swe; got ${JSON.stringify(prefixed)}`);
 });
 
 test('discussion_append — workflow agents (bro/architect) can append questions; swe scope-restricted', async (t) => {
@@ -101,7 +133,7 @@ test('discussion_append — workflow agents (bro/architect) can append questions
 
 // --- bro-as-planner role contract (Human → bro → SWE; everyone else consults) ---
 
-test('issue_create — bro only; architect/swe/pr-reviewer all forbidden', async (t) => {
+test('issue_create — bro only; architect/swe/code-reviewer all forbidden', async (t) => {
   const { client, close } = await startClient();
   t.after(async () => { await close(); });
 
@@ -110,7 +142,7 @@ test('issue_create — bro only; architect/swe/pr-reviewer all forbidden', async
 
   // Architect normalizes to 'consultant' role; first-class roles keep their literal name.
   const expectedRole = (n) => (n === 'architect' ? 'consultant' : n);
-  for (const wrongRole of ['architect', 'swe', 'pr-reviewer']) {
+  for (const wrongRole of ['architect', 'swe', 'code-reviewer']) {
     const res = await call(client, 'issue_create', { agent: wrongRole, objective: 'x', description: 'y', labels: ['Feature', 'Priority: Medium'] });
     assert.equal(res.ok, false, `${wrongRole} must be forbidden from issue_create`);
     assert.equal(res.error?.error, 'forbidden');
@@ -118,21 +150,21 @@ test('issue_create — bro only; architect/swe/pr-reviewer all forbidden', async
   }
 });
 
-test('issue_close — bro only; architect/swe/pr-reviewer all forbidden', async (t) => {
+test('issue_close — bro only; architect/swe/code-reviewer all forbidden', async (t) => {
   const { client, close } = await startClient();
   t.after(async () => { await close(); });
 
   const seed = await call(client, 'issue_create', { agent: 'bro', objective: 's', description: 'd', labels: ['Feature', 'Priority: Medium'] });
   const issueId = seed.data.id;
 
-  for (const wrongRole of ['architect', 'swe', 'pr-reviewer']) {
+  for (const wrongRole of ['architect', 'swe', 'code-reviewer']) {
     const res = await call(client, 'issue_close', { agent: wrongRole, issue_id: issueId });
     assert.equal(res.ok, false, `${wrongRole} must be forbidden from issue_close`);
     assert.equal(res.error?.error, 'forbidden');
   }
 });
 
-test('task_create_batch — bro only; architect/swe/pr-reviewer all forbidden', async (t) => {
+test('task_create_batch — bro only; architect/swe/code-reviewer all forbidden', async (t) => {
   const { client, close } = await startClient();
   t.after(async () => { await close(); });
 
@@ -158,7 +190,7 @@ test('task_create_batch — bro only; architect/swe/pr-reviewer all forbidden', 
     }],
   };
 
-  for (const wrongRole of ['architect', 'swe', 'pr-reviewer']) {
+  for (const wrongRole of ['architect', 'swe', 'code-reviewer']) {
     const res = await call(client, 'task_create_batch', { agent: wrongRole, ...taskInput });
     assert.equal(res.ok, false, `${wrongRole} must be forbidden from task_create_batch`);
     assert.equal(res.error?.error, 'forbidden');
@@ -168,8 +200,8 @@ test('task_create_batch — bro only; architect/swe/pr-reviewer all forbidden', 
   assert.equal(ok.ok, true, `bro must succeed; got ${JSON.stringify(ok)}`);
 });
 
-test('task_update_status — bro and swe allowed; architect/pr-reviewer forbidden', async (t) => {
-  const { client, close } = await startClient();
+test('task_update_status — bro and swe allowed; architect/code-reviewer forbidden', async (t) => {
+  const { client, close, dbPath } = await startClient({ fileDb: true });
   t.after(async () => { await close(); });
 
   const seed = await call(client, 'issue_create', { agent: 'bro', objective: 'plan', description: 'd', labels: ['Feature', 'Priority: Medium'] });
@@ -183,7 +215,7 @@ test('task_update_status — bro and swe allowed; architect/pr-reviewer forbidde
   });
   const taskId = Array.isArray(batch.data) ? batch.data[0]?.id : batch.data.tasks?.[0]?.id;
 
-  for (const wrongRole of ['architect', 'pr-reviewer']) {
+  for (const wrongRole of ['architect', 'code-reviewer']) {
     const res = await call(client, 'task_update_status', { agent: wrongRole, task_id: taskId, status: 'running' });
     assert.equal(res.ok, false, `${wrongRole} must be forbidden from task_update_status`);
     assert.equal(res.error?.error, 'forbidden');
@@ -194,12 +226,23 @@ test('task_update_status — bro and swe allowed; architect/pr-reviewer forbidde
 
   const sweDone = await call(client, 'task_update_status', { agent: 'swe', task_id: taskId, status: 'completed', commit_sha: 'abc1234' });
   assert.equal(sweDone.ok, true, `swe should complete; got ${JSON.stringify(sweDone)}`);
+  seedPassingVerificationRun(dbPath, taskId, 'abc1234');
 
   // completed → closed via task_update_status is rejected (#1025): the only
   // path into 'closed' is the bro_atomic_close composite.
   const directClose = await call(client, 'task_update_status', { agent: 'bro', task_id: taskId, status: 'closed' });
   assert.equal(directClose.ok, false, `direct close must be rejected; got ${JSON.stringify(directClose)}`);
   assert.match(directClose.error?.error ?? '', /bro_atomic_close/, `rejection should name bro_atomic_close; got ${JSON.stringify(directClose)}`);
+
+  // bro_atomic_close needs a code-reviewer pass recorded after review_handoff (GH 2939).
+  const handoff = await call(client, 'review_handoff', { agent: 'bro', task_id: taskId });
+  assert.equal(handoff.ok, true, `bro hands the commit to code-reviewer; got ${JSON.stringify(handoff)}`);
+  seedReviewerObservation(dbPath, taskId, 1, { agentId: 'role-matrix-reviewer', sessionId: 'role-matrix-main' });
+  const pass = await call(client, 'validation_record', {
+    agent: 'code-reviewer', task_id: taskId, attempt_n: 1, verdict: 'pass', mcp_available: true, probes: REVIEW_PROBES, feedback: 'lgtm',
+    subagent_session_id: 'role-matrix-test-session',
+  });
+  assert.equal(pass.ok, true, `code-reviewer records the pass; got ${JSON.stringify(pass)}`);
 
   // Bro is the closer, but only through the composite (bro-only role).
   const broClose = await call(client, 'bro_atomic_close', {
@@ -210,13 +253,13 @@ test('task_update_status — bro and swe allowed; architect/pr-reviewer forbidde
   assert.equal(broClose.ok, true, `bro should close verified work via bro_atomic_close; got ${JSON.stringify(broClose)}`);
   assert.equal(broClose.data.base_moved, false, `the close result carries base_moved; got ${JSON.stringify(broClose)}`);
 
-  // task_brief carries the latest close's scope record for pr-reviewer.
-  const brief = await call(client, 'task_brief', { agent: 'pr-reviewer', task_id: taskId });
-  assert.equal(brief.ok, true, `pr-reviewer reads task_brief; got ${JSON.stringify(brief)}`);
-  assert.deepEqual(brief.data.scope, { files: [], extras_accepted: [], base_moved: false });
+  // task_brief carries the handoff's and the latest close's scope records for code-reviewer.
+  const brief = await call(client, 'task_brief', { agent: 'code-reviewer', task_id: taskId });
+  assert.equal(brief.ok, true, `code-reviewer reads task_brief; got ${JSON.stringify(brief)}`);
+  assert.deepEqual(brief.data.scope, { files: [], extras: [], extras_accepted: [], base_moved: false });
 });
 
-test('validation_record — pr-reviewer only; architect/bro/swe all forbidden', async (t) => {
+test('validation_record — code-reviewer only; architect/bro/swe all forbidden', async (t) => {
   const { client, close, dbPath } = await startClient({ fileDb: true });
   t.after(async () => { await close(); });
 
@@ -231,7 +274,8 @@ test('validation_record — pr-reviewer only; architect/bro/swe all forbidden', 
   });
   const taskId = Array.isArray(batch.data) ? batch.data[0]?.id : batch.data.tasks?.[0]?.id;
   await call(client, 'task_update_status', { agent: 'swe', task_id: taskId, status: 'running' });
-  await call(client, 'task_update_status', { agent: 'swe', task_id: taskId, status: 'completed' });
+  await call(client, 'task_update_status', { agent: 'swe', task_id: taskId, status: 'completed', commit_sha: 'abc1234' });
+  seedPassingVerificationRun(dbPath, taskId, 'abc1234');
 
   for (const wrongRole of ['architect', 'bro', 'swe']) {
     const res = await call(client, 'validation_record', {
@@ -242,18 +286,18 @@ test('validation_record — pr-reviewer only; architect/bro/swe all forbidden', 
   }
 
   const unobserved = await call(client, 'validation_record', {
-    agent: 'pr-reviewer', task_id: taskId, attempt_n: 1, verdict: 'pass', mcp_available: true, feedback: 'lgtm',
+    agent: 'code-reviewer', task_id: taskId, attempt_n: 1, verdict: 'pass', mcp_available: true, probes: REVIEW_PROBES, feedback: 'lgtm',
     subagent_session_id: 'role-matrix-test-session',
   });
-  assert.equal(unobserved.ok, false, 'pr-reviewer without an observed identity must be refused');
+  assert.equal(unobserved.ok, false, 'code-reviewer without an observed identity must be refused');
   assert.match(String(unobserved.error?.error), /^subagent_session_unavailable/);
 
   seedReviewerObservation(dbPath, taskId, 1, { agentId: 'role-matrix-reviewer', sessionId: 'role-matrix-main' });
   const ok = await call(client, 'validation_record', {
-    agent: 'pr-reviewer', task_id: taskId, attempt_n: 1, verdict: 'pass', mcp_available: true, feedback: 'lgtm',
+    agent: 'code-reviewer', task_id: taskId, attempt_n: 1, verdict: 'pass', mcp_available: true, probes: REVIEW_PROBES, feedback: 'lgtm',
     subagent_session_id: 'role-matrix-test-session',
   });
-  assert.equal(ok.ok, true, `pr-reviewer should record after an observed row; got ${JSON.stringify(ok)}`);
+  assert.equal(ok.ok, true, `code-reviewer should record after an observed row; got ${JSON.stringify(ok)}`);
   assert.equal(ok.data?.reviewer_agent_id, 'role-matrix-reviewer');
   assert.equal(ok.data?.subagent_session_id, 'role-matrix-main', 'caller value ignored');
 });
@@ -264,7 +308,7 @@ test('pr_monitor_runs_list — bro allowed, others forbidden', async (t) => {
   const { client, close } = await startClient();
   t.after(async () => { await close(); });
 
-  for (const wrongRole of ['architect', 'swe', 'pr-reviewer']) {
+  for (const wrongRole of ['architect', 'swe', 'code-reviewer']) {
     const res = await call(client, 'pr_monitor_runs_list', { agent: wrongRole });
     assert.equal(res.ok, false, `${wrongRole} must be forbidden from pr_monitor_runs_list`);
     assert.equal(res.error?.error, 'forbidden');
@@ -276,12 +320,12 @@ test('pr_monitor_runs_list — bro allowed, others forbidden', async (t) => {
 });
 
 // task_reopen / task_update_spec amend a task's fences and lifecycle: bro only.
-test('task_reopen + task_update_spec — bro only; swe/pr-reviewer/architect forbidden', async (t) => {
+test('task_reopen + task_update_spec — bro only; swe/code-reviewer/architect forbidden', async (t) => {
   const { client, close } = await startClient();
   t.after(async () => { await close(); });
 
   for (const tool of ['task_reopen', 'task_update_spec']) {
-    for (const wrongRole of ['architect', 'swe', 'pr-reviewer']) {
+    for (const wrongRole of ['architect', 'swe', 'code-reviewer']) {
       const res = await call(client, tool, { agent: wrongRole, task_id: 1, reason: 'x', files: ['a'] });
       assert.equal(res.ok, false, `${wrongRole} must be forbidden from ${tool}`);
       assert.equal(res.error?.error, 'forbidden');
@@ -298,7 +342,7 @@ test('agent_runs_backfill — bro only; dry run over an empty transcripts dir re
   const dir = mkdtempSync(join(tmpdir(), 'tmb-l3-backfill-'));
   t.after(async () => { await close(); rmSync(dir, { recursive: true, force: true }); });
 
-  for (const wrongRole of ['architect', 'swe', 'pr-reviewer']) {
+  for (const wrongRole of ['architect', 'swe', 'code-reviewer']) {
     const res = await call(client, 'agent_runs_backfill', { agent: wrongRole, transcripts_dir: dir });
     assert.equal(res.ok, false, `${wrongRole} must be forbidden from agent_runs_backfill`);
     assert.equal(res.error?.error, 'forbidden');
@@ -314,7 +358,7 @@ test('trajectory_doctor — bro only; read-only unless record:true', async (t) =
   const { client, close } = await startClient();
   t.after(async () => { await close(); });
 
-  for (const wrongRole of ['architect', 'swe', 'pr-reviewer']) {
+  for (const wrongRole of ['architect', 'swe', 'code-reviewer']) {
     const res = await call(client, 'trajectory_doctor', { agent: wrongRole });
     assert.equal(res.ok, false, `${wrongRole} must be forbidden from trajectory_doctor`);
     assert.equal(res.error?.error, 'forbidden');
@@ -332,13 +376,41 @@ test('trajectory_doctor — bro only; read-only unless record:true', async (t) =
   assert.equal(typeof recorded.data?.audit_id, 'number');
 });
 
+test('GH 2034 role: bug_report_draft — bro allowed, swe/code-reviewer forbidden', async (t) => {
+  const { client, close } = await startClient();
+  t.after(async () => { await close(); });
+
+  const args = {
+    tool: 'task_update_status',
+    error: 'SqliteError: database is locked',
+    error_class: 'internal',
+    summary: 'task_update_status fails',
+    what_happened: 'Expected the close to land.',
+    reproduce: '1. Close a task.',
+    frequency: 'Once',
+    impact: 'Annoying or cosmetic',
+    user_asked: true,
+  };
+  for (const wrongRole of ['swe', 'code-reviewer']) {
+    const res = await call(client, 'bug_report_draft', { agent: wrongRole, ...args });
+    assert.equal(res.ok, false, `${wrongRole} must be forbidden from bug_report_draft`);
+    assert.equal(res.error?.error, 'forbidden');
+    assert.equal(res.error?.caller_role, wrongRole);
+  }
+
+  const allowed = await call(client, 'bug_report_draft', { agent: 'bro', ...args });
+  assert.equal(allowed.ok, true, `bro should draft; got ${JSON.stringify(allowed)}`);
+  assert.match(allowed.data?.signature ?? '', /^[0-9a-f]{12}$/);
+  assert.equal(allowed.data?.consent, 'user_asked');
+});
+
 // agent_resolve is bro only; agent_register / agent_list take a root-marked
 // file_path and every returned agent row carries resolved_path, never scope.
 test('agent_resolve — bro only; agent_register/agent_list speak plugin:/project: file_path with resolved_path', async (t) => {
   const { client, close } = await startClient();
   t.after(async () => { await close(); });
 
-  for (const wrongRole of ['architect', 'swe', 'pr-reviewer']) {
+  for (const wrongRole of ['architect', 'swe', 'code-reviewer']) {
     const res = await call(client, 'agent_resolve', { agent: wrongRole, name: 'legal-reviewer' });
     assert.equal(res.ok, false, `${wrongRole} must be forbidden from agent_resolve`);
     assert.equal(res.error?.error, 'forbidden');
@@ -396,7 +468,7 @@ test('audit_append — per-event writers decide who may write; from_node is the 
   assert.equal(bro.ok, true, JSON.stringify(bro));
   assert.equal(bro.data.from_node, 'bro');
 
-  for (const agent of ['pr-reviewer', 'swe', 'architect']) {
+  for (const agent of ['code-reviewer', 'swe', 'architect']) {
     const res = await call(client, 'audit_append', {
       agent, issue_id: '-1', from_node: 'bro', event_type: 'scope_gate_waived', summary: 'forged waiver',
     });
@@ -416,8 +488,8 @@ test('audit_append — per-event writers decide who may write; from_node is the 
   assert.equal(hookOnly.error?.error, 'audit_event_not_writable_by_role');
 
   const reviewer = await call(client, 'audit_append', {
-    agent: 'pr-reviewer', issue_id: '-1', event_type: 'mcp_unavailable_fallback_invoked', summary: 'fallback',
+    agent: 'code-reviewer', issue_id: '-1', event_type: 'mcp_unavailable_fallback_invoked', summary: 'fallback',
   });
   assert.equal(reviewer.ok, true, JSON.stringify(reviewer));
-  assert.equal(reviewer.data.from_node, 'pr-reviewer');
+  assert.equal(reviewer.data.from_node, 'code-reviewer');
 });

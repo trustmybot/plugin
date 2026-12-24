@@ -76,7 +76,7 @@ export function skillTools(db: TrajectoryDB): {
   const definitions: Tool[] = [
     {
       name: 'skill_register',
-      description: 'Register a new skill. Status defaults to draft. Scope defaults to project-local (the common case for tmb_skill-creator output); plugin-shipped skills are schema-seeded with scope=global.',
+      description: 'Register a new skill, status draft. Plugin-shipped skills are seeded with scope=global.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -136,6 +136,17 @@ export function skillTools(db: TrajectoryDB): {
           `Skill names must match ^[a-z][a-z0-9-]{0,63}$ — ` +
           `lowercase letters, digits, and hyphens only, starting with a letter, max 64 chars. ` +
           `Examples: my-skill, data-export-v2.`,
+        );
+      }
+
+      const existing = db.get<Pick<Skill, 'file_path'>>(
+        `SELECT file_path FROM cheatcodes WHERE name = ? AND kind = 'skill' AND origin = 'builtin'`,
+        [name],
+      );
+      if (existing) {
+        throw new Error(
+          `skill_register rejected: skill "${name}" is already registered at ${existing.file_path ?? '(no file_path)'}. ` +
+          `Pick another name, or edit the existing skill with the Human's approval.`,
         );
       }
 

@@ -1,49 +1,51 @@
 # Design philosophy
 
-The principles behind how the TMB plugin is shaped — why the prompts are short, how the two review gates differ, where the line sits between TMB's own development process and the runtime that ships to a user's project, why the trajectory exists to cut entropy at handoffs, why gates catch false success while audits chase perfection, and why a replaced design is removed cleanly.
+The principles behind how TMB is shaped. Each is the reason a design looks the way it does; the other pages here show how it is built. How TMB keeps its own design, relationships and logic apart is in the [README](README.md).
 
-## 1. Minimal prompts, cheatcode add-ons
+## 1. Ideas become goals, goals become tasks
 
-Every shipped prompt — `CLAUDE.md`, each file under `agents/`, each skill — is deliberately short. The rule is one idea per surface: an agent or skill carries exactly the one thing that makes the core TMB system work, and nothing more.
+Work starts as the Human's idea and reaches code only through two conversions, each recorded where the next actor will look.
 
-Fancy depth is not baked into a core prompt. Review rubrics, multi-phase checklists, persona and style guidance, domain heuristics — all of these are add-ons. They arrive through a cheatcode: a skill, MCP toolkit, or plugin installed on demand via the discover → vet → install → hot-load pipeline (see [`CHEATCODES.md`](./CHEATCODES.md)). The core stays lean so it loads fast and reads clearly every turn; the depth attaches when a task actually calls for it.
+- **Idea to goal.** bro grounds the idea in past decisions and the project map, then asks two questions before anything is built: is it actionable, and does something existing (a maintained package or a published capability) already cover it? An actionable idea becomes an issue: the goal. Its plan lives in the issue, and every later choice is recorded as a decision; when two decisions conflict, the newest wins.
+- **Goal to tasks.** bro splits the goal into tasks. Each task's spec is a contract: numbered success criteria, the surfaces it touches, and the commands that verify it. A spec too large for one swe run splits into linked tasks, so each run fits in one context.
 
-A practical test: if a paragraph in a core prompt teaches a specialized technique rather than wiring a role into the system, it belongs in a cheatcode, not the prompt.
+Every later check is judged against these records, never against what someone remembers the Human meant.
 
-## 2. Two review perspectives
+## 2. Dev-vs-user-runtime boundary
 
-The workflow has two review gates. Both read the diff line by line — what differs is the context each brings to it, and what that context does to what they catch.
+TMB's docs, test harness and release scripts describe how this project is built: its test levels, its repository, its milestones and its release gates. None of it ships to a user's project.
 
-- **bro reviews at the SYSTEM level.** The question bro answers is "does this change fit the whole system?" — does it belong in this milestone, does it respect the role boundaries, does it ripple into surfaces the spec didn't name, is it the right shape of work at all.
-- **pr-reviewer reviews at the DIFF level.** The question pr-reviewer answers is "is this diff correct against its spec?" — does every named file and success criterion have a concrete change, does the verification pass, is anything out of scope.
+The shipped runtime (the persona, agents, skills, commands, hooks, templates and the MCP server) is about the user's project and is self-contained. It never refers to TMB's own development process, because a user has none of it and a prompt that cites it leaks meaningless internal context. When a shipped surface needs a rule TMB's docs also describe, it states the rule directly. For the same reason, a feature built for TMB's own needs must work in any user's project, reading that project's labels, milestones and repos from its data rather than assuming TMB's.
 
-The two perspectives are complementary because of a context asymmetry. bro carries the full picture — the plan, the decisions, the prior turns — which is what makes the system-fit call possible; but that same context biases bro toward expecting correctness, so bro can read a line for what it was *meant* to do and wave a real low-level bug through. pr-reviewer arrives with fresh memory and little of the big picture, and that freshness is the point: reading the diff cold, unprimed by intent, is what gives it the better odds of catching the local bug bro rationalizes past. Neither substitutes for the other — bro's context catches scope and ripple problems pr-reviewer can't see; pr-reviewer's fresh eyes catch correctness bugs bro's context hides.
+## 3. Cut entropy at handoffs
 
-## 3. Dev-vs-user-runtime boundary
+The trajectory exists to cut the context lost at each handoff: Human → bro → swe → code-reviewer → the next session. Stability comes first, then efficiency.
 
-ONLY `docs/` is TMB-internal. It documents how *this project* is built and operated: the L0–L6 test harness, the `trustmybot/plugin` repository itself, GitHub milestones and labels, the rc and release-gate flow, the contributing guide, and the benchmark campaign. None of `docs/` ships to a user's project.
+Judge a proposed feature by one question: does it reduce loss at a handoff, or make a past decision re-findable? One discussion maps to one issue, so every decision is findable from the work it shaped.
 
-Everything else is the shipped runtime, and it must be about THE USER'S project and fully self-contained:
+## 4. One owner per check
 
-- `CLAUDE.md`, `agents/`, `skills/`, `commands/`, `hooks/`, `templates/`
-- the user-facing MCP server code
+Each layer owns one level of quality, and no layer repeats another's check; a repeated check costs tokens and blurs who answers for a miss.
 
-These surfaces must never reference TMB's own development process — no harness paths, no `L1`/`L5/L6` levels, no `tests/` directories, no internal milestone or release machinery. A user installing the plugin has none of that, so a prompt or hook that cites it leaks meaningless internal context and erodes trust. When a shipped surface needs to state a rule that TMB's docs also describe, it states the rule directly rather than pointing at a `docs/` file the user does not have.
+- **The Human** owns intent.
+- **bro** owns the environment, the spec and the architecture. At close it judges whether the change fits the whole system, without re-running checks or re-reading the diff.
+- **swe** owns functionality. Before closing it reviews its own work: every criterion and edge case has a change behind it, nothing outside the task was touched on the way, the tests for what it touched pass, and its report answers every criterion with evidence. When the spec contradicts itself or a fact is missing, it closes as failed rather than guessing.
+- **code-reviewer** owns the diff. It reads it cold and probes what depends on it, and it is strict: a missed bug costs more than a rework.
 
-The #135 and #140 cleanups enforce this boundary, sweeping dev-meta leaks out of the shipped runtime and keeping the internal references where they belong, in `docs/`.
+bro and code-reviewer complement each other because they know different things. bro holds the full picture, so it can judge whether a change fits the system, but it tends to read a line for what the line was meant to do. code-reviewer starts with a fresh context and does not know the intent, so it is more likely to catch a local bug that bro would explain away.
 
-## 4. Cut entropy at handoffs
+Exhaustive quality hunting is the audit's job, run separately against live data, so the per-task loop stays lean.
 
-TMB's trajectory exists to cut the entropy lost at each handoff: Human → bro → swe → pr-reviewer → the next session. The design priority is stability first, then efficiency.
+## 5. Code enforces, prompts judge
 
-Judge a proposed feature by one question: does it reduce entropy at a handoff, or make a past decision re-findable? One discussion maps to one issue, so every decision is findable from the work it shaped.
+What code can check, code checks; a prompt keeps only the calls that need judgment. A rule stated only in a prompt is a rule the model may skip.
 
-## 5. Gates catch false success; audits chase perfection
-
-swe and the two review gates optimize for speed. The swe checklist and its one trusted gate run are trusted, and a reviewer's job is to catch a false success claim — verify the recorded test results — not to demand a perfect change.
-
-Exhaustive quality hunting is the audit's job, run separately against live data. This keeps the per-task loop fast without lowering the bar for what reaches main.
+Gates fail closed. A guard admits what it can prove safe and denies the rest, because a guard that blocks only known-bad input lets through whatever it did not foresee.
 
 ## 6. Remove cleanly
 
-When a design is replaced, delete the old one outright. Code, prompts and docs describe only what is true now: no `no longer`, `used to`, `deprecated` or `previously` notes, and no commented-out remnants. The reason for the removal lives in the commit message and PR description, where history belongs.
+When a design is replaced, delete the old one outright. Code, prompts and docs describe only what is true now, with no notes about what used to be and no commented-out remnants. The reason for a removal lives in the commit message and PR description, where history belongs.
+
+## 7. Memory is hot and cold
+
+The DB is the only source of truth. Context is a disposable cache of it: everything is written to the DB as it happens, so context is never the only copy. Every agent loads the smallest page it needs and ends at a task boundary. [MEMORY.md](./MEMORY.md) covers the tiers, what each costs, and how to tell which tier a fact belongs in.

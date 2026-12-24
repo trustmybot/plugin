@@ -1,112 +1,97 @@
 # World Model
 
-Bro is the architect of every project it works on. The world model is the stable, queryable mental picture bro reasons from — built by `scan_run`, refreshed lazily, queried on every cold start.
+Bro is the architect of every project it works on. The world model is the stable, queryable picture of the project bro reasons from: built by `/scan`, kept fresh on read, and consulted at every cold start. It is also the middle of the three knowledge layers TMB develops itself by ([README.md](README.md)): it holds the relationships these docs leave out and the code leaves implicit.
 
-## Substrate: kuzu graph database
+This page covers purpose, boundaries and the reasons behind the design. Its tables, tools and parsers are in the code; ask the world model itself where.
 
-The world model lives in a dedicated **kuzu** graph database at `<project>/.claude/tmb/world-model.kuzu/`, separate from the standard trajectory DB. A custom `TRAJECTORY_DB_PATH` uses `<db-basename>.world-model.kuzu` so separate SQLite files cannot share one graph. This is by design:
+## Substrate
 
-| | Graph DB (kuzu) | Trajectory DB (SQLite) |
+The world model lives in the trajectory DB, beside the workflow audit but with no link into it. Its index is a derived cache: every index row can be rebuilt from git, so a scan can always start over. Concepts are the one part agents write, and they cannot be rebuilt from git. Because the world model is not part of the trajectory, it moves to its own file beside the trajectory DB (planned, GH 3225). [ERD.md](ERD.md#planned-for-the-world-model-file) lists what moves.
+
+- **Concepts live only in the world-model file.** The index is derived from git; concepts are written by agents and point only at files and symbols of the index, so nothing in the trajectory DB links to them and no copy is kept there. So a rebuild throws the index away, builds it again and keeps the concepts. It copies them into the new file and re-checks each one against the new index. A concept whose anchors are gone is marked broken and is never dropped. At the move out of the trajectory DB the existing concepts are copied the same way. Renaming a concept keeps its identity, and a concept is marked `retired` by a write, never deleted. A `retired` concept is left out of search and of every read that does not ask for it, so it never crowds a live answer.
+- **Scans and reindexes are trajectory.** That a scan ran, when, why and how it ended is a fact about the work, so it is recorded in the trajectory DB. The world-model file keeps only the latest state per repo.
+- **Two files, no shared transaction.** The commit a repo is indexed at, and the indexer version it was built with, are stored in the world-model file and written in the same transaction as the index, so an absent or emptied file always reads as never indexed. The trajectory DB keeps no copy a reader may trust for freshness.
+- **A world model that cannot be read is not green.** When the world-model file is missing, unreadable or older, writes and workflow actions are denied, as they are when the trajectory DB is unreadable ([MEMORY.md](MEMORY.md#when-the-health-check-is-not-green)); the health check and the scan that repairs it stay allowed. On a version change the file's index is discarded and rebuilt from empty: a clean rebuild of a 4,200-file repo takes 16 to 32 seconds in the recorded daily checks, a figure that may leave out embeddings.
+
+| | World model | Workflow records |
 |---|---|---|
-| Content | Project mental model: dirs and files as nodes, each file with a one-line purpose; parent/import/call relations as edges | Workflow audit: issues, tasks, discussions, validation, plugin metadata |
-| Engine | kuzu (embedded, single file, MIT, Cypher) | SQLite via node:sqlite |
-| Bro's use | "What does this project look like?" / "Where does X live?" / "What depends on what?" | "What did we decide?" / "What's open?" / "What did SWE commit?" |
+| Content | The project's map: directories, files, symbols and concepts | Issues, tasks, discussions, validation, plugin metadata |
+| Answers | "What does this project look like?", "Where does X live?", "Who calls X?" | "What did we decide?", "What's open?", "What did swe commit?" |
 
-**Why a graph DB.** Directory structure — and the import/call relations layered on top of it — is graph-shaped, so a graph engine turns refactor-blast-radius and dependency queries into single traversals instead of recursive SQL. kuzu also carries its own vector + full-text indexes, so semantic and keyword search travel with the graph rather than in a parallel SQLite store, and the trajectory DB stays purpose-pure as the workflow audit.
+## Layers
 
-## Schema
+- **Directories and files.** Each directory carries a summary: its README when it has one, else a structural summary built from its contents. Each file carries a one-line purpose from its header, or a structural fallback. Summaries come from file contents, so every read presents them as untrusted.
+- **Symbols.** An index of each file's definitions and the edges between them: calls, imports, table reads and writes, hook order, test coverage and bundle sources. It answers "where is X" and "who calls X" without re-reading code.
+- **Concepts.** Agent-written flows, subsystems and invariants, each an ordered list of steps anchored to symbols or files, plus claims checked against the index. Every scan re-checks them and marks a step whose code moved as suspect, or broken when its code is gone. Concepts are the bridge from a design page here to the code that carries it out.
 
+## Design rationale
+
+- **Own index, exact references from LSP.** TMB builds its own index because no off-the-shelf indexer covered this repo's shell and SQL. The index links a reference to a definition only on proof: a resolved import, an explicit path, a definition that is the only one of its name, a known receiver type, or the same file. A bare-name match with no such proof stays unlinked, and an answer says which references it could not resolve, so the index never guesses. An edge whose target is never a symbol, such as a config key, is kept by name and marked as such, apart from both. An edit that needs exact references, such as a rename, uses Claude Code's LSP tool.
+- **Anchors are stable keys.** A concept step stores the symbol's identity (repo, path, kind and qualified name), not a row id, and resolves it at read time. A re-parse never orphans a step; a rename breaks the anchor by design, so the concept is flagged for review instead of silently following the wrong code.
+- **bro owns concepts.** For any work it closes, bro writes or updates the concepts that work changed, as part of its judgement at the close, beside its call on whether the commit follows the design. That covers agile and exempt work, where no task gets its own review. A swe may still propose concepts in its completion report; a proposal is accepted only when the review that covers its task passes and every anchor and claim checks out. That review is the task's own, or the review of the feature branch the task was folded into. A waived review accepts no proposal. Today a proposal needs the task's own pass, so in agile mode every proposal expires unapplied. Consultants write concepts directly.
+- **Indexed from git, never the working tree.** Each repo is indexed from its target commit, which is the fetched target branch, or the local target branch when the repo has no remote. So every session and worktree reads the same map. Today a repo with no remote is indexed at whatever is checked out. Reads, spawns and commands that move refs bring the index forward incrementally; a full rebuild is the fallback. A task's own commit is indexed too, from git, into its [task overlay](#task-overlay).
+- **One snapshot per repo, not history.** The index holds each repo at one commit, its target commit. On top of it sit overlays, each holding only what a branch adds: one per open feature branch, refreshed whenever that branch moves so a long-lived branch is tracked as it drifts, and one per open task on top of its base. A read through a task therefore sees the target, then its feature branch, then the task. The shared index never leaves the target commit: today setting up a task on another base moves it there and the next read moves it back, which drops the overlays of tasks already folded into the branch (planned, GH 3225). Every row can be traced to a commit: the repo's indexed commit, each file's last commit and content hash, each symbol's body hash, and each overlay's base and commit. A read compares the indexed commit with the target branch and brings the index forward first, so a node is never served stale. Git is the history store: what changed between two commits is a diff, and the index can be rebuilt at any commit. Keeping a graph per commit would multiply the file's size and its writes for a question git already answers.
+- **One transaction per write.** A scan reads and parses first, then applies everything at once, so a reader sees the old map or the new one, never a mix.
+
+## Scan
+
+Every case of flow 2.2 in [FLOWS.md](FLOWS.md).
+
+```mermaid
+flowchart TD
+    A[Empty world model, /scan, or a merged architectural change] --> B[bro, or the server in background on its first connect, starts a scan]
+    A2[The server connects and the map is already built] --> I
+    B --> C[Read and parse each repo at its target commit]
+    C --> D[Apply the whole map in one transaction]
+    D --> E[Re-check concepts: suspect or broken steps flagged]
+    D --> F[Reconcile on-disk skills, plugins and MCP servers into the capability registry]
+    D --> G[Audit the scan: its source, and whether the project's shape changed]
+    D --> M[Reconcile each repo's milestones from its remote; a failure is recorded and never fails the scan]
+    D --> N[A repo with no committed verification defaults: bro offers first contact's verification round]
+    H[A read, task spawn or ref-moving command] --> I{Repo behind its target commit?}
+    I -- yes --> J[Incremental reindex]
+    J -- fails --> L[Full rebuild of that one repo at its target commit]
+    I -- no --> K[Serve the current map]
 ```
-NODE Directory   { key (PK), repo, path, parent_path, summary, summary_source, summary_updated_at, file_count }
-EDGE CONTAINS    (Directory) → (Directory)    // parent → child
-NODE File        { path (PK), repo, dir, purpose, purpose_source, content_md5, size_bytes, last_commit_sha, updated_at }
-EDGE HAS_FILE    (Directory) → (File)         // containing directory → file
+
+A capability or a repo added out of band shows up at the next full scan, so the [cheatcode lifecycle](CHEATCODES.md) sees it. A server reconnect on a built map only brings each known repo forward; it discovers nothing new.
+
+- **One writer per repo.** A second full scan is refused while one runs. A read that arrives during another session's reindex is answered at once from the current map, with the changed paths marked stale. A task spawn waits for the reindex, up to a fixed limit.
+- **A failed or killed scan changes nothing.** The old map stays. A full rebuild whose stage fails keeps the stages that succeeded and is never marked current, so the next read retries it (planned, GH 3260; today it is still marked current and nothing retries), where an incremental reindex rolls back whole. A scan that passes its time limit stops and releases its lock, a reindex killed midway is marked failed at the next server connect, and the next trigger retries.
+- **Offline.** Each repo's target branch is fetched at most once in a fixed interval, and always when a task is provisioned. When the fetch fails, the last fetched commit is the target.
+- **Full rebuild of one repo.** Besides a failed incremental reindex, a repo is rebuilt in full when its recorded commit is gone, when its index was built by an older indexer, or when the daily comparison against a clean rebuild finds a difference.
+- **A renamed repo is recognized.** A repo directory renamed since the last scan is recorded as a rename, not registered as a new repo.
+
+## Task overlay
+
+The shared index holds only what has merged into the target branch, so a task's own code is invisible to it until the PR merges. The overlay makes the task's commit readable through the world model for the agents working on that task, without touching the shared index.
+
+```mermaid
+flowchart TD
+    A[The author closes the task] --> B[Index the paths the task's commit changed against its base]
+    B --> C[Task overlay, keyed by task and commit]
+    R[A read that carries a task: code-reviewer, or the author on rework] --> O{Is the symbol or file in that task's overlay?}
+    O -- yes --> P[Answer from the overlay]
+    O -- no --> S[Answer from the shared index]
+    N[A read with no task] --> S
+    C --> D{What happens to the task?}
+    D -- "closes again; or its commit moved, seen at the next read" --> B
+    D -- the shared index reaches a commit that contains the task's work --> X[Overlay dropped; the shared index now holds the code]
+    D -- escalated, retried, or its issue closes --> X
+    B -- the build fails --> F[No overlay; the failure is logged, and the reads fall back to the shared index]
 ```
 
-kuzu requires single-column primary keys. A Directory `key` is the JSON tuple `["<repo>","<path>"]`; a File `path` is `<repo>/<repo-relative path>` (repo names are directory basenames, so the first `/` separates the two). `dir` is the file's repo-relative directory, the `path` of the Directory that owns its `HAS_FILE` edge. Opening a graph runs every `CREATE ... IF NOT EXISTS`, so a graph built before File existed gains the File and HAS_FILE tables in place; the next `scan_run` fills them.
-
-**File purpose.** `purpose` is one line saying what the file is for; `purpose_source` records who wrote it:
-
-| `purpose_source` | Writer |
-|---|---|
-| `swe` | the swe that edited the file (typed writer at task close — a later slice) |
-| `docstring`, `comment`, `jsdoc`, `frontmatter`, `heading`, `manifest` | deterministic extraction at scan (see Population) |
-| `none` | nothing extractable: binary, empty, or an unrecognised shape; `purpose` is `''` |
-
-Writer priority is swe > extraction: a scan never replaces an `swe` purpose. Freshness is keyed by `content_md5` — an unchanged hash keeps the row as written, a changed hash makes the scan re-extract (or, for an `swe` row, refresh only the md5/size/sha).
-
-Follow-up slices add `Symbol`, `IMPORTS`, `CALLS`, `DEFINES` nodes + edges for code-structure reasoning.
-
-## Population
-
-`scan_run` walks the session dir for git repos, derives the unique directory set from each repo's tracked file list, then writes Directory nodes + CONTAINS edges and File nodes + HAS_FILE edges to kuzu via `src/graph-db.ts`. `scripts/scan.sh` supplies each tracked file's `size_bytes`, `content_md5` and `last_commit_sha`.
-
-**Repos.** The session dir itself is always scanned. A repo below it is skipped, with one `scan_skipped` audit row per path and reason, when its path below the session dir has a dot-prefixed segment (`dot_dir`, e.g. `.tmp-*/proj`), an enclosing repo ignores it (`git_ignored`), or it has no commit (`no_commits`). A `repos` row under the session dir that the scan does not find is deleted, unless a task or another row still references it; such a row is kept and listed in the result's `repos_stale_kept` (`name`, `path`, `reason`: `task_referenced` or `row_referenced`).
-
-**Files.** For each tracked file the scan looks up its File node:
-
-- absent, or `content_md5` differs → read at most the first 4 KB, run `extractPurpose` (`src/file-purpose.ts`), upsert the row with `updated_at` = scan time;
-- `content_md5` equal → leave the row untouched (purpose and `updated_at` preserved);
-- existing row has `purpose_source='swe'` and the md5 differs → refresh md5/size/sha/`updated_at`, keep `purpose` and `purpose_source`.
-
-File nodes whose path is gone from the repo's scan are deleted, and so are all File nodes of a repo that left the workspace; `repo_rename` re-keys them with the Directory nodes. The 4 KB head is the only file read; file bodies are never stored. The graph stores purposes raw; because they come from file contents, every read path wraps them in `<untrusted-content source="file-purpose">` delimiters (the same `frameUntrusted` framing README summaries get), so agents treat them as data.
-
-**Extraction rules** (pure, by extension or file name; whitespace collapsed, comment markers stripped, cut at the first sentence end or 200 characters):
-
-| File | Purpose from | `purpose_source` |
-|---|---|---|
-| `.py` | module docstring (after any shebang / comment lines) | `docstring` |
-| `.ts`, `.js`, `.mjs` | a JSDoc block with `@file` / `@fileoverview`, else the first comment block | `jsdoc` / `comment` |
-| `.ts`, `.js`, `.mjs`, `.sh`, `.pl`, `.sql` | first comment block (`//`, `/* */`, `#`, `--`) after any shebang; license / SPDX / copyright and linter-directive lines are skipped | `comment` |
-| `.md` | frontmatter `description:`, else the first H1 plus the first sentence of the paragraph under it | `frontmatter` / `heading` |
-| `package.json`, `plugin.json`, `marketplace.json` | top-level `description` | `manifest` |
-
-A NUL byte in the head (binary), an empty head, or no match yields `{purpose: '', source: 'none'}`.
-
-**Directories.** For each directory the scan checks disk for `<dir>/README.md` (or `readme.md` / `README.rst`); if present, content (truncated to ~1 KB) becomes the dir's `summary` with `summary_source='readme'`. Otherwise the scanner synthesizes a deterministic **structural** summary (`summary_source='structural'`): `<dir>/ — N files; <untrusted-content source="file-purpose"> <name>: <purpose>; … </untrusted-content>` with up to 5 file purposes sorted by name, framed once on a single line so the depth-2 first-line trim keeps the whole frame, or the immediate file names when no file has a purpose, then `subdirs: …` — so every node is non-empty and reachable by `world_model_search`, never `NULL`.
-
-Re-running `scan_run` is summary-preserving via MERGE — existing nodes update structural fields and refresh README-derived summaries.
-
-`scan_run` also has one SQLite side effect outside the graph: a resource-discovery pass (#124/#846) reconciles locally-present capabilities — project-local skills, enabled plugins, configured MCP servers — into the trajectory DB's `cheatcodes` table (`origin='installed'`, `source_url='scan_discovered'`). That write lands in SQLite, not kuzu; the graph holds only the Directory and File layers. See [`CHEATCODES.md`](./CHEATCODES.md).
-
-## Concurrency
-
-kuzu is **single-writer**: only one process may hold the database's write lock, so a `scan_run` can collide with another opener (e.g. the SessionStart prescan warming the graph). `src/graph-db.ts` opens with bounded exponential backoff — up to 8 attempts starting at 50 ms — retrying only on a write-lock error and rethrowing any non-lock error (missing binary, corrupt file) immediately. When the retries exhaust, the open surfaces as `graph_db_open_failed`, and `scan_run` reports that distinct error rather than a phantom "scan already running" — restart the session to retry (#590/591).
-
-## Querying
-
-`world_model_get(repo, path, depth)` returns a directory tree. Implementation reads all Directory nodes for the repo from kuzu, then builds the tree in TypeScript by linking each node to its `parent_path`. Default `depth=2` (root + immediate children); `depth=null` returns the full subtree.
-
-- **Zoom-in** (`path` names a directory): the returned node also carries `files: [{path, purpose, purpose_source, content_md5}]` — that directory's own files, sorted by path, `path` repo-relative, each non-empty `purpose` framed as `file-purpose` untrusted content. Children never carry file arrays.
-- **Root call** (`path` omitted or `''`): the response adds `coverage: {files, with_purpose, by_source: {<purpose_source>: n}}` for the repo, so bro sees how much of the repo has a purpose. The default depth-2 tree carries no file arrays, so the cold-start call stays directory-sized.
-
-`world_model_search(query, mode='hybrid')` queries kuzu for directories whose `summary` or `path` matches the query and for files whose `purpose` or `path` matches it. Each result carries `kind: 'dir'` (with `summary`, `summary_source`, `file_count`) or `kind: 'file'` (with `dir`, a framed `purpose`, `purpose_source`); directories come first, capped at `k` results overall.
-
-| Mode | Behavior today | Follow-up |
-|---|---|---|
-| `keyword` | Substring CONTAINS over dir summary + path and file purpose + path; constant score | Real FTS via kuzu's FTS extension |
-| `semantic` | Returns `warning: 'semantic_unavailable'` | bge-small embeddings via kuzu's vector extension |
-| `hybrid` (default) | Keyword hits + `semantic_unavailable` warning | RRF over FTS + vector |
-
-## When bro reaches for it
-
-| Situation | Bro's move |
-|---|---|
-| Cold session, code-touching ask | `world_model_get(depth=2)` |
-| "Where in this codebase does X live" | `world_model_search(query='X', mode='hybrid')` |
-| Zoom into one part | `world_model_get(path='src/api', depth=1)` — includes each file's purpose |
-| File-level detail (rare) | direct Read with explicit paths |
+- **Built at the close, not at provision.** Provision brings the shared index forward at the task's base. The overlay is built when the author closes the task, from the commit, so it is indexed from git like everything else.
+- **Sized by the diff.** Only the paths the commit changed are indexed, so the cost grows with the diff, not the repo.
+- **Scoped to its task.** A symbol that exists only on one task's branch resolves for reads that carry that task and for no other task.
+- **One overlay per task.** Each close replaces it with one for the new commit. A rebase that moves the task's commit rebuilds it at the next read that carries the task, not at the rebase.
+- **Dropped at a reindex, not at the merge.** No step watches the PR. The overlay goes at the first reindex whose commit contains the task's work, and when the task is escalated, retried or closed with its issue.
+- **A read finds its task from the agent's open run.** An agent with exactly one open run reads through that task's overlay. When two runs of the same agent kind are open, as in parallel lanes, the read is answered from the shared index and nothing says so. A read cannot yet name its task, which is an open gap.
+- **Only a symbol read uses the overlay.** The map, search, concepts and the task brief answer from the shared index alone.
+- **Both task kinds.** A non-code task's overlay holds its files, with no symbols. No read uses those file rows yet.
+- **A failed build never blocks the close.** The reviewer then reads the diff from git, as it does today.
+- **It is cache.** The overlay holds no link into the workflow records, so it moves with the rest of the world model and can be rebuilt from the task's commit.
 
 ## Consumers
 
-`task_brief(task_id)` (a composite in `tools/composites.ts`) is the world model's main programmatic consumer: it parses a task spec's `## Files`, resolves those directories against the graph (each dir's summary + its children's), and bundles that with the task row + the issue's discussion thread into one read. swe receives this brief instead of orchestrating `task_get` + `world_model_get` + `discussion_search` itself — the Architect→SWE handoff. Decision record: issue #300.
-
-## Design history
-
-The world model has had three substrates, each replacing the last:
-
-- **`file_registry` (v6)** — one row per file (md5 + an LLM summary). Wrong granularity (a file summary says what a file *contains*, not what part of the system it *serves*), drift-sensitive (a one-line edit cleared the summary), and token-heavy. Dropped in v7.
-- **SQLite `directories` table (v7)** — the dir-level model as a stepping stone inside the existing trajectory DB. It validated that a README-first directory map is the right cold-start surface: ~10× fewer rows than per-file, and directory summaries change monthly (a part's role) rather than per-commit (a file's contents). Dropped in v8.
-- **kuzu graph (v8, current)** — the same dir-level model on a graph engine, the right substrate for the import/call relations that follow. Schema v8 drops the SQLite `directories` / `directories_fts` / `directories_embeddings` tables; the world model rebuilds from `/scan` on first boot.
-
-File nodes bring per-file state back on the graph with the two `file_registry` faults fixed: a purpose is one deterministic line (what the file is for, not what it contains) at zero token cost, and an edit only re-extracts when the content hash changes while an swe-written purpose survives it.
+Bro queries the world model directly on cold starts and "where does X live" questions; the plugin's `CLAUDE.md` says which query fits which question. The task brief resolves a task's scope against it and bundles the result with the task and its discussion, so swe gets one read instead of several. The dashboard reads the same map.

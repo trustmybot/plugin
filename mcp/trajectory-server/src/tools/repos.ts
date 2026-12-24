@@ -1,17 +1,17 @@
 import type { Tool, CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import type { TrajectoryDB } from '../db.js';
 import { requireRoles } from '../middleware/agent-scope.js';
-import type { GraphHolder, WorldModelGraph } from '../graph-db.js';
+import type { GraphHolder, WorldModelGraph } from '../graph.js';
 import { repoSlugFromRemoteUrl } from '../sync/issue_sync.js';
 import { insertAudit } from './audit.js';
-import { taskWorktreePath } from './composites.js';
+import { taskWorktreeDir } from './composites.js';
 import { LIVE_TASK_STATUSES } from './lifecycle.js';
 export { resolveRepoDefaultBranch } from '../utils/git-refs.js';
 import { repoRemotes, type Remote } from '../repos/remotes.js';
 
 type Fn = (args: Record<string, unknown>) => Promise<CallToolResult>;
 
-// Every table whose `repo` column is an FK to repos(name), with its move.
+// Every table whose `repo` column is keyed by repos.name, with its move.
 export const REPO_FK_CHILDREN: ReadonlyArray<readonly [string, string]> = [
   ['milestones', 'UPDATE milestones SET repo = ? WHERE repo = ?'],
   ['repo_remotes', 'UPDATE repo_remotes SET repo = ? WHERE repo = ?'],
@@ -21,6 +21,9 @@ export const REPO_FK_CHILDREN: ReadonlyArray<readonly [string, string]> = [
   ['validation_attempts', 'UPDATE validation_attempts SET repo = ? WHERE repo = ?'],
   ['discussions', 'UPDATE discussions SET repo = ? WHERE repo = ?'],
   ['agent_runs', 'UPDATE agent_runs SET repo = ? WHERE repo = ?'],
+  ['repo_env', 'UPDATE repo_env SET repo = ? WHERE repo = ?'],
+  ['wm_freshness', 'UPDATE wm_freshness SET repo = ? WHERE repo = ?'],
+  ['prs', 'UPDATE prs SET repo = ? WHERE repo = ?'],
 ];
 
 export type RepoRenameRefusal = 'repo_same' | 'repo_not_found' | 'repo_exists' | 'rename_in_progress';
@@ -55,12 +58,12 @@ function pathHasSegment(path: string, segment: string): boolean {
   return path.split('/').includes(segment);
 }
 
-// Live tasks whose worktree (the computed task_provision path, or an open run's
+// Live tasks whose worktree (taskWorktreeDir, or an open run's
 // root_dir) sits under a directory named `old`. Renaming under them would strand
 // the worktree's recorded location.
 function blockingTasks(db: TrajectoryDB, old: string, oldPath: string): Array<{ id: number; status: string; worktree: string }> {
-  const tasks = db.all<{ id: number; status: string; branch_id: string; repo_path: string | null }>(
-    `SELECT t.id, t.status, t.branch_id, r.path AS repo_path
+  const tasks = db.all<{ id: number; status: string; branch_id: string; worktree_path: string | null; repo_path: string | null }>(
+    `SELECT t.id, t.status, t.branch_id, t.worktree_path, r.path AS repo_path
        FROM tasks t LEFT JOIN repos r ON r.name = t.repo
       WHERE t.status IN (SELECT value FROM json_each(?))`,
     [JSON.stringify(LIVE_TASK_STATUSES)],
@@ -74,7 +77,7 @@ function blockingTasks(db: TrajectoryDB, old: string, oldPath: string): Array<{ 
       )
       .map((r) => r.root_dir);
     const repoPath = t.repo_path ?? oldPath;
-    const candidates = [taskWorktreePath(repoPath, t.branch_id), ...roots];
+    const candidates = [taskWorktreeDir(repoPath, t), ...roots];
     const hit = candidates.find((p) => pathHasSegment(p, old));
     if (hit) blocking.push({ id: t.id, status: t.status, worktree: hit });
   }
@@ -132,8 +135,8 @@ export function renameRepo(
     return db.transaction(() => {
       const rows_by_table: Record<string, number> = {};
       db.run(
-        `INSERT INTO repos (name, path, file_count, last_scanned_at, target_branch, branching_model, protected_branches)
-         SELECT ?, path, file_count, last_scanned_at, target_branch, branching_model, protected_branches
+        `INSERT INTO repos (name, path, file_count, last_scanned_at, target_branch, branching_model, protected_branches, indexed_commit, indexed_stamp, mode)
+         SELECT ?, path, file_count, last_scanned_at, target_branch, branching_model, protected_branches, indexed_commit, indexed_stamp, mode
            FROM repos WHERE name = ?`,
         [next, old],
       );
@@ -165,6 +168,7 @@ export function renameRepo(
           graph_error = (e as Error).message;
         }
       }
+      if (graphState !== 'rekeyed') db.run(`UPDATE repos SET indexed_commit = NULL WHERE name = ?`, [next]);
 
       const audit_id = insertAudit(db, {
         issue_id: -1,
@@ -215,7 +219,7 @@ export function repoTools(
     {
       name: 'repo_rename',
       description:
-        'Rename a repo in one transaction: the repos row, every repo FK, pr_review_runs slugs and world-model nodes (graph deferred to the next scan_run when kuzu is down). Audited repo_renamed. Refuses repo_same, repo_not_found, repo_exists, rename_in_progress (force overrides).',
+        'Rename a repo in one transaction: the repos row, every repo FK, pr_review_runs slugs and world-model rows (a failed graph re-key waits for the next scan_run); audited repo_renamed. Refuses repo_same, repo_not_found, repo_exists, rename_in_progress (force overrides).',
       inputSchema: {
         type: 'object',
         properties: {

@@ -6,13 +6,14 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { pinScanEnv, runGraphScript, tempDB, type ScanEnvPin } from './helpers.js';
 import { TrajectoryDB } from '../db.js';
-import { scanTools, runScanWithScript, upsertDiscoveredCheatcode } from '../tools/scan.js';
+import { GraphHolder, WorldModelGraph } from '../graph.js';
+import { scanTools } from '../tools/scan.js';
+import { upsertDiscoveredCheatcode, walkProject } from '../tools/scan-walk.js';
 import { renameRepo } from '../tools/repos.js';
-import { remotesView, repoRemotes } from '../repos/remotes.js';
+import { remotesView, repoRemotes, setRemoteSync } from '../repos/remotes.js';
 
-// scan.sh never spawns `claude` here: pinScanEnv sets TMB_FORBID_LIVE_SYNC=1 and
-// points TRAJECTORY_DB_PATH at an empty DB (no cheatcodes table) so resource
-// discovery writes nowhere unless a test supplies its own DB; the plugin
+// The walker never spawns `claude` here: pinScanEnv sets TMB_FORBID_LIVE_SYNC=1
+// and points TMB_SCAN_MCP_JSON at an empty mcpServers fixture; the plugin
 // inventory comes from a fixture file.
 const PLUGIN_LIST_FIXTURE = [
   {
@@ -88,8 +89,8 @@ describe('scan_run — workspace discovery + persistence', () => {
       mkRepo(ws, 'lib', { 'core.ts': 'export const x = 1;\n' });
 
       const db = tempDB();
-      // Pass null graph: world model writes are skipped (graph DB scope of
-      // this test is covered by L3 kuzu integration fixtures — TBD post-v0.7).
+      // Null graph: world model writes are skipped; the File-nodes suite below
+      // covers them.
       const tools = scanTools(db, null);
       const result = await call(tools.handlers, 'scan_run', { agent: 'bro', session_dir: ws });
       assert.ok(!result.isError, `scan_run failed: ${JSON.stringify(result)}`);
@@ -315,6 +316,75 @@ describe('scan_run — workspace discovery + persistence', () => {
       }
     });
   });
+
+  describe('scan_run reads the persisted file list (GH 1892)', () => {
+    it('reports an audit file count equal to the stored wm_files rows, generated paths excluded', async () => {
+      const ws = mkdtempSync(join(tmpdir(), 'scan-gen-count-'));
+      const db = tempDB();
+      const graph = new WorldModelGraph(db);
+      try {
+        mkRepo(ws, 'app', {
+          'src/main.ts': 'export const a = 1;\n',
+          'src/util.ts': 'export const b = 2;\n',
+          'dist/main.js': 'exports.a = 1;\n',
+          'dist/main.js.map': '{}\n',
+          'node_modules/pkg/index.js': 'module.exports = 1;\n',
+          'src/vendor.min.js': 'x\n',
+        });
+        const tools = scanTools(db, GraphHolder.fixed(graph), ':memory:');
+        const r = await call(tools.handlers, 'scan_run', { agent: 'bro', session_dir: ws });
+        assert.ok(!r.isError, JSON.stringify(r));
+        const stored = db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM wm_files WHERE repo = 'app'`)!.n;
+        assert.equal(stored, 2);
+        const summary = db.get<{ summary: string }>(
+          "SELECT summary FROM audit WHERE event_type = 'deep_scan_completed' ORDER BY id DESC LIMIT 1",
+        )!.summary;
+        assert.match(summary, new RegExp(`; ${stored} files;`));
+      } finally {
+        graph.close();
+        db.close();
+        rmSync(ws, { recursive: true, force: true });
+      }
+    });
+
+    it('ignores a new top-level generated folder for structural_change and top_dirs', async () => {
+      const ws = mkdtempSync(join(tmpdir(), 'scan-gen-topdir-'));
+      const db = tempDB();
+      const graph = new WorldModelGraph(db);
+      try {
+        const appDir = mkRepo(ws, 'app', { 'src/main.ts': 'export const a = 1;\n' });
+        const tools = scanTools(db, GraphHolder.fixed(graph), ':memory:');
+        const first = await call(tools.handlers, 'scan_run', { agent: 'bro', session_dir: ws });
+        assert.ok(!first.isError, JSON.stringify(first));
+
+        mkdirSync(join(appDir, 'node_modules', 'pkg'), { recursive: true });
+        writeFileSync(join(appDir, 'node_modules', 'pkg', 'index.js'), 'module.exports = 1;\n');
+        execFileSync('git', ['add', '-f', '.'], { cwd: appDir });
+        execFileSync('git', ['commit', '-qm', 'add node_modules'], { cwd: appDir });
+
+        const second = await call(tools.handlers, 'scan_run', { agent: 'bro', session_dir: ws });
+        assert.ok(!second.isError, JSON.stringify(second));
+        assert.equal((parse(second) as { structural_change: boolean }).structural_change, false);
+        const audit = db.get<{ content_json: string }>(
+          `SELECT content_json FROM audit WHERE event_type = 'deep_scan_completed' ORDER BY id DESC LIMIT 1`,
+        )!;
+        const topDirs = JSON.parse(audit.content_json).top_dirs as string[];
+        assert.ok(!topDirs.includes('node_modules'), `top_dirs: ${topDirs.join(',')}`);
+        assert.ok(topDirs.includes('src'));
+      } finally {
+        graph.close();
+        db.close();
+        rmSync(ws, { recursive: true, force: true });
+      }
+    });
+
+    it("keeps persistScan's doc comment directly above persistScan", () => {
+      const src = readFileSync(new URL('../../src/tools/scan.ts', import.meta.url), 'utf8').split('\n');
+      const i = src.findIndex((s) => s.startsWith('async function persistScan('));
+      assert.ok(i > 0, 'persistScan not found');
+      assert.ok(src[i - 1]!.includes('reported in repos_stale_kept (GH 1551).'), `line above persistScan: ${src[i - 1]}`);
+    });
+  });
 });
 
 describe('scan_run — per-repo git remotes into repo_remotes (#979)', () => {
@@ -333,7 +403,7 @@ describe('scan_run — per-repo git remotes into repo_remotes (#979)', () => {
       assert.ok(row, 'app repo row should exist');
       const remotes = row;
       assert.deepEqual(remotes, [
-        { name: 'origin', provider: 'github', url: 'git@github.com:acme/app.git' },
+        { name: 'origin', provider: 'github', url: 'git@github.com:acme/app.git', sync: true },
       ]);
 
       db.close();
@@ -378,10 +448,10 @@ describe('scan_run — per-repo git remotes into repo_remotes (#979)', () => {
       const appRow = remotesView(repoRemotes(db, 'app'));
       const libRow = remotesView(repoRemotes(db, 'lib'));
       assert.deepEqual(appRow, [
-        { name: 'origin', provider: 'github', url: 'https://github.com/acme/app.git' },
+        { name: 'origin', provider: 'github', url: 'https://github.com/acme/app.git', sync: true },
       ]);
       assert.deepEqual(libRow, [
-        { name: 'origin', provider: 'gitlab', url: 'https://gitlab.com/acme/lib.git' },
+        { name: 'origin', provider: 'gitlab', url: 'https://gitlab.com/acme/lib.git', sync: true },
       ]);
 
       db.close();
@@ -406,9 +476,74 @@ describe('scan_run — per-repo git remotes into repo_remotes (#979)', () => {
       await call(tools.handlers, 'scan_run', { agent: 'bro', session_dir: ws });
       const after = remotesView(repoRemotes(db, 'app'));
       assert.deepEqual(after, [
-        { name: 'origin', provider: 'github', url: 'https://github.com/acme/app.git' },
+        { name: 'origin', provider: 'github', url: 'https://github.com/acme/app.git', sync: true },
       ]);
 
+      db.close();
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the onboard Remote choice: a re-scan that updates or re-adds the unchosen gitlab remote leaves it unsynced (GH 1590)', async () => {
+    const ws = mkdtempSync(join(tmpdir(), 'scan-remotes-sync-'));
+    try {
+      const root = mkRepo(ws, 'app', { 'README.md': 'a\n' });
+      execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/acme/app.git'], { cwd: root });
+      execFileSync('git', ['remote', 'add', 'mirror', 'https://gitlab.com/acme/app.git'], { cwd: root });
+      const db = tempDB();
+      const tools = scanTools(db, null);
+      const syncOf = (): Array<[string, boolean]> => repoRemotes(db, 'app').map((r) => [r.name, r.sync]);
+      await call(tools.handlers, 'scan_run', { agent: 'bro', session_dir: ws });
+      setRemoteSync(db, 'app', ['github']);
+      assert.deepEqual(syncOf(), [['origin', true], ['mirror', false]]);
+
+      execFileSync('git', ['remote', 'set-url', 'mirror', 'https://gitlab.com/acme/app-moved.git'], { cwd: root });
+      await call(tools.handlers, 'scan_run', { agent: 'bro', session_dir: ws });
+      assert.deepEqual(syncOf(), [['origin', true], ['mirror', false]]);
+      assert.equal(repoRemotes(db, 'app')[1]!.url, 'https://gitlab.com/acme/app-moved.git');
+
+      execFileSync('git', ['remote', 'remove', 'mirror'], { cwd: root });
+      await call(tools.handlers, 'scan_run', { agent: 'bro', session_dir: ws });
+      execFileSync('git', ['remote', 'add', 'mirror', 'https://gitlab.com/acme/app.git'], { cwd: root });
+      await call(tools.handlers, 'scan_run', { agent: 'bro', session_dir: ws });
+      assert.deepEqual(syncOf(), [['origin', true], ['mirror', false]]);
+      db.close();
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('warns no_sync_remote for a repo whose remotes are all unsynced while issue_sync is on, and not when it is off (GH 1601)', async () => {
+    const ws = mkdtempSync(join(tmpdir(), 'scan-remotes-warn-'));
+    try {
+      const root = mkRepo(ws, 'app', { 'README.md': 'a\n' });
+      execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/acme/app.git'], { cwd: root });
+      mkRepo(ws, 'local', { 'README.md': 'l\n' });
+      const db = tempDB();
+      const tools = scanTools(db, null);
+      const noSpawn = (): { status: number; stdout: string; stderr: string } => ({ status: 1, stdout: '', stderr: '' });
+      const scan = async (): Promise<unknown> => {
+        const r = await call(tools.handlers, 'scan_run', { agent: 'bro', session_dir: ws, _spawnFn: noSpawn });
+        assert.ok(!r.isError, `scan_run failed: ${JSON.stringify(r)}`);
+        return parse(r)['warnings'];
+      };
+      assert.deepEqual(await scan(), []);
+      setRemoteSync(db, 'app', []);
+
+      assert.deepEqual(await scan(), [], "issue_sync 'off'");
+      db.run(`DELETE FROM plugin_config WHERE key = 'issue_sync'`);
+      assert.deepEqual(await scan(), [], 'a missing issue_sync counts as off');
+
+      db.run(`INSERT INTO plugin_config (key, value_json) VALUES ('issue_sync', '"auto"')`);
+      assert.deepEqual(await scan(), [{
+        repo: 'app',
+        reason: 'no_sync_remote',
+        hint: 'Issue and milestone sync reach no remote for this repo; re-run /onboard to choose the Remote.',
+      }]);
+
+      db.run(`UPDATE plugin_config SET value_json = '"off"' WHERE key = 'issue_sync'`);
+      assert.deepEqual(await scan(), []);
       db.close();
     } finally {
       rmSync(ws, { recursive: true, force: true });
@@ -687,27 +822,24 @@ describe('scan_run retired repos + dirs (#340)', () => {
   });
 });
 
-describe('scan_run async spawn + timeout (#398)', () => {
-  it('runScanWithScript rejects with timeout error when child hangs past deadline', async () => {
+describe('scan_run timeout (#398)', () => {
+  it('walkProject rejects with a timeout error once its deadline passes', async () => {
     const ws = mkdtempSync(join(tmpdir(), 'scan-timeout-'));
+    const db = tempDB();
     try {
-      const stubScript = join(ws, 'hang.sh');
-      writeFileSync(stubScript, '#!/usr/bin/env bash\nsleep 30\n', { mode: 0o755 });
-
-      const start = Date.now();
+      mkRepo(ws, 'r', { 'README.md': 'r\n' });
       await assert.rejects(
-        () => runScanWithScript(stubScript, ws, 200),
-        /timed out/,
-        'runScanWithScript must reject with timed out message',
+        () => walkProject(db, ws, { timeoutMs: 0 }),
+        /scan timed out after 10 minutes/,
+        'walkProject must reject with the timed out message',
       );
-      const elapsed = Date.now() - start;
-      assert.ok(elapsed < 3000, `Should have timed out in <3s, took ${elapsed}ms`);
     } finally {
+      db.close();
       rmSync(ws, { recursive: true, force: true });
     }
   });
 
-  it('lock file is released when scan times out (#398)', async () => {
+  it('a stale lock left by a timed-out scan is cleared by the next scan (#398)', async () => {
     const ws = mkdtempSync(join(tmpdir(), 'scan-lock-timeout-'));
     const dbDir = join(ws, '.claude', 'tmb');
     mkdirSync(dbDir, { recursive: true });
@@ -715,25 +847,9 @@ describe('scan_run async spawn + timeout (#398)', () => {
     writeFileSync(dbPath, '');
     const lockPath = join(dbDir, 'scan.lock');
     try {
-      const stubScript = join(ws, 'hang.sh');
-      writeFileSync(stubScript, '#!/usr/bin/env bash\nsleep 30\n', { mode: 0o755 });
-
-      // Override SCAN_TIMEOUT_MS by directly calling the tool handler. We can't
-      // inject a custom timeout into scanTools, so instead we verify via the
-      // runScanWithScript unit test above that timeout fires and kills the child.
-      // Here we test the lock-release path using a dead-pid stale lock scenario:
-      // the scan handler detects the lock is stale (pid dead) and clears it,
-      // which means after a crashed/timed-out previous scan the lock is always
-      // releasable by the next caller.
-      //
-      // Direct lock-release-on-timeout test: write the lock, simulate timeout
-      // cleanup path by calling releaseLock equivalent (just delete the file),
-      // and assert lock is gone — the actual release-on-timeout is covered by
-      // integration via runScanWithScript above.
       writeFileSync(lockPath, JSON.stringify({ pid: 99999999, started_at: new Date().toISOString() }));
       assert.ok(existsSync(lockPath), 'lock file should exist before test');
 
-      // A stale-lock scan proceeds (clears it) and lock is absent afterward.
       const db = tempDB();
       mkRepo(ws, 'r', { 'README.md': 'r\n' });
       const tools = scanTools(db, null, dbPath);
@@ -749,20 +865,24 @@ describe('scan_run async spawn + timeout (#398)', () => {
 });
 
 describe('scan_run targets the project root, not the server cwd (GH 1553)', () => {
-  it('runScanWithScript hands scan.sh the server DB as TRAJECTORY_DB_PATH and runs it in the session dir', async () => {
+  it('walkProject writes to the DB it is handed and scans the session dir, whatever the cwd', async () => {
     const ws = mkdtempSync(join(tmpdir(), 'scan-env-'));
+    const originalCwd = process.cwd();
+    const db = tempDB();
     try {
-      const dbPath = join(ws, '.claude', 'tmb', 'trajectory.db');
-      const stubScript = join(ws, 'echo-env.sh');
-      writeFileSync(
-        stubScript,
-        '#!/usr/bin/env bash\njq -n --arg db "$TRAJECTORY_DB_PATH" --arg cwd "$(pwd -P)" \'{session_dir: $cwd, scanned_at: "", repos: [], files: [], db: $db, cwd: $cwd}\'\n',
-        { mode: 0o755 },
-      );
-      const out = (await runScanWithScript(stubScript, ws, 5000, dbPath)) as unknown as Record<string, unknown>;
-      assert.equal(out['db'], dbPath, 'scan.sh receives the server DB path');
-      assert.equal(out['cwd'], realpathSync(ws), 'scan.sh runs in the session dir');
+      mkRepo(ws, 'app', { 'README.md': 'app\n' });
+      mkRepo(ws, '.hidden', { 'README.md': 'hidden\n' });
+      process.chdir(tmpdir());
+      const out = await walkProject(db, ws, { timeoutMs: 60_000 });
+      assert.equal(out.session_dir, ws, 'the walk reports the session dir');
+      assert.deepEqual(out.repos.map((r) => r.path), [join(ws, 'app')]);
+      const skipped = db.all<{ content_json: string }>(
+        "SELECT content_json FROM audit WHERE event_type = 'scan_skipped' AND from_node = 'hook:scan'",
+      ).map((r) => JSON.parse(r.content_json));
+      assert.deepEqual(skipped, [{ path: join(ws, '.hidden'), reason: 'dot_dir' }], 'the skip lands in the handed DB');
     } finally {
+      process.chdir(originalCwd);
+      db.close();
       rmSync(ws, { recursive: true, force: true });
     }
   });
@@ -855,6 +975,52 @@ describe('upsertDiscoveredCheatcode — the (name, kind) discovery writer', () =
     assert.equal(discoveredCount(db), 0);
     db.close();
   });
+
+  const OLD = '2000-01-01T00:00:00.000Z';
+  const seedStale = (db: ReturnType<typeof tempDB>, name: string, kind: 'plugin' | 'mcp', sourceUrl: string): void => {
+    db.run(
+      `INSERT INTO cheatcodes (name, kind, origin, description, source_url, version, scope, status, installed_at, created_at, updated_at)
+       VALUES (?, ?, 'marketplace', 'seeded', ?, '1.1.0-rc.4', 'project-local', 'active', ?, ?, ?)`,
+      [name, kind, sourceUrl, OLD, OLD, OLD],
+    );
+  };
+  const versionRow = (db: ReturnType<typeof tempDB>, name: string, kind: string) => ({
+    ...db.get<{ version: string | null; updated_at: string }>(
+      'SELECT version, updated_at FROM cheatcodes WHERE name = ? AND kind = ?', [name, kind],
+    )!,
+  });
+
+  it('GH 2136: a different live version rewrites a stored version and bumps updated_at; an equal one writes nothing', () => {
+    const db = tempDB();
+    seedStale(db, 'tmb', 'plugin', 'tmb@trustmybot');
+    const live = {
+      name: 'tmb', kind: 'plugin', origin: 'marketplace', source_url: 'tmb@trustmybot', status: 'active',
+      description: 'seeded', version: '1.2.0-dev.215.gh2130',
+    } as const;
+    upsertDiscoveredCheatcode(db, live);
+    const refreshed = versionRow(db, 'tmb', 'plugin');
+    assert.equal(refreshed.version, '1.2.0-dev.215.gh2130');
+    assert.ok(refreshed.updated_at > OLD, `updated_at not bumped: ${refreshed.updated_at}`);
+
+    db.run("UPDATE cheatcodes SET updated_at = ? WHERE name = 'tmb'", [OLD]);
+    upsertDiscoveredCheatcode(db, live);
+    assert.deepEqual(versionRow(db, 'tmb', 'plugin'), { version: '1.2.0-dev.215.gh2130', updated_at: OLD });
+    assert.equal(discoveredCount(db), 0);
+    db.close();
+  });
+
+  it('GH 2136: an empty or absent live version leaves a stored version intact', () => {
+    const db = tempDB();
+    seedStale(db, 'tmb', 'plugin', 'tmb@trustmybot');
+    for (const version of ['', null, undefined]) {
+      upsertDiscoveredCheatcode(db, {
+        name: 'tmb', kind: 'plugin', origin: 'marketplace', source_url: 'tmb@trustmybot', status: 'active',
+        description: 'seeded', version,
+      });
+      assert.deepEqual(versionRow(db, 'tmb', 'plugin'), { version: '1.1.0-rc.4', updated_at: OLD });
+    }
+    db.close();
+  });
 });
 
 
@@ -893,6 +1059,52 @@ describe('scan_run plugin inventory under TMB_FORBID_LIVE_SYNC=1', () => {
     }
   });
 
+  it('GH 2136: refreshes a stale plugin and bundled MCP version from the fixture; an empty version keeps the stored one', async () => {
+    const { ws, dbPath, db } = withFileDb('scan-plugin-version-ws-');
+    const OLD = '2000-01-01T00:00:00.000Z';
+    const seed = (name: string, kind: string, sourceUrl: string): void => {
+      db.run(
+        `INSERT INTO cheatcodes (name, kind, origin, description, source_url, version, scope, status, installed_at, created_at, updated_at)
+         VALUES (?, ?, 'marketplace', 'seeded', ?, '1.1.0-rc.4', 'project-local', 'active', ?, ?, ?)`,
+        [name, kind, sourceUrl, OLD, OLD, OLD],
+      );
+    };
+    seed('tmb', 'plugin', 'tmb@trustmybot');
+    seed('trajectory-server', 'mcp', 'mcp:tmb/trajectory-server');
+    seed('blank', 'plugin', 'blank@m');
+    seed('blank-server', 'mcp', 'mcp:blank/blank-server');
+    const fixture = join(ws, 'plugins.json');
+    writeFileSync(fixture, JSON.stringify([
+      {
+        id: 'tmb@trustmybot', version: '1.2.0-dev.215.gh2130', enabled: true, description: 'seeded',
+        mcpServers: { 'trajectory-server': { command: 'node' } },
+      },
+      { id: 'blank@m', version: '', enabled: true, description: 'seeded', mcpServers: { 'blank-server': {} } },
+    ]));
+    process.env['TRAJECTORY_DB_PATH'] = dbPath;
+    process.env['TMB_SCAN_PLUGIN_JSON'] = fixture;
+    try {
+      const r = await call(scanTools(db, null, dbPath).handlers, 'scan_run', { agent: 'bro', session_dir: ws });
+      assert.ok(!r.isError, `scan_run failed: ${JSON.stringify(r)}`);
+      const rows = db.all<{ name: string; kind: string; version: string; updated_at: string }>(
+        "SELECT name, kind, version, updated_at FROM cheatcodes WHERE kind IN ('plugin', 'mcp') ORDER BY name, kind",
+      );
+      const byName = new Map(rows.map((row) => [`${row.name}/${row.kind}`, row]));
+      for (const key of ['tmb/plugin', 'trajectory-server/mcp']) {
+        assert.equal(byName.get(key)?.version, '1.2.0-dev.215.gh2130', key);
+        assert.ok((byName.get(key)?.updated_at ?? '') > OLD, `${key} updated_at not bumped`);
+      }
+      for (const key of ['blank/plugin', 'blank-server/mcp']) {
+        assert.deepEqual({ version: byName.get(key)?.version, updated_at: byName.get(key)?.updated_at }, { version: '1.1.0-rc.4', updated_at: OLD }, key);
+      }
+    } finally {
+      process.env['TRAJECTORY_DB_PATH'] = scanPin.dbPath;
+      process.env['TMB_SCAN_PLUGIN_JSON'] = pluginListFixture;
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
   it('reports plugins unavailable and spawns no claude when no fixture is set', async () => {
     const { ws, dbPath, db } = withFileDb('scan-plugin-nofixture-ws-');
     const stubDir = join(ws, 'stub-bin');
@@ -926,60 +1138,7 @@ describe('scan_run plugin inventory under TMB_FORBID_LIVE_SYNC=1', () => {
   });
 });
 
-describe('scan.sh under the test flags: pinned DB, MCP fixture', () => {
-  const scanSh = new URL('../../../../scripts/scan.sh', import.meta.url).pathname;
-
-  function runScanSh(cwd: string, env: NodeJS.ProcessEnv): { status: number; stderr: string } {
-    try {
-      execFileSync('bash', [scanSh, cwd], { cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-      return { status: 0, stderr: '' };
-    } catch (e: unknown) {
-      const se = e as { status?: number; stderr?: string };
-      return { status: se.status ?? -1, stderr: se.stderr ?? '' };
-    }
-  }
-
-  function flaggedEnv(overrides: Record<string, string | undefined>): NodeJS.ProcessEnv {
-    const env: NodeJS.ProcessEnv = { ...process.env };
-    delete env['TMB_FORBID_LIVE_SYNC'];
-    delete env['TMB_TEST_RUN_ID'];
-    delete env['TRAJECTORY_DB_PATH'];
-    delete env['CLAUDE_PROJECT_DIR'];
-    for (const [k, v] of Object.entries(overrides)) {
-      if (v === undefined) delete env[k];
-      else env[k] = v;
-    }
-    return env;
-  }
-
-  const REQUIRED = /scan: TRAJECTORY_DB_PATH is required under TMB_FORBID_LIVE_SYNC\/TMB_TEST_RUN_ID \(walk-up discovery disabled\)/;
-
-  it('exits 2 with the message when TRAJECTORY_DB_PATH is unset or missing under either flag', () => {
-    const ws = mkdtempSync(join(tmpdir(), 'scan-flag-nodb-'));
-    try {
-      for (const flag of [{ TMB_FORBID_LIVE_SYNC: '1' }, { TMB_TEST_RUN_ID: 'tmb-unit-1' }]) {
-        const unset = runScanSh(ws, flaggedEnv(flag));
-        assert.equal(unset.status, 2, JSON.stringify(flag));
-        assert.match(unset.stderr, REQUIRED);
-        const missing = runScanSh(ws, flaggedEnv({ ...flag, TRAJECTORY_DB_PATH: join(ws, 'nope', 'trajectory.db') }));
-        assert.equal(missing.status, 2, JSON.stringify(flag));
-        assert.match(missing.stderr, REQUIRED);
-      }
-    } finally {
-      rmSync(ws, { recursive: true, force: true });
-    }
-  });
-
-  it('runs when TRAJECTORY_DB_PATH names an existing file', () => {
-    const ws = mkdtempSync(join(tmpdir(), 'scan-flag-db-'));
-    try {
-      const r = runScanSh(ws, flaggedEnv({ TMB_TEST_RUN_ID: 'tmb-unit-2', TRAJECTORY_DB_PATH: scanPin.dbPath }));
-      assert.equal(r.status, 0, r.stderr);
-    } finally {
-      rmSync(ws, { recursive: true, force: true });
-    }
-  });
-
+describe('scan_run under the test flags: MCP fixture', () => {
   function withFileDb(prefix: string): { ws: string; dbPath: string; db: TrajectoryDB } {
     const ws = mkdtempSync(join(tmpdir(), prefix));
     mkRepo(ws, 'r', { 'README.md': 'r\n' });
@@ -1069,13 +1228,13 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tempDB } from '$DIST/test/helpers.js';
-import { WorldModelGraph, GraphHolder } from '$DIST/graph-db.js';
+import { WorldModelGraph, GraphHolder } from '$DIST/graph.js';
 import { scanTools } from '$DIST/tools/scan.js';
 
 const ws = ${JSON.stringify(ws)};
 const repoRoot = ${JSON.stringify(repoRoot)};
 const db = tempDB();
-const graph = new WorldModelGraph(ws + '/world-model.kuzu');
+const graph = new WorldModelGraph(db);
 const tools = scanTools(db, GraphHolder.fixed(graph), ':memory:');
 const git = (...a) => execFileSync('git', ['-C', repoRoot, ...a], { encoding: 'utf8' });
 const md5 = (rel) => createHash('md5').update(readFileSync(repoRoot + '/' + rel)).digest('hex');
@@ -1116,7 +1275,7 @@ console.log(JSON.stringify({ tracked, first, linked, expectedMd5, srcSummary, ro
 
       assert.deepEqual(Object.keys(first).sort(), tracked.map((p) => `app/${p}`).sort(), 'one File node per tracked file');
       for (const [path, md5] of Object.entries(expectedMd5)) {
-        assert.equal(first[path]!['content_md5'], md5, `${path} carries scan.sh's content_md5`);
+        assert.equal(first[path]!['content_md5'], md5, `${path} carries the walker's content_md5`);
       }
       assert.deepEqual(out['linked'], Object.keys(first).sort(), 'every File has a HAS_FILE edge');
       assert.equal(first['app/src/a.ts']!['dir'], 'src');
@@ -1125,7 +1284,8 @@ console.log(JSON.stringify({ tracked, first, linked, expectedMd5, srcSummary, ro
       assert.equal(first['app/package.json']!['purpose_source'], 'manifest');
       assert.equal(first['app/docs/guide.md']!['purpose_source'], 'heading');
       assert.equal(first['app/src/blob.ts']!['purpose_source'], 'none', 'binary head → none');
-      assert.equal(first['app/src/notes.txt']!['purpose_source'], 'none');
+      assert.equal(first['app/src/notes.txt']!['purpose'], 'src text: notes');
+      assert.equal(first['app/src/notes.txt']!['purpose_source'], 'structural');
       assert.equal((out['stats1'] as Record<string, unknown>)['files_extracted'], tracked.length);
 
       const srcSummary = out['srcSummary'] as string;
@@ -1134,7 +1294,7 @@ console.log(JSON.stringify({ tracked, first, linked, expectedMd5, srcSummary, ro
       assert.ok(srcSummary.includes('b.py: Retry queue for failed jobs.'), srcSummary);
       assert.match(
         srcSummary,
-        /^src\/ — 4 files; <untrusted-content source="file-purpose"> a\.ts: [^\n]*; b\.py: [^\n]* <\/untrusted-content>$/,
+        /^src\/ — 4 files; <untrusted-content source="file-purpose"> a\.ts: [^\n]*; b\.py: [^\n]*; notes\.txt: [^\n]* <\/untrusted-content>$/,
         'the purpose roll-up is framed once, on one line, after the count prefix',
       );
       assert.equal(
@@ -1147,7 +1307,7 @@ console.log(JSON.stringify({ tracked, first, linked, expectedMd5, srcSummary, ro
       }
 
       const stats2 = out['stats2'] as Record<string, unknown>;
-      assert.equal(stats2['files_extracted'], 1, 'only the changed non-swe file is re-extracted');
+      assert.equal(stats2['files_extracted'], 2, 'only the changed non-swe file and the row still none (blob.ts) are re-extracted');
       assert.equal(stats2['files_upserted'], 2, 'a.ts re-extracted + b.py facts refreshed');
       assert.equal(stats2['files_retired'], 1);
 
@@ -1165,6 +1325,117 @@ console.log(JSON.stringify({ tracked, first, linked, expectedMd5, srcSummary, ro
 
       assert.equal(second['app/docs/guide.md'], undefined, 'deleted file node removed');
     } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('scan_run — last_commit_sha on an unchanged md5 (GH 2636)', () => {
+  it('writes a differing incoming sha onto the stored row and leaves a matching one untouched', async () => {
+    const ws = mkdtempSync(join(tmpdir(), 'scan-last-sha-'));
+    const db = tempDB();
+    const graph = new WorldModelGraph(db);
+    const tools = scanTools(db, GraphHolder.fixed(graph), ':memory:');
+    try {
+      const repoRoot = mkRepo(ws, 'app', {
+        'src/a.ts': '// Alpha.\nexport const a = 1;\n',
+        'src/b.ts': '// Beta.\nexport const b = 2;\n',
+      });
+      const head = execFileSync('git', ['-C', repoRoot, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+      const scan = async (): Promise<Record<string, unknown>> => {
+        const r = await call(tools.handlers, 'scan_run', { agent: 'bro', session_dir: ws });
+        assert.ok(!r.isError, JSON.stringify(r));
+        return parse(r);
+      };
+      const snapshot = (): Record<string, Record<string, unknown>> =>
+        Object.fromEntries(graph.allFilesForRepo('app').map((f) => [WorldModelGraph.relativeFilePath(f), { ...f }]));
+
+      await scan();
+      const first = snapshot();
+      assert.equal(first['src/a.ts']!['last_commit_sha'], head);
+
+      const stale = 'f'.repeat(40);
+      db.run(`UPDATE wm_files SET last_commit_sha = ?, updated_at = '2000-01-01T00:00:00.000Z' WHERE repo = 'app' AND path = 'src/a.ts'`, [stale]);
+      const stats = await scan();
+      const healed = snapshot();
+      assert.equal(stats['files_upserted'], 1, 'only the row whose sha drifted is written');
+      assert.equal(healed['src/a.ts']!['last_commit_sha'], head, 'the incoming sha replaces the stale one');
+      assert.notEqual(healed['src/a.ts']!['updated_at'], '2000-01-01T00:00:00.000Z');
+      assert.deepEqual({ ...healed['src/a.ts'], updated_at: first['src/a.ts']!['updated_at'] }, first['src/a.ts'], 'every other stored field is kept');
+      assert.deepEqual(healed['src/b.ts'], first['src/b.ts'], 'a row whose sha matches is untouched');
+
+      const again = await scan();
+      assert.equal(again['files_upserted'], 0, 'a matching sha writes nothing');
+      assert.deepEqual(snapshot(), healed);
+    } finally {
+      graph.close();
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('scan_run — symbols and structural purposes (GH 1843)', () => {
+  it('fills header-less rows, keeps them byte-identical on an unchanged rescan, and lets a new header win', async () => {
+    const ws = mkdtempSync(join(tmpdir(), 'scan-derived-'));
+    const db = tempDB();
+    const graph = new WorldModelGraph(db);
+    const tools = scanTools(db, GraphHolder.fixed(graph), ':memory:');
+    try {
+      const repoRoot = mkRepo(ws, 'app', {
+        'src/util.ts': 'export function parseThing(x: string): string {\n  return x;\n}\nexport const LIMIT = 3;\n',
+        'scripts/lib.sh': 'helper_one() {\n  echo 1\n}\nhelper_two() {\n  echo 2\n}\n',
+        'src/test/util.test.ts':
+          "import { describe, it } from 'node:test';\ndescribe('parseThing', () => {\n  it('returns its input', () => {});\n});\n",
+        'config/settings.json': '{"retries": 3, "mode": "fast"}\n',
+        'src/empty.ts': '\n',
+      });
+      const git = (...a: string[]): string => execFileSync('git', ['-C', repoRoot, ...a], { encoding: 'utf8' });
+      const scan = async (): Promise<Record<string, unknown>> => {
+        const r = await call(tools.handlers, 'scan_run', { agent: 'bro', session_dir: ws });
+        assert.ok(!r.isError, JSON.stringify(r));
+        return parse(r);
+      };
+      const snapshot = (): Record<string, Record<string, unknown>> =>
+        Object.fromEntries(graph.allFilesForRepo('app').map((f) => [WorldModelGraph.relativeFilePath(f), { ...f }]));
+
+      await scan();
+      const first = snapshot();
+      const expected: Record<string, [string, string]> = {
+        'src/util.ts': ['symbols', 'exports: parseThing (function), LIMIT (const)'],
+        'scripts/lib.sh': ['symbols', 'functions: helper_one, helper_two'],
+        'src/test/util.test.ts': ['symbols', 'tests for util: parseThing; returns its input'],
+        'config/settings.json': ['structural', 'keys: retries, mode'],
+        'src/empty.ts': ['none', ''],
+      };
+      for (const [path, [source, purpose]] of Object.entries(expected)) {
+        assert.equal(first[path]!['purpose_source'], source, `${path}: source`);
+        assert.equal(first[path]!['purpose'], purpose, `${path}: purpose`);
+      }
+
+      const stats2 = await scan();
+      assert.deepEqual(snapshot(), first, 'an unchanged rescan leaves every row byte-identical, updated_at included');
+      assert.equal(stats2['files_extracted'], 1, 'only the row still none (src/empty.ts) is re-extracted');
+      assert.equal(stats2['files_upserted'], 0);
+
+      db.run(`UPDATE wm_files SET purpose = '', purpose_source = 'none' WHERE repo = 'app' AND path IN ('src/util.ts', 'config/settings.json')`);
+      await scan();
+      const refilled = snapshot();
+      for (const path of ['src/util.ts', 'config/settings.json']) {
+        assert.equal(refilled[path]!['purpose'], first[path]!['purpose'], `${path}: a stored none row with unchanged content is refilled`);
+        assert.equal(refilled[path]!['purpose_source'], first[path]!['purpose_source']);
+      }
+
+      writeFileSync(join(repoRoot, 'src/util.ts'), '// Parses things.\nexport function parseThing(x: string): string {\n  return x;\n}\n');
+      git('add', '-A');
+      git('commit', '-qm', 'header');
+      await scan();
+      const headed = snapshot()['src/util.ts']!;
+      assert.equal(headed['purpose_source'], 'comment', 'a file that gains a header moves from symbols to comment');
+      assert.equal(headed['purpose'], 'Parses things.');
+    } finally {
+      graph.close();
+      db.close();
       rmSync(ws, { recursive: true, force: true });
     }
   });

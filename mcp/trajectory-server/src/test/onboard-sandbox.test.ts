@@ -7,10 +7,12 @@ import { tmpdir } from 'node:os';
 import {
   ensureLocalSettingsIgnored,
   isSshRemote,
+  removeProjectSandbox,
   SANDBOX_NETWORK_PROBE,
   SANDBOX_NETWORK_PROBES,
   sandboxRecommended,
   type SandboxProbe,
+  type SandboxRecord,
   writeProjectSandbox,
 } from '../tools/onboard-sandbox.js';
 
@@ -23,6 +25,10 @@ process.env['HOME'] = ISOLATED_HOME;
 process.env['GIT_CEILING_DIRECTORIES'] = realpathSync(tmpdir());
 
 const ENTRY = '.claude/settings.local.json';
+
+interface LocalSettings {
+  sandbox?: { enabled?: boolean; network?: { allowedDomains?: string[]; allowLocalBinding?: boolean } };
+}
 
 describe('settings.local.json is gitignored when TMB creates it', () => {
   let project: string;
@@ -98,6 +104,163 @@ describe('settings.local.json is gitignored when TMB creates it', () => {
 
   it('never writes under HOME', () => {
     assert.deepEqual(readdirSync(ISOLATED_HOME), []);
+  });
+});
+
+describe('sandbox.network.allowLocalBinding is owned like enableWeakerNetworkIsolation', () => {
+  let project: string;
+
+  const settingsPath = () => join(project, '.claude', 'settings.local.json');
+  const seed = (settings: unknown) => {
+    mkdirSync(join(project, '.claude'), { recursive: true });
+    writeFileSync(settingsPath(), JSON.stringify(settings));
+  };
+  const read = () => JSON.parse(readFileSync(settingsPath(), 'utf8')) as LocalSettings;
+  const write = (previous: SandboxRecord | null = null) =>
+    writeProjectSandbox({ projectRoot: project, cacheDir: join(project, 'model-cache'), platform: 'linux', previous });
+
+  beforeEach(() => {
+    project = realpathSync(mkdtempSync(join(tmpdir(), 'sandbox-binding-')));
+  });
+
+  afterEach(() => {
+    rmSync(project, { recursive: true, force: true });
+  });
+
+  it('a fresh write sets it, keeps the existing allowedDomains and records allow_local_binding_set', () => {
+    seed({ sandbox: { network: { allowedDomains: ['example.com'] } } });
+    const res = write();
+    assert.equal(res.written, true);
+    assert.equal(res.allow_local_binding, true);
+    assert.equal(res.record?.allow_local_binding_set, true);
+    const network = read().sandbox?.network;
+    assert.equal(network?.allowLocalBinding, true);
+    assert.equal(network?.allowedDomains?.[0], 'example.com', 'the existing domain is kept first');
+    assert.equal(network?.allowedDomains?.filter((d) => d === 'github.com').length, 1);
+  });
+
+  it('with no settings file at all, it creates the network object with allowLocalBinding', () => {
+    const res = write();
+    assert.equal(res.record?.allow_local_binding_set, true);
+    assert.equal(read().sandbox?.network?.allowLocalBinding, true);
+  });
+
+  for (const human of [true, false]) {
+    it(`a Human-set ${human} is kept, recorded as not TMB's, and survives removal`, () => {
+      seed({ sandbox: { network: { allowLocalBinding: human } } });
+      const res = write();
+      assert.equal(res.allow_local_binding, human);
+      assert.equal(res.record?.allow_local_binding_set, false);
+      assert.equal(read().sandbox?.network?.allowLocalBinding, human);
+
+      const again = write(res.record);
+      assert.equal(again.record?.allow_local_binding_set, false, 'a re-apply still leaves it the Human\'s');
+      assert.equal(read().sandbox?.network?.allowLocalBinding, human);
+
+      assert.equal(removeProjectSandbox({ projectRoot: project, record: again.record ?? null }).removed, true);
+      assert.deepEqual(read(), { sandbox: { network: { allowLocalBinding: human } } });
+    });
+  }
+
+  it('a re-apply over a TMB-set value keeps owning it, and removal deletes it', () => {
+    const first = write();
+    const second = write(first.record);
+    assert.equal(second.record?.allow_local_binding_set, true);
+    assert.equal(removeProjectSandbox({ projectRoot: project, record: second.record ?? null }).removed, true);
+    assert.deepEqual(read(), {}, 'nothing TMB wrote is left');
+  });
+
+  it('a record written before the flag existed counts as not TMB-set', () => {
+    seed({ sandbox: { enabled: true, network: { allowLocalBinding: true } } });
+    const legacy: SandboxRecord = { enabled_set: true, allow_write: [], allowed_domains: [] };
+    const res = write(legacy);
+    assert.equal(res.record?.allow_local_binding_set, false, 'a value present before the write stays the Human\'s');
+    assert.equal(read().sandbox?.network?.allowLocalBinding, true);
+
+    seed({ sandbox: { enabled: true, network: { allowLocalBinding: true } } });
+    assert.equal(removeProjectSandbox({ projectRoot: project, record: legacy }).removed, true);
+    assert.deepEqual(read(), { sandbox: { network: { allowLocalBinding: true } } }, 'removal keeps it');
+  });
+});
+
+describe('removal deletes a TMB-owned network key only while it is still true', () => {
+  let project: string;
+
+  const settingsPath = () => join(project, '.claude', 'settings.local.json');
+  type WrittenSettings = { sandbox: Record<string, unknown> & { network: Record<string, unknown> } };
+  const read = () => JSON.parse(readFileSync(settingsPath(), 'utf8')) as WrittenSettings;
+  const edit = (change: (settings: WrittenSettings) => void) => {
+    const settings = read();
+    change(settings);
+    writeFileSync(settingsPath(), JSON.stringify(settings));
+  };
+  const writeDarwin = () => {
+    const res = writeProjectSandbox({ projectRoot: project, cacheDir: join(project, 'model-cache'), platform: 'darwin', previous: null });
+    assert.equal(res.record?.allow_local_binding_set, true);
+    assert.equal(res.record?.weaker_network_isolation_set, true);
+    return res.record ?? null;
+  };
+  const remove = (record: SandboxRecord | null) =>
+    assert.equal(removeProjectSandbox({ projectRoot: project, record }).removed, true);
+
+  beforeEach(() => {
+    project = realpathSync(mkdtempSync(join(tmpdir(), 'sandbox-remove-')));
+  });
+
+  afterEach(() => {
+    rmSync(project, { recursive: true, force: true });
+  });
+
+  it('both keys still true are removed, and the empty network and sandbox objects are pruned', () => {
+    const record = writeDarwin();
+    assert.equal(read().sandbox.network.allowLocalBinding, true);
+    assert.equal(read().sandbox.enableWeakerNetworkIsolation, true);
+    remove(record);
+    assert.deepEqual(read(), {});
+  });
+
+  it('allowLocalBinding the Human changed to false is kept, and so is its network object', () => {
+    const record = writeDarwin();
+    edit((s) => { s.sandbox.network['allowLocalBinding'] = false; });
+    remove(record);
+    assert.deepEqual(read(), { sandbox: { network: { allowLocalBinding: false } } });
+  });
+
+  it('enableWeakerNetworkIsolation the Human changed to false is kept, and the empty network is pruned', () => {
+    const record = writeDarwin();
+    edit((s) => { s.sandbox['enableWeakerNetworkIsolation'] = false; });
+    remove(record);
+    assert.deepEqual(read(), { sandbox: { enableWeakerNetworkIsolation: false } });
+  });
+
+  it('a still-true allowLocalBinding is removed while a Human network key keeps the network object', () => {
+    const record = writeDarwin();
+    edit((s) => { s.sandbox.network['httpProxyPort'] = 8080; });
+    remove(record);
+    assert.deepEqual(read(), { sandbox: { network: { httpProxyPort: 8080 } } });
+  });
+
+  it('a still-true enableWeakerNetworkIsolation is removed while a Human sandbox key keeps the sandbox object', () => {
+    const record = writeDarwin();
+    edit((s) => { s.sandbox['autoAllowBashIfSandboxed'] = false; });
+    remove(record);
+    assert.deepEqual(read(), { sandbox: { autoAllowBashIfSandboxed: false } });
+  });
+
+  it('a TMB-set enabled still true is removed', () => {
+    const record = writeDarwin();
+    assert.equal(record?.enabled_set, true);
+    assert.equal(read().sandbox.enabled, true);
+    edit((s) => { s.sandbox['autoAllowBashIfSandboxed'] = false; });
+    remove(record);
+    assert.deepEqual(read(), { sandbox: { autoAllowBashIfSandboxed: false } });
+  });
+
+  it('enabled the Human changed to false is kept, and so is its sandbox object', () => {
+    const record = writeDarwin();
+    edit((s) => { s.sandbox['enabled'] = false; });
+    remove(record);
+    assert.deepEqual(read(), { sandbox: { enabled: false } });
   });
 });
 

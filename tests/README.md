@@ -1,6 +1,6 @@
 # tests
 
-> **⚠️ DO NOT TOUCH ANY TEST PROMPTS WITHOUT HUMAN APPROVAL.** `l5-l6/rows/*/prompt.txt` are Human-authored to simulate real-user language. Agents that edit prompts to make a flaky chain pass have drifted the entire L5/L6 suite multiple times. On failure: fix the assertion, `setup-l5.sh`, hook, manifest, or doctrine — never the prompt — unless the Human explicitly says so in chat.
+> **⚠️ DO NOT TOUCH ANY TEST PROMPTS WITHOUT HUMAN APPROVAL.** `l5-l6/rows/*/prompt.txt` are Human-authored to simulate real-user language. Agents that edit prompts to make a flaky chain pass have drifted the entire L5/L6 suite multiple times. On failure: fix the assertion, `setup-l5.ts`, hook, manifest, or doctrine — never the prompt — unless the Human explicitly says so in chat.
 
 How to run, what each layer covers, when to add a test where.
 
@@ -10,13 +10,13 @@ Each layer catches a different class of bug; skipping one means shipping a bug t
 
 | Layer | What | Where | Catches |
 |---|---|---|---|
-| **L0** | Install-smoke (Docker `bun install --ignore-scripts`), an upgrade smoke from a real-shape v1.0.2 DB, plus an isolated local Codex installer smoke | [`l0-install/`](./l0-install/) | dist/ shipping, prebuild, MCP server cold-spawn, a v1.0.2 DB failing trajectory-doctor after the upgrade, Codex Skill selection, accidental Claude command migration |
+| **L0** | Install-smoke (Docker `bun install --ignore-scripts`), and an upgrade smoke from a real-shape v1.0.2 DB | [`l0-install/`](./l0-install/) | dist/ shipping, prebuild, MCP server cold-spawn, a v1.0.2 DB failing trajectory-doctor after the upgrade |
 | **L1** | Lint (version sync, link check, dist freshness, layer-budget, etc.) | [`l1-lint/*.sh`](./l1-lint/) | Stale CHANGELOG, broken links, version drift, agent-template line caps, doctrine doc parity |
 | **L2** | MCP unit — handler logic against synthetic args; no protocol, no LLM | `mcp/trajectory-server/src/test/*.test.ts` (see [`l2-mcp-unit/`](./l2-mcp-unit/)) | Handler bugs, constraint violations, return-shape drift |
-| **L3** | Integration — real server subprocess + JSON-RPC stdio + hook scripts | [`l3-integration/mcp/*.test.mjs`](./l3-integration/mcp/), [`l3-integration/hooks/*.sh`](./l3-integration/hooks/) | Schema drift, missing `agent` param, protocol plumbing, role enforcement, hook deny/inject behavior |
+| **L3** | Integration — real server subprocess + JSON-RPC stdio + hook scripts | [`l3-integration/mcp/*.test.mjs`](./l3-integration/mcp/), hook suites `mcp/trajectory-server/src/test/*-l3.test.ts` (node:test, run with L2) | Schema drift, missing `agent` param, protocol plumbing, role enforcement, hook deny/inject behavior |
 | **L4** | Workflow simulation — MCP-only multi-step flows (no real Claude) | [`l4-workflow-sim/*.test.mjs`](./l4-workflow-sim/) | Workflow contract bugs at the MCP-call level |
-| **L5** | Per-row isolated unit. Same row dir as L6; L5 applies `setup-l5.sh` to pre-seed the prior-state surface so the row runs alone. One row = one test. ~$0.20/test. | [`l5-l6/run-l5.sh`](./l5-l6/run-l5.sh), [`l5-l6/rows/`](./l5-l6/rows/) | Per-row contract drift. **First-line check after a fix or when an L6 step fails.** |
-| **L6** | Multi-turn chain. Walks the 15 chain steps against a single cumulative trajectory DB; state inherits from prior step instead of `setup-l5.sh`. | [`l5-l6/run-l6-chain.sh`](./l5-l6/run-l6-chain.sh), [`l5-l6/l6-chain/`](./l5-l6/l6-chain/) | Cross-step continuity, multi-session state carry. Run after the relevant per-row L5 passes. See [`EVALUATION.md`](./EVALUATION.md) for the journey table + per-step log format. |
+| **L5** | Per-row isolated unit. Same row dir as L6; L5 applies `setup-l5.ts` (if present) to pre-seed the prior-state surface so the row runs alone. One row = one test. ~$0.20/test. | [`l5-l6/run-l5.ts`](./l5-l6/run-l5.ts), [`l5-l6/rows/`](./l5-l6/rows/) | Per-row contract drift. **First-line check after a fix or when an L6 step fails.** |
+| **L6** | Multi-turn chain. Walks the 15 chain steps against a single cumulative trajectory DB; state inherits from prior step instead of `setup-l5.ts`. | [`l5-l6/run-l6-chain.ts`](./l5-l6/run-l6-chain.ts), [`l5-l6/l6-chain/`](./l5-l6/l6-chain/) | Cross-step continuity, multi-session state carry. Run after the relevant per-row L5 passes. See [`EVALUATION.md`](./EVALUATION.md) for the journey table + per-step log format. |
 | **Release canary** | Full marketplace install + workflow doctrine in one Docker image | [`l0-install/release-canary.Dockerfile`](./l0-install/) | Everything L0 catches + everything L5 catches, against the as-shipped marketplace artifact. RC-only (token-heavy) |
 
 **Golden rule:** *L<sub>N</sub> green does not imply L<sub>N+1</sub> green.* L2 once passed every test while a critical bug sat in production — the MCP schema stripped the `agent` parameter on every call, collapsing all role checks to `caller_role: 'unknown'`. L3 would have caught that at the wire level in milliseconds. Always run L0–L4 before tagging.
@@ -27,8 +27,8 @@ Each layer catches a different class of bug; skipping one means shipping a bug t
 
 Applies to:
 
-- **PR review.** PRs that fail L1 don't pay the L2 cost. PRs that pass L1–L4 trigger L5/L6 only when labeled. Release canary runs on RC tag pushes only.
-- **Release validation.** Cut an RC tag → L0 + L1–L4 (every PR did this) → L5 + L6 → if green, Release canary → if green, promote dev → main → cut stable.
+- **PR review.** PRs that fail L1 don't pay the L2 cost. PRs that pass L1 trigger L5/L6 only when labeled. Release canary runs on RC tag pushes only.
+- **Release validation.** Cut an RC tag → L0 + L1–L4 (the only full L1–L4 sweep) → L5 + L6 → if green, Release canary → if green, promote dev → main → cut stable.
 - **Investigating a regression.** Bisect at the lightest layer that fails. If L1 catches it, don't run L4. If L2 catches it, don't run L5.
 
 **Why**: token cost (Release canary ≈ $1–3/run; L6 multi-turn ≈ $0.30–1.00 per scenario; L5 per-flow ≈ ~$0.20; L1–L4 ≈ free). Cheap signals first eliminates the need for expensive ones.
@@ -36,15 +36,17 @@ Applies to:
 The escalation chain:
 
 ```
-Local run before push → bash tests/run-all.sh (L1–L4, free, < 2 min)
+Local run before push → touched-path tests + bun run build:tsc + touched L1 lints (free)
+   ↓ green
+PR opened → pr-check runs the L1 lints its changes reach (tests/run-all.ts --l1-changed) + dashboard tests (free)
    ↓ green
 PR labeled `L5` (optional) → L5 per-flow runner (~$0.20/flow, ~3 min/flow)
    ↓ green
 PR labeled `L6` (optional) → L6 multi-turn integration (~$0.30–1/scenario)
    ↓ green
-workflow_dispatch on feature branch → full release-gate (L0 + L1–L4 + L6)
+rc branch at the candidate → workflow_dispatch --ref rc → full release-gate (L0 + L1–L4 + L6)
    ↓ green
-RC tag pushed → Release canary in CI (~$1–3, ~10 min)
+RC tag pushed on that commit → Release canary in CI (~$1–3, ~10 min)
    ↓ green
 Promote RC → main → tag stable.
 ```
@@ -55,7 +57,7 @@ Promote RC → main → tag stable.
 tests/
 ├── README.md                   ← (this) framework + operational
 ├── EVALUATION.md               ← L5 + L6 evaluation system reference + TODO-CLI journey table
-├── run-all.sh                  ← orchestrator — runs L1–L4
+├── run-all.ts                  ← orchestrator — runs L1–L4
 ├── l0-install/                 ← L0 install-smoke + Release canary
 ├── l1-lint/                    ← L1 lints (version sync, links, doctrine docs, layer budgets)
 ├── l2-mcp-unit/                ← pointer — see mcp/trajectory-server/src/test/ for the actual tests
@@ -63,11 +65,11 @@ tests/
 │   ├── mcp/                    ← L3 real server subprocess + JSON-RPC
 │   └── hooks/                  ← L3 hook script tests
 ├── l4-workflow-sim/            ← L4 MCP-only multi-step workflow tests
-├── lib/                        ← shared shell-assert helpers + assert-sql.sh (wrapper for the shipped dry-run helper)
+├── lib/                        ← shared shell-assert helpers
 └── l5-l6/                      ← L5 + L6
-    ├── run-l5.sh, run-l6-chain.sh
-    ├── lib/                    ← flow-helpers, l6-chain-helpers, scorers, smoke-helpers, timeout-shim
-    ├── rows/<NN>/<row-name>/   ← canonical row tree in family folders (L5 + L6 share the same dir) — prompt.txt + script.json + fixture.txt + setup-l5.sh + outcome bundle
+    ├── run-l5.ts, run-l6-chain.ts
+    ├── lib/                    ← flow-helpers, l6-chain-helpers, sandbox, scorers, smoke-helpers, timeout (.ts, each with a .test.ts)
+    ├── rows/<NN>/<row-name>/   ← canonical row tree in family folders (L5 + L6 share the same dir) — prompt.txt + script.json + fixture.txt + setup-l5.ts (optional) + outcome bundle
     ├── l6-chain/               ← chain-manifest.json + seeds/ (between-row SQL bridges for chained L6 run)
     └── fixtures/               ← SQL fixtures (empty, onboarding-named, onboarding-anonymous) — pre-seed the world-model-cold gate so rows that exercise task_create_batch don't trip it
 ```
@@ -77,49 +79,50 @@ L2 (MCP unit) lives at `mcp/trajectory-server/src/test/` — colocated with the 
 ## Run everything automated (L1–L4)
 
 ```bash
-bash tests/run-all.sh
+node --experimental-strip-types tests/run-all.ts
 ```
 
-Runs L1 lint → L2 unit → L3 integration → L3 hooks → L4 workflow-sim. Exit non-zero if any suite fails. Run before every push to `dev`.
+Runs L1 lint → L2 unit → L3 integration → L3 hooks → L4 workflow-sim. Exit non-zero if any suite fails. Release-gate's `tests` job runs it at rc; pull requests run only L1 + the dashboard tests (GH 2805). Locally, run the tests for the paths you touch, `bun run build:tsc` and the L1 lints you touch.
 
-L1, L2 and L4 run behind `gh`, `glab` and `claude` stubs that record every call; a recorded call fails the step. L2 and L4 also run with `TMB_FORBID_LIVE_SYNC=1` and `TMB_SCAN_PLUGIN_JSON` pointing at an empty plugin list, so `scripts/scan.sh` reads its plugin inventory from that file instead of spawning `claude plugin list --json`. L1 runs with `TMB_L1_OFFLINE=1`, so `l1-lint/manifest-shape.sh` skips its `claude plugin validate --strict` step there; run the lint directly on a host with the `claude` CLI to include it. Each L4 flow runs with `bun test --timeout 30000`.
+The hook parity suites (`mcp/trajectory-server/src/test/*-parity.shard-*.test.ts` and `router-parity.*.test.ts`, which replay the recordings under `fixtures/hook-golden/`) are L2 files, so they run only in this sweep's L2 step: at the rc release gate, or when you run `run-all.ts` or the built `dist/test/` files yourself. PR CI does not run them, so a PR that changes the DB schema, the seeded rows or a hook's output runs the affected parity suites locally and updates the drifted fields of the recordings (GH 3302).
 
-Scope 4 also has a host-dependent L0 smoke that invokes the installed Codex CLI
-inside a fresh temporary `CODEX_HOME`. Run it separately against the checkout or
-a fixed-SHA artifact:
+L1, L2 and L4 run behind `gh`, `glab` and `claude` stubs that record every call; a recorded call fails the step. L2 and L4 also run with `TMB_FORBID_LIVE_SYNC=1` and `TMB_SCAN_PLUGIN_JSON` pointing at an empty plugin list, so the scan walker reads its plugin inventory from that file instead of spawning `claude plugin list --json`. L1 runs with `TMB_L1_OFFLINE=1`, so `l1-lint/manifest-shape.test.mjs` skips its `claude plugin validate --strict` step there; run the lint directly on a host with the `claude` CLI to include it. Each L4 flow runs with `bun test --timeout 30000`.
+
+Four switches narrow a run:
+
+- `--l1-only` (first argument) builds the payload, runs the L1 block, and exits with its result before L2.
+- `--l1-changed` (first argument) also stops after L1, but runs only the L1 steps whose declared input globs match a path `git diff <base>...HEAD` changed; each other step prints `→ SKIP (--l1-changed)`. The base is `--base <ref>`, else `TMB_LINT_BASE_SHA`, which the close-lint runner sets to the base it records. A changed shared input (`package.json`, `bun.lock`, any `tsconfig*.json`, `tests/run-all.ts`, `tests/l1-lint/**`, `tests/lib/**`, `.config/tmb/**`), no base or a failing diff runs every L1 step, and the self-checks always run, one of them failing on any L1 step that declares no inputs (GH 3161).
+- `--l1-local` (first argument) is the local L1 tier: the same L1 table and self-checks as `--l1-only`, minus the steps that table flags slow and the wm-equivalence reindex check, each of which prints `→ SKIP (--l1-local)`. A step is flagged slow only when it measured above 30 s on a dev machine. It is the plugin repo's `.config/tmb/verification-defaults.json` command, so every swe close runs it (GH 2866); CI keeps `--l1-only`, so the skipped steps still gate each PR.
+- `TMB_L1_SKIP` holds space-separated lint basenames (`tool-description-budget.test.mjs`). A step whose arguments name one prints `→ SKIP (TMB_L1_SKIP)` and does not fail the run.
 
 ```bash
-bash tests/l0-install/codex-plugin-surface-smoke.sh [artifact-root]
-CODEX_BIN=/path/to/codex bash tests/l0-install/codex-plugin-surface-smoke.sh [artifact-root]
+TMB_L1_SKIP="tool-description-budget.test.mjs" node --experimental-strip-types tests/run-all.ts --l1-only
 ```
 
-It verifies that the manifest-selected Codex Skill directory contains exactly
-`tmb-bro` and `tmb-agent-setup`, that no `source-command-*` migration appears,
-and that the root Claude `commands/` regular files plus `skills/` directories
-and regular files survive installation unchanged. Symlink packaging remains the
-installer's responsibility. The smoke never reads or writes the user's normal
-Codex home.
+`.github/workflows/pr-check.yml` runs `bun install --frozen-lockfile`, then `node --experimental-strip-types tests/run-all.ts --l1-changed --base origin/<target branch>` with no `TMB_L1_SKIP`, on every pull request into `dev`, `rc` or `main` (GH 2064, GH 3161), so the L1 lints a PR's changes reach and the strict tsc in `build:payload` gate each PR; a merge-queue run has no base branch and runs the full `--l1-only`. A PR that touches the server or dashboard sources runs `l1-lint/tsc-noemit.test.mjs` (`tsc --noEmit` on `mcp/trajectory-server` and `dashboard`) and `l1-lint/eslint.test.mjs`, which runs `bun run lint`: typescript-eslint `recommendedTypeChecked` from the root `eslint.config.mjs` over `mcp/trajectory-server/src` and `dashboard/{server,web}`, failing on any violation not in the `eslint-suppressions.json` baseline and on any suppression no longer needed (GH 2064). After fixing baselined violations, run `bunx eslint --prune-suppressions` to shrink the baseline. The `l1` job of `.github/workflows/dev-build.yml` runs the full `--l1-only` on every push to `dev`, so a PR whose green check predates a new L1 rule turns `dev` red after it merges (GH 2651); the `stamp` job still publishes the dev build either way. pr-check runs no full sweep: the full `node --experimental-strip-types tests/run-all.ts` L1–L4 sweep runs only at the rc release gate, whose `tests` job fetches the bge-small model through the `.github/actions/fetch-bge-model` composite action, alongside L6 and L0 (GH 2805). `l1-lint/tool-description-budget.test.mjs` rebuilds the MCP server first when `mcp/trajectory-server/dist/index.js` is missing or older than any file under `mcp/trajectory-server/src/` (GH 2492).
+
+The `dashboard` job of `.github/workflows/pr-check.yml` builds `mcp/trajectory-server` (`build:tsc`, for the `dist/db.js` that `writes.test.mjs` imports) and the dashboard (`bun run build`), then runs `node --test dashboard/test/*.test.mjs` (GH 2616). `run-all.ts` L1 runs the same glob as a non-slow step, so `--l1-local` catches a dashboard failure at swe's close and CI only confirms it (GH 2866). The suites bind localhost ports, so a run inside the agent's Bash sandbox needs local binding allowed (GH 2334). A test that needs a `dashboard/server/*.ts` module imports it through `dashboard/test/server-module.mjs`, which bundles it with esbuild, since the module's chain reaches `mcp/trajectory-server/src` files whose `.js` specifiers Node's type stripping does not resolve.
 
 ## Test-environment posture
 
-- **Issue sync is off by default.** `run-all.sh` exports `TMB_DISABLE_REMOTE_SYNC=1`. A test of the sync feature itself keeps sync on and injects a fake spawn function (`_spawnFn` / `makeSpawnFn` in `mcp/trajectory-server/src/test/sync-issue.test.ts`), so no real remote is hit.
-- **CI is not your laptop.** GitHub runners have no `rg`, so scripts and lints use `grep`. `l1-lint/no-grep-q-in-pipelines.sh` is textual: even a string literal, such as a fixture's verify command, must use `| grep PAT >/dev/null`. `gh --jq` separates expressions with `,`.
+- **Issue sync is off by default.** `run-all.ts` exports `TMB_DISABLE_REMOTE_SYNC=1`. A test of the sync feature itself keeps sync on and injects a fake spawn function (`_spawnFn` / `makeSpawnFn` in `mcp/trajectory-server/src/test/sync-issue.test.ts`), so no real remote is hit.
+- **CI is not your laptop.** GitHub runners have no `rg`, so scripts and lints use `grep`. `l1-lint/no-grep-q-in-pipelines.test.mjs` is textual: even a string literal, such as a fixture's verify command, must use `| grep PAT >/dev/null`. `gh --jq` separates expressions with `,`.
 
 ## Run an individual suite
 
 ```bash
 # L1 — lint
-bash tests/l1-lint/agent-line-budget.sh
-# (and any other tests/l1-lint/*.sh)
+node --test tests/l1-lint/agent-line-budget.test.mjs
+# (and any other tests/l1-lint/*.test.mjs or *.sh)
 
 # L2 — MCP unit (handlers direct, synthetic args)
 (cd mcp/trajectory-server && bun run build && node --experimental-sqlite --test dist/test/*.test.js)
 
 # L3 — MCP integration (real server subprocess + JSON-RPC)
-bash tests/l3-integration/mcp/run.sh
+node tests/l3-integration/mcp/run.mjs
 
-# L3 — Hook scripts
-bash tests/l3-integration/hooks/run.sh
+# L3 — Hooks (one node:test suite, built with L2 above)
+(cd mcp/trajectory-server && node --experimental-sqlite --test dist/test/<name>-l3.test.js)
 
 # L4 — Workflow simulation
 bun test --timeout 30000 tests/l4-workflow-sim/*.test.mjs
@@ -134,10 +137,10 @@ L5 drives real Claude Code through one pre-seeded flow and asserts the MCP/tool 
 export CLAUDE_CODE_OAUTH_TOKEN="<your-cc-oauth-token>"
 
 # Run all flows
-bash tests/l5-l6/run-l5.sh
+node --experimental-strip-types --experimental-sqlite tests/l5-l6/run-l5.ts
 
 # Run a single flow by name substring
-bash tests/l5-l6/run-l5.sh onboarding
+node --experimental-strip-types --experimental-sqlite tests/l5-l6/run-l5.ts onboarding
 ```
 
 Run L5 locally before tagging a release candidate. The token is the one-time `CLAUDE_CODE_OAUTH_TOKEN` from a `claude setup-token` flow.
@@ -146,7 +149,7 @@ Run L5 locally before tagging a release candidate. The token is the one-time `CL
 
 L6 drives real Claude Code through fresh `claude -p` invocations against a cumulative trajectory DB, asserting cross-step DB continuity across the whole user journey. Continuity is DB-driven (bro re-reads `issues`, `tasks`, `discussions`, `audit`, and world-model state on every cold start via `tmb_recovery`), NOT LLM-session-driven — the chain mirrors how real cross-session resume actually works in production.
 
-The 15 chain steps live in `tests/l5-l6/rows/` — the SAME directory L5 runs against. L5 = isolation (applies `setup-l5.sh` to simulate prior-state); L6 = chain (state inherits from prior step's atomic close, `setup-l5.sh` is ignored).
+The 15 chain steps live in `tests/l5-l6/rows/` — the SAME directory L5 runs against. L5 = isolation (applies `setup-l5.ts` to simulate prior-state); L6 = chain (state inherits from prior step's atomic close, `setup-l5.ts` is ignored).
 
 ```bash
 # Chained run — walks all 15 chain rows against a cumulative trajectory DB.
@@ -155,10 +158,10 @@ The 15 chain steps live in `tests/l5-l6/rows/` — the SAME directory L5 runs ag
 # <project>/.claude/tmb/l6-chain-runs/<run-id>/ (<project> = CLAUDE_PROJECT_DIR,
 # else the repo root); the chain runs in the project <run-dir>/project/.
 # See tests/l5-l6/l6-chain/README.md.
-bash tests/l5-l6/run-l6-chain.sh                  # full chain
-bash tests/l5-l6/run-l6-chain.sh --from 7         # resume from row 7
-bash tests/l5-l6/run-l6-chain.sh --halt-on-fail 0 # don't stop at first fail
-bash tests/l5-l6/run-l6-chain.sh --self-test      # run-dir + HOME isolation check, no model calls
+node --experimental-strip-types --experimental-sqlite tests/l5-l6/run-l6-chain.ts                  # full chain
+node --experimental-strip-types --experimental-sqlite tests/l5-l6/run-l6-chain.ts --from 7         # resume from row 7
+node --experimental-strip-types --experimental-sqlite tests/l5-l6/run-l6-chain.ts --halt-on-fail 0 # don't stop at first fail
+node --experimental-strip-types --experimental-sqlite tests/l5-l6/run-l6-chain.ts --self-test      # run-dir + HOME isolation check, no model calls
 ```
 
 The chain runs with `HOME=<run-dir>/home`; the model cache, mise installs and the OAuth token stay reachable through env (`TMB_MODEL_CACHE_DIR`/`HF_HOME`/`TRANSFORMERS_CACHE`, `MISE_DATA_DIR`/`MISE_CONFIG_DIR`, `CLAUDE_CODE_OAUTH_TOKEN`). The run fails at exit, listing the entries, if that HOME holds anything but `.cache/huggingface`.
@@ -170,13 +173,13 @@ Run L6 locally before tagging a release candidate; rc tag policy gates on 15/15 
 When an L6 step fails, the failure can come from either the step itself or from prior chain steps that left bad state behind. To isolate, run the same row in L5 mode:
 
 ```bash
-bash tests/l5-l6/run-l5.sh <NN>-<step-name>     # e.g. 12-consultant
+node --experimental-strip-types --experimental-sqlite tests/l5-l6/run-l5.ts <NN>-<step-name>     # e.g. 12-consultant
 ```
 
-L5 applies the step's `setup-l5.sh` to simulate ONLY the prior-state surface (a clean approximation of what the prior chain step should have left), then drives the same prompt + scorers as L6. Two outcomes:
+L5 applies the step's `setup-l5.ts` to simulate ONLY the prior-state surface (a clean approximation of what the prior chain step should have left), then drives the same prompt + scorers as L6. Two outcomes:
 
 - **L5 passes** — the L6 failure is upstream contamination. Bisect by running the chain `--from` earlier steps; the step whose post-state breaks the next step's L5 pre-conditions is the real culprit.
-- **L5 fails** — the step itself is broken (prompt drift, stale scorer, bad `setup-l5.sh`). Fix in isolation, re-run L5 until green, then re-run the chain.
+- **L5 fails** — the step itself is broken (prompt drift, stale scorer, bad `setup-l5.ts`). Fix in isolation, re-run L5 until green, then re-run the chain.
 
 Faster iteration: ~$0.20 per L5 row vs ~$5–10 for a full L6 chain run.
 
@@ -196,7 +199,7 @@ L5/L6 test against bro's ability to translate user intent into the right orchest
 | `@bro I want to make this project available on GitHub.` | `@bro reonboard with remote=GitHub, branching_model=github-flow.` |
 | `@bro let's switch to Clerk for auth.` | `@bro plan a difficult-path migration from JWT to Clerk and dispatch SWE.` |
 
-Legitimate user-typed slash commands stay verbatim (`/onboard`, `/roundtable …`, `/monitor 123`, `/scan`). Don't have the user type `@bro scan the codebase` — `scan_run` is supposed to be fired implicitly by the world-model-cold gate when bro reaches `task_create_batch`. Asking for it explicitly bypasses the very contract row 4 exists to verify.
+Legitimate user-typed slash commands stay verbatim (`/onboard`, `/roundtable …`, `/dashboard`, `/scan`). Don't have the user type `@bro scan the codebase` — `scan_run` is supposed to be fired implicitly by the world-model-cold gate when bro reaches `task_create_batch`. Asking for it explicitly bypasses the very contract row 4 exists to verify.
 
 ## Debug modes
 
@@ -239,7 +242,7 @@ Does the change affect cross-step / multi-turn dynamics?
   → L2 + L3 + L6 (add a row under tests/l5-l6/rows/ AND an entry to tests/l5-l6/l6-chain/chain-manifest.json).
 
 Does the change introduce a hook or modify hook behavior?
-  → L3 (tests/l3-integration/hooks/<name>.test.sh).
+  → L3 (mcp/trajectory-server/src/test/<name>-l3.test.ts).
 
 Does the change touch the schema (DB tables, columns, CHECK constraints)?
   → L2 (test the new shape) + L3 (regression test that callers handle migration).
@@ -260,54 +263,58 @@ Does the change touch the schema (DB tables, columns, CHECK constraints)?
 |---|---|---|
 | MCP tool handler | `mcp/trajectory-server/src/test/<name>.test.ts` | `node:test` + `node:assert/strict`; helper `tempDB()` in `src/test/helpers.ts` |
 | Protocol / role / workflow | `tests/l3-integration/mcp/<name>.test.mjs` | import from `./harness.mjs`; use `startClient()` + `call(name, args)` |
-| Hook script | `tests/l3-integration/hooks/<name>.test.sh` | shebang + `. tests/lib/assert.sh`; call `test_case`, `assert_*`, `summarize` (skeleton below) |
-| L5 / L6 row | `tests/l5-l6/rows/<NN>/<row-name>/` (under its family folder) | scaffold per [`EVALUATION.md`](./EVALUATION.md) — `prompt.txt` + `script.json` + `fixture.txt` + `setup-l5.sh` (L5-only pre-seed) + `outcome.sql` + `tools-required.json` + `tools-forbidden.json` + `cost-budget.json` + optional `outcome-coherence.json` / `outcome-git.json` / `outcome-files.json`. Add to `tests/l5-l6/l6-chain/chain-manifest.json` if the row should also run in the L6 chain. |
+| Hook | `mcp/trajectory-server/src/test/<name>-l3.test.ts` | `node:test` + `node:assert/strict`; `makeSandbox()` + `runGate()` from `src/test/hook-sandbox.ts`, `CLAUDE_PROJECT_DIR` pinned to the sandbox (skeleton below) |
+| L5 / L6 row | `tests/l5-l6/rows/<NN>/<row-name>/` (under its family folder) | scaffold per [`EVALUATION.md`](./EVALUATION.md) — `prompt.txt` + `script.json` + `fixture.txt` + optional `setup-l5.ts` (L5-only pre-seed) + `outcome.sql` + `tools-required.json` + `tools-forbidden.json` + `cost-budget.json` + optional `outcome-coherence.json` / `outcome-git.json` / `outcome-files.json`. Add to `tests/l5-l6/l6-chain/chain-manifest.json` if the row should also run in the L6 chain. |
 
 ### Hook test skeleton
 
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-. "$HERE/../../lib/assert.sh"
-PLUGIN_ROOT="$(cd "$HERE/../../.." && pwd)"
-HOOK="$PLUGIN_ROOT/scripts/hooks/<your-hook>.sh"
+```ts
+import assert from 'node:assert/strict';
+import { after, before, describe, it } from 'node:test';
+import { makeSandbox, runGate, type Sandbox } from './hook-sandbox.js';
 
-test_case "describe the scenario"
-out=$(echo '{"tool_input":{"command":"..."}}' | bash "$HOOK" 2>&1 || true)
-assert_contains "$out" "expected-substring"
+describe('<your-gate> l3', () => {
+  let sb: Sandbox;
 
-summarize
+  before(() => {
+    sb = makeSandbox('<your-gate>');
+  });
+
+  after(() => sb.remove());
+
+  it('describe the scenario', () => {
+    const r = runGate('<your-gate>', {
+      cwd: sb.dir,
+      input: JSON.stringify({ tool_input: { command: '...' } }),
+      env: { ...sb.env, CLAUDE_PROJECT_DIR: sb.dir },
+    });
+    assert.match(r.stdout + r.stderr, /expected-substring/);
+  });
+});
 ```
 
-Assertion helpers (`tests/lib/assert.sh`):
+`hook-sandbox.ts` gives each suite a temp dir with its own `HOME` and `TMPDIR` and a child env that inherits no `CLAUDE_*` / `TMB_*` variable. Pin `CLAUDE_PROJECT_DIR` (or `TRAJECTORY_DB_PATH`) to the sandbox in every hook run, so the hook never resolves the live project trajectory DB. It also exports `noCmdPath()` (a `PATH` without one command), `jsonValues()` and `contextOf()` (a hook's JSON output and its `additionalContext`); `db-test-fixtures.ts` has `migratedDb()` for a current-schema DB.
 
-- `assert_eq <expected> <actual> [label]`
-- `assert_contains <haystack> <needle> [label]`
-- `assert_not_contains <haystack> <needle> [label]`
-- `assert_exit_code <expected> <actual> [label]`
-- `summarize` — prints pass/fail summary; returns non-zero if any assertion failed.
+### Dry runs as assertions (`cli.js assert-sql`)
 
-### Dry runs as assertions (`assert-sql.sh`)
-
-A dry run or smoke test belongs in a task's `verification[]` as a command that exits non-zero when its expectation fails, so the verification gate and pr-reviewer re-run it. The helper ships with the plugin at `skills/tmb_planning/scripts/assert-sql.sh`; point it at a `cp` of the reference data, not the live trajectory DB. In a user project, call it through the plugin root:
+A dry run or smoke test belongs in a task's `verification[]` as a command that exits non-zero when its expectation fails, so the verification gate and code-reviewer re-run it. The helper ships with the plugin as the `assert-sql` subcommand of `mcp/trajectory-server/dist/cli.js`; point it at a `cp` of the reference data, not the live trajectory DB. In a user project, call it through the plugin root:
 
 ```bash
 mkdir -p .claude/tmb/tmp && cp .claude/tmb/trajectory.db .claude/tmb/tmp/ref.db
-bash "${CLAUDE_PLUGIN_ROOT}/skills/tmb_planning/scripts/assert-sql.sh" .claude/tmb/tmp/ref.db "SELECT count(*) FROM tasks WHERE status = 'closed'" 1 --op ge
+node --experimental-sqlite "${CLAUDE_PLUGIN_ROOT}/mcp/trajectory-server/dist/cli.js" assert-sql .claude/tmb/tmp/ref.db "SELECT count(*) FROM tasks WHERE status = 'closed'" 1 --op ge
 ```
 
-In this repo, `tests/lib/assert-sql.sh` is a wrapper that runs the same script, so `verification[]` entries can use the short path:
+In this repo, `verification[]` entries can use the path from the plugin root:
 
 ```bash
-bash tests/lib/assert-sql.sh .claude/tmb/tmp/ref.db "SELECT count(*) FROM tasks WHERE status = 'closed'" 1 --op ge
+node --experimental-sqlite mcp/trajectory-server/dist/cli.js assert-sql .claude/tmb/tmp/ref.db "SELECT count(*) FROM tasks WHERE status = 'closed'" 1 --op ge
 ```
 
-`assert-sql.sh <db> "<sql>" <expected> [--op eq|ge|le]` queries a private snapshot of the DB with `sqlite3 -readonly`, so the file you name is never opened (copy `trajectory.db-wal` alongside as `ref.db-wal` when it exists and its rows are folded in too), requires the query to return a single value, and compares it to `<expected>`: `eq` (default) as strings, `ge` / `le` numerically. It prints one `PASS` / `FAIL` line and exits 0 on a match, 1 on a mismatch or a NULL / no-row result (`got NULL or no rows`, under every op), 2 on a usage error, a missing DB or a SQL error (a write statement fails here too). The snapshot is removed on exit, including when the run is interrupted (INT or TERM). `bash tests/lib/assert-sql.sh --self-test` covers eq/ge/le, mismatches, NULL and no-row results, a WAL-mode copy without `-shm`, a missing DB, the read-only guarantee (the DB's mtime is unchanged) and a SIGINT that leaves no temp copy. A spec's `Populated:` line is usually one of these commands.
+`cli.js assert-sql <db> "<sql>" <expected> [--op eq|ge|le]` snapshots the DB with `VACUUM INTO` over a read-only `node:sqlite` connection (so rows still in its `-wal` are included, even while another connection has it open, and the DB and its `-wal` are never written or checkpointed; a WAL-mode DB with no `-wal` is opened immutable, so no `-wal` / `-shm` appears beside it) and queries that private snapshot read-only, requires the query to return a single value, and compares it to `<expected>`: `eq` (default) as strings, `ge` / `le` numerically. It prints one `PASS` / `FAIL` line and exits 0 on a match, 1 on a mismatch or a NULL / no-row result (`got NULL or no rows`, under every op), 2 on a usage error, a missing DB or a SQL error (a write statement fails here too). The snapshot is removed before the query runs, so an interrupted run (INT or TERM) leaves no copy behind. `mcp/trajectory-server/src/test/cli-assert-sql.test.ts` covers eq/ge/le, mismatches, NULL and no-row results, one output line per call, a WAL-mode copy without `-shm`, a row that is only in the `-wal` (with its `-shm` gone, the main file's size and mtime and the `-wal` stay as they were), a row that is only in the `-wal` of a DB held open elsewhere, a missing DB, the read-only guarantee (the DB's mtime is unchanged) and a SIGINT that leaves no temp copy. A spec's `Populated:` line is usually one of these commands.
 
 ## L5/L6 sandbox
 
-All L5 (`run-l5.sh`) and L6 (`run-l6-chain.sh`) runs execute inside a network-isolated sandbox. The sandbox is initialized by `tmb_test_sandbox_init` (from `tests/l5-l6/lib/sandbox.sh`) before each `claude -p` invocation and torn down after.
+All L5 (`run-l5.ts`) and L6 (`run-l6-chain.ts`) runs execute inside a network-isolated sandbox. The sandbox is initialized by `tmbTestSandboxInit` (from `tests/l5-l6/lib/sandbox.ts`) before each `claude -p` invocation and torn down by `tmbTestSandboxTeardown` after.
 
 ### What the sandbox does
 
@@ -323,16 +330,16 @@ All L5 (`run-l5.sh`) and L6 (`run-l6-chain.sh`) runs execute inside a network-is
 
 When `$TMB_TEST_REMOTE` is set (test/sandbox mode), `origin` is a local bare repo at that path. All git push/pull operates against `$TMB_TEST_REMOTE` only. Real-remote operations (`gh repo create`, `glab repo create`, `git push https://...`) will fail loudly with "tmb sandbox" in stderr — that is the test mode signal.
 
-### L3 isolation test
+### Isolation test
 
-`tests/l3-integration/hooks/sandbox-isolation.test.sh` is the acceptance gate. It verifies:
+`tests/l5-l6/lib/sandbox.test.ts` is the acceptance gate. It verifies:
 
 1. `gh repo create` → exit 1 + "tmb sandbox" in stderr
 2. `glab repo create` → exit 1 + "tmb sandbox" in stderr
 3. `git push https://github.com/...` → exit 1 + sandbox-blocked message
 4. After teardown: `PATH`, `HOME`, `TMB_TEST_REMOTE` all restored / unset
 
-Run it directly: `bash tests/l3-integration/hooks/sandbox-isolation.test.sh`. It runs automatically as part of `bash tests/l3-integration/hooks/run.sh` (L3).
+Run it directly: `node --experimental-strip-types --test tests/l5-l6/lib/sandbox.test.ts`. It runs automatically as part of `node --experimental-strip-types tests/run-all.ts` (the L5/L6 helper libs step).
 
 ## Anti-patterns
 

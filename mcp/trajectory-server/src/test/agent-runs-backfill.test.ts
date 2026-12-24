@@ -3,20 +3,14 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 import { tempDB } from './helpers.js';
 import type { TrajectoryDB } from '../db.js';
-import {
-  agentRunsBackfillTools,
-  defaultTranscriptsDir,
-  spawnStats,
-  taskIdFromTranscript,
-} from '../tools/agent-runs-backfill.js';
+import { agentRunsBackfillTools, defaultTranscriptsDir, spawnStats } from '../tools/agent-runs-backfill.js';
+import { transcriptStats } from '../hooks/swe-atomic-close.js';
 
 type RawResult = { content: Array<{ type: string; text: string }>; isError?: boolean };
 
-const PLUGIN_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..');
 const SESSION = 'sess-0001';
 const T0 = Date.parse('2026-10-01T10:00:00.000Z');
 const at = (s: number): string => new Date(T0 + s * 1000).toISOString();
@@ -112,7 +106,7 @@ function buildFixture(root: string): Fixture {
       { type: 'user', timestamp: at(0), message: { role: 'user', content: '@bro do things' } },
       assistant('m1', at(10), [10, 20, 100, 5], [{ type: 'text', text: 'spawning' }]),
       assistant('m1', at(10.2), [10, 20, 100, 5], [
-        { type: 'tool_use', id: 'toolu_b', name: 'Agent', input: { subagent_type: 'tmb:pr-reviewer', prompt: 'x' } },
+        { type: 'tool_use', id: 'toolu_b', name: 'Agent', input: { subagent_type: 'tmb:code-reviewer', prompt: 'x' } },
       ]),
       {
         type: 'user',
@@ -191,7 +185,7 @@ describe('agent_runs_backfill', () => {
   it('is bro only', async () => {
     const { db, dir } = buildFixture(mkdtempSync(join(root, 'role-')));
     const h = agentRunsBackfillTools(db, ':memory:').handlers['agent_runs_backfill']!;
-    for (const agent of ['swe', 'pr-reviewer', 'architect']) {
+    for (const agent of ['swe', 'code-reviewer', 'architect']) {
       const res = (await h({ agent, transcripts_dir: dir })) as RawResult;
       assert.equal(res.isError, true);
       assert.equal(JSON.parse(res.content[0]!.text).error, 'forbidden');
@@ -216,7 +210,7 @@ describe('agent_runs_backfill', () => {
     db.close();
   });
 
-  it('real run fills swe/pr-reviewer rows labelled backfill, leaves measured and bro rows, writes one audit row, and is idempotent', async () => {
+  it('real run fills swe/code-reviewer rows labelled backfill, leaves measured and bro rows, writes one audit row, and is idempotent', async () => {
     const f = buildFixture(mkdtempSync(join(root, 'real-')));
     const { db } = f;
     const untouched = () =>
@@ -243,7 +237,7 @@ describe('agent_runs_backfill', () => {
     assert.equal(swe['host'], 'claude');
     assert.equal(swe['root_dir'], '/work/app/.claude/worktrees/string-prompt');
 
-    const reviewer = db.get<Record<string, unknown>>(`SELECT * FROM agent_runs WHERE task_id = ? AND agent_type = 'pr-reviewer'`, [f.t2])!;
+    const reviewer = db.get<Record<string, unknown>>(`SELECT * FROM agent_runs WHERE task_id = ? AND agent_type = 'code-reviewer'`, [f.t2])!;
     assert.equal(reviewer['usage_source'], 'backfill');
     assert.equal(reviewer['started_at'], at(21));
     assert.equal(reviewer['completed_at'], at(25));
@@ -326,27 +320,16 @@ describe('agent_runs_backfill parity with the hooks', { skip: !haveJq() && 'jq n
     rmSync(root, { recursive: true, force: true });
   });
 
-  it('taskIdFromTranscript matches tmb_task_id_from_transcript', () => {
-    const lib = join(PLUGIN_ROOT, 'scripts', 'hooks', 'lib', 'query-task.sh');
-    for (const f of files) {
-      const shell = execFileSync('bash', ['-c', '. "$1"; tmb_task_id_from_transcript "$2"', '_', lib, f]).toString().trim();
-      const ts = taskIdFromTranscript(f);
-      assert.equal(ts === null ? '' : String(ts), shell === '' ? '' : String(Number(shell)), f);
-    }
-  });
-
-  it('spawnStats matches the SubagentStop hook tmb_parse_transcript_stats', () => {
-    const hook = join(PLUGIN_ROOT, 'scripts', 'hooks', 'swe-atomic-close.sh');
-    const script = `eval "$(sed -n '/^tmb_parse_transcript_stats() {/,/^}/p' "$1")"; tmb_parse_transcript_stats "$2"`;
+  it('spawnStats matches the SubagentStop gate transcriptStats', () => {
     for (const f of files.slice(0, 4)) {
-      const shell = execFileSync('bash', ['-c', script, '_', hook, f]).toString().trim();
+      const gate = transcriptStats(f);
       const s = spawnStats(
         readFileSync(f, 'utf8')
           .split('\n')
           .filter(Boolean)
           .map((l) => JSON.parse(l) as Record<string, unknown>),
       );
-      assert.equal([s.ti, s.to, s.tool_uses, s.duration_ms, s.cr, s.cc, s.first_ts ?? '', s.model ?? ''].join('|'), shell, f);
+      assert.equal([s.ti, s.to, s.tool_uses, s.duration_ms, s.cr, s.cc, s.first_ts ?? '', s.model ?? ''].join('|'), gate, f);
     }
   });
 });

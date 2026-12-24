@@ -17,7 +17,7 @@ function seedFixtureIssue(db: TrajectoryDB, now: string): number {
 }
 
 describe('schema — current table set, default values, constraints', () => {
-  it('fresh prod-mode DB contains the current table set (skills folded into cheatcodes, #101; world model in kuzu)', () => {
+  it('fresh prod-mode DB contains the current table set (skills folded into cheatcodes, #101; world model in wm_ tables, GH 1632)', () => {
     const db = tempDB();
 
     const expectedTables = [
@@ -32,20 +32,56 @@ describe('schema — current table set, default values, constraints', () => {
       'plugin_meta',
       'plugin_config',
       'agent_runs',
+      'agent_run_tool_output',
+      'session_handoffs',
+      // GH 3020 — the issues a session's lane owns
+      'lanes',
+      'lane_issues',
       'pr_review_runs',
+      'prs',
+      'pr_closes',
       'repos',
       'repo_remotes',
+      'repo_env',
       // GH 1294 — recorded verification runs
       'verification_runs',
       'verification_run_commands',
+      // GH 2570 — recorded close-lint runs
+      'lint_runs',
+      'lint_run_results',
+      // GH 1737 — review findings ledger
+      'review_findings',
       // #155 repos-centric schema — milestones FK hub
       'milestones',
-      // #2905 FTS5 virtual tables (workflow tables only — directories moved to kuzu)
+      // #2905 FTS5 virtual tables
       'discussions_fts',
       'audit_fts',
-      // #2905 embedding tables (workflow tables only)
+      // #2905 embedding tables
       'discussions_embeddings',
       'audit_embeddings',
+      // GH 1632 world model
+      'wm_directories',
+      'wm_files',
+      'wm_directories_fts',
+      'wm_files_fts',
+      'wm_directories_embeddings',
+      'wm_files_embeddings',
+      // GH 2584 world-model freshness
+      'wm_freshness',
+      // GH 2957 per-task world-model overlay
+      'wm_overlays',
+      'wm_overlay_files',
+      'wm_overlay_symbols',
+      'wm_overlay_edges',
+      // GH 1680 L1 symbol index
+      'wm_symbols',
+      'wm_edges',
+      'wm_symbols_fts',
+      // GH 1680 L2 concept layer
+      'wm_concepts',
+      'wm_concept_steps',
+      'wm_concept_claims',
+      'wm_concepts_fts',
       // #659 cheatcode install stage
       'cheatcodes',
       'cheatcode_attachments',
@@ -82,7 +118,7 @@ describe('schema — current table set, default values, constraints', () => {
     }
 
     // The bundled tmb_* skills are seeded as origin='builtin' skill rows — the
-    // seed set must match the 8 shipped skills/<name>/ dirs exactly (#102).
+    // seed set must match the shipped skills/<name>/ dirs exactly (#102).
     const builtins = db.all<{ name: string; kind: string; file_path: string | null; source_url: string | null }>(
       `SELECT name, kind, file_path, source_url FROM cheatcodes WHERE origin = 'builtin' AND name LIKE 'tmb_%'`,
     );
@@ -94,15 +130,17 @@ describe('schema — current table set, default values, constraints', () => {
         'tmb_cheatcode',
         'tmb_comment-triage',
         'tmb_concerns-protocol',
+        'tmb_doc-review',
         'tmb_docs-conventions',
         'tmb_planning',
         'tmb_push-gate',
         'tmb_recovery',
         'tmb_review',
         'tmb_skill-creator',
+        'tmb_spec-authoring',
         'tmb_swe-checklist',
       ],
-      'builtin-skill seed must equal the 11 shipped skills (tmb_push-triage split into tmb_push-gate + tmb_comment-triage)',
+      'builtin-skill seed must equal the 13 shipped skills',
     );
     for (const b of builtins) {
       assert.equal(b.kind, 'skill', `${b.name} must be kind=skill`);
@@ -214,14 +252,72 @@ describe('schema — current table set, default values, constraints', () => {
     db.close();
   });
 
-  it('fresh DB has schema_version = 40 in plugin_meta', () => {
+  it('fresh DB: agent_runs.plugin_version is nullable and defaults to NULL (v50)', () => {
+    const db = tempDB();
+    const column = db
+      .all<{ name: string; type: string; notnull: number; dflt_value: unknown }>('PRAGMA table_info(agent_runs)')
+      .find((c) => c.name === 'plugin_version');
+    assert.deepEqual(
+      column && { type: column.type, notnull: column.notnull, dflt_value: column.dflt_value },
+      { type: 'TEXT', notnull: 0, dflt_value: null },
+    );
+    db.run(`INSERT INTO agent_runs (agent_type) VALUES ('bro')`);
+    assert.equal(db.get<{ plugin_version: unknown }>('SELECT plugin_version FROM agent_runs')?.plugin_version, null);
+    db.close();
+  });
+
+  it('fresh DB: agent_runs ends with nullable stop_cause, stop_detail (v52) and hook_block_tokens (v59) and tasks with checkpoint', () => {
+    const db = tempDB();
+    const tail = (table: string, n: number) =>
+      db
+        .all<{ name: string; type: string; notnull: number; dflt_value: unknown }>(`PRAGMA table_info(${table})`)
+        .slice(-n)
+        .map((c) => ({ name: c.name, type: c.type, notnull: c.notnull, dflt_value: c.dflt_value }));
+    assert.deepEqual(tail('agent_runs', 4), [
+      { name: 'plugin_version', type: 'TEXT', notnull: 0, dflt_value: null },
+      { name: 'stop_cause', type: 'TEXT', notnull: 0, dflt_value: null },
+      { name: 'stop_detail', type: 'TEXT', notnull: 0, dflt_value: null },
+      { name: 'hook_block_tokens', type: 'INTEGER', notnull: 0, dflt_value: null },
+    ]);
+    assert.deepEqual(tail('tasks', 7), [
+      { name: 'checkpoint', type: 'TEXT', notnull: 0, dflt_value: null },
+      { name: 'worktree_path', type: 'TEXT', notnull: 0, dflt_value: null },
+      { name: 'worktree_adopted', type: 'INTEGER', notnull: 1, dflt_value: '0' },
+      { name: 'workflow_mode', type: 'TEXT', notnull: 0, dflt_value: null },
+      { name: 'base_sha', type: 'TEXT', notnull: 0, dflt_value: null },
+      { name: 'wm_commit', type: 'TEXT', notnull: 0, dflt_value: null },
+      { name: 'no_code_class', type: 'TEXT', notnull: 0, dflt_value: null },
+    ]);
+    db.run(`INSERT INTO agent_runs (agent_type, stop_cause) VALUES ('swe', 'budget'), ('swe', 'hook_block'), ('swe', NULL)`);
+    assert.throws(() => db.run(`INSERT INTO agent_runs (agent_type, stop_cause) VALUES ('swe', 'timeout')`), /CHECK/);
+    db.close();
+  });
+
+  it('fresh DB: agent_run_tool_output keys one row per (run, tool) and cascades from agent_runs (v53)', () => {
+    const db = tempDB();
+    assert.deepEqual(
+      db.all<{ name: string; notnull: number }>('PRAGMA table_info(agent_run_tool_output)').map((c) => [c.name, c.notnull]),
+      [['id', 0], ['run_id', 1], ['tool_name', 1], ['calls', 1], ['result_chars', 1], ['est_tokens', 1]],
+    );
+    const run = Number(db.run(`INSERT INTO agent_runs (agent_type) VALUES ('swe')`).lastInsertRowid);
+    db.run('INSERT INTO agent_run_tool_output (run_id, tool_name, calls, result_chars, est_tokens) VALUES (?, ?, 1, 8, 2)', [run, 'Read']);
+    assert.throws(
+      () => db.run('INSERT INTO agent_run_tool_output (run_id, tool_name, calls, result_chars, est_tokens) VALUES (?, ?, 1, 8, 2)', [run, 'Read']),
+      /UNIQUE/,
+    );
+    db.run('DELETE FROM agent_runs WHERE id = ?', [run]);
+    assert.equal(db.get<{ n: number }>('SELECT count(*) AS n FROM agent_run_tool_output')?.n, 0);
+    db.close();
+  });
+
+  it('fresh DB has schema_version = 76 in plugin_meta', () => {
     const db = tempDB();
 
     const meta = db.get<{ schema_version: number; plugin_version: string }>(
       'SELECT schema_version, plugin_version FROM plugin_meta LIMIT 1',
     );
     assert.ok(meta !== undefined, 'plugin_meta must have a seed row');
-    assert.equal(meta.schema_version, 40);
+    assert.equal(meta.schema_version, 76);
     assert.ok(
       typeof meta.plugin_version === 'string' && meta.plugin_version.length > 0,
       'plugin_version must be a non-empty string',
@@ -375,13 +471,13 @@ describe('schema — current table set, default values, constraints', () => {
   });
 
 
-  it('directories table does NOT exist post-v8 (world model lives in kuzu — ADR 0002)', () => {
+  it('legacy directories table does NOT exist (world model lives in wm_directories, GH 1632)', () => {
     const db = tempDB();
 
     const row = db.get<{ name: string }>(
       "SELECT name FROM sqlite_master WHERE type='table' AND name='directories'",
     );
-    assert.equal(row, undefined, 'directories table must be absent — world model moved to kuzu graph DB');
+    assert.equal(row, undefined, 'the pre-v8 directories table must stay absent');
 
     db.close();
   });

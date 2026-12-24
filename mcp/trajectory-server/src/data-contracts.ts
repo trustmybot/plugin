@@ -2,7 +2,7 @@
  * Data contracts for the trajectory DB: one declarative list of invariants on
  * the rows TMB writes over time. The `trajectory_doctor` tool, the SessionStart
  * banner (via the generated `scripts/hooks/lib/data-contracts.json`) and the
- * L5/L6 gate (`scripts/maintenance/trajectory-doctor.sh`) all run this list.
+ * L5/L6 gate (`cli.js trajectory-doctor`) all run this list.
  *
  * Each DB contract's `sql` is one read-only SELECT returning a single number;
  * the contract holds when `actual <op> value`. A NULL result never holds.
@@ -15,10 +15,16 @@
  * that leaves the report healthy, because absent inputs are no evidence of a
  * fault.
  */
+import { type Dirent, readdirSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { AUDIT_EVENT_TYPES } from './audit-events.js';
-import { STALE_RUNNING_HOURS_DEFAULT, reviewSkipAuthoredSql } from './tools/lifecycle.js';
+import { batchReviewedSql, HAS_PASS_SQL, reviewSkipAuthoredSql, waivedSql } from './review-sql.js';
+import { storedAgileSql, storedReviewOwedSql } from './stored-mode.js';
+import { STALE_RUNNING_HOURS_DEFAULT } from './tools/lifecycle.js';
 import { STRAY_DB_MAX_DEPTH, claudeProjectRootOfDb, otherClaudeDbs } from './platform.js';
+import { isProseFile } from './prose-files.js';
 import { enabledPluginCopies } from './utils/plugin-installs.js';
+import { EXTRACTOR_VERSION, FAILED_SUFFIX } from './symbol-index.js';
 
 export type ContractSeverity = 'error' | 'warn';
 export type ContractOp = '=' | '<=' | '>=';
@@ -97,6 +103,22 @@ export function noOtherTrajectoryDbs(env: NodeJS.ProcessEnv, ctx: FileCheckConte
   };
 }
 
+const SCRATCH_PROSE_SAMPLE = 10;
+
+export function scratchNoProse(_env: NodeJS.ProcessEnv, ctx: FileCheckContext): FileCheckResult {
+  if (ctx.dbPath === undefined) return { skipped: 'the checked DB has no file behind it' };
+  const scratch = join(dirname(ctx.dbPath), 'scratch');
+  let entries: Dirent[];
+  try {
+    entries = readdirSync(scratch, { recursive: true, withFileTypes: true });
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return { actual: 0, sample: [] };
+    return { skipped: `the scratch folder cannot be read: ${(e as Error).message}` };
+  }
+  const prose = entries.filter((e) => !e.isDirectory() && isProseFile(e.name)).map((e) => join(e.parentPath, e.name)).sort();
+  return { actual: prose.length, sample: prose.slice(0, SCRATCH_PROSE_SAMPLE).map((path) => ({ path })) };
+}
+
 export interface NullableColumn {
   readonly table: string;
   readonly column: string;
@@ -134,6 +156,14 @@ const SPEC_SHAPE_WAIVER_NOT_READ_BY_GATE = (alias: string): string =>
 
 export const REVIEW_GRACE_HOURS_DEFAULT = 24;
 
+export const UNREVIEWED_CLOSED_TASK = (alias: string): string =>
+  `${alias}.status = 'closed' AND ${ts(`${alias}.updated_at`)} >= ${daysAgo(30)}
+               AND ${ts(`${alias}.updated_at`)} < strftime('%Y-%m-%dT%H:%M:%fZ','now', '-' || :grace_hours || ' hours')
+               AND NOT EXISTS (SELECT 1 FROM validation_attempts v WHERE v.task_id = ${alias}.id AND v.verdict = 'pass')
+               AND NOT EXISTS (SELECT 1 FROM audit a WHERE ${reviewSkipAuthoredSql('a')}
+                                AND ${auditTaskId('a')} = ${alias}.id)
+               AND NOT ${batchReviewedSql(alias)} AND NOT ${waivedSql(alias)}`;
+
 // A run's commit_sha is the full HEAD the gate tested; tasks.commit_sha may be
 // the short form task_update_status was given.
 const runMatchesTaskCommit = (run: string, task: string): string =>
@@ -156,6 +186,64 @@ const UNCONSUMED_STALE_OBSERVATION = (alias: string): string =>
 
 const LIVE_TASK_STATUSES = "'pending','running','needs_validation','completed'";
 
+// The L2 concept tables (GH 1680) arrived in v45, tasks.completion_report in v48.
+const CONCEPTS_SCHEMA = 45;
+const COMPLETION_REPORT_SCHEMA = 48;
+const PENDING_PROPOSAL_DAYS = 7;
+const CONCEPTS_MIN_SYMBOLS = 100;
+const SYMBOLS_SCHEMA = 44;
+export const UNINDEXED_SAMPLE_CAP = 20;
+
+// inSymbolScope (parsing/extract.ts) as a SQL predicate on wm_files.path.
+export const IN_SYMBOL_SCOPE_SQL = `NOT (path GLOB 'dist/*' OR path GLOB '*/dist/*' OR path GLOB '*.map'
+               OR path GLOB 'build/*' OR path GLOB '*/build/*'
+               OR path GLOB 'node_modules/*' OR path GLOB '*/node_modules/*'
+               OR path GLOB 'vendor/*' OR path GLOB '*/vendor/*' OR path GLOB '*.min.js'
+               OR path = 'package-lock.json' OR path GLOB '*/package-lock.json'
+               OR path GLOB '*.lock' OR path GLOB '*.lockb')`;
+
+// In-scope files whose symbols do not describe their content at this
+// EXTRACTOR_VERSION: never stamped, stamped at another version, or failed.
+const UNINDEXED_FILES = `wm_files WHERE ${IN_SYMBOL_SCOPE_SQL}
+               AND symbols_md5 IS NOT content_md5 || ':' || '${EXTRACTOR_VERSION}'`;
+
+const auditField = (alias: string, field: string): string =>
+  `CASE WHEN json_valid(${alias}.content_json) THEN json_extract(${alias}.content_json, '$.${field}') END`;
+
+// One row per concept a closed, reviewed task proposed (report.concepts) that
+// applyConceptProposals has neither applied nor rejected, closed over
+// PENDING_PROPOSAL_DAYS days ago.
+const PENDING_PROPOSALS = `tasks t,
+               json_each(CASE WHEN json_valid(t.completion_report) THEN t.completion_report ELSE '{}' END, '$.concepts') c
+             WHERE t.status = 'closed' AND ${ts('t.updated_at')} < ${daysAgo(PENDING_PROPOSAL_DAYS)}
+               AND ${HAS_PASS_SQL}
+               AND NOT EXISTS (SELECT 1 FROM audit p
+                                WHERE p.event_type IN ('concept_proposal_applied','concept_proposal_rejected')
+                                  AND ${auditField('p', 'task_id')} = t.id
+                                  AND ${auditField('p', 'name')} = json_extract(c.value, '$.name'))`;
+
+export const CONCEPT_AREA_MIN_FAN_IN_DEFAULT = 50;
+
+const areaOf = (path: string): string => `rtrim(${path}, replace(${path}, '/', ''))`;
+const notTestPath = (path: string): string => `${path} NOT LIKE '%test/%' AND ${path} NOT LIKE '%.test.%'`;
+
+// Directories whose cross-directory, non-test caller fan-in reaches :min_fan_in
+// and that no verified concept has a step in.
+const UNCOVERED_HOT_AREAS = `(SELECT d.repo AS repo, ${areaOf('d.path')} AS area, COUNT(*) AS fan_in
+               FROM wm_edges e
+               JOIN wm_symbols s ON s.id = e.src_id
+               JOIN wm_symbols d ON d.id = e.dst_id
+              WHERE e.kind = 'calls' AND s.repo = d.repo
+                AND ${areaOf('s.path')} <> ${areaOf('d.path')}
+                AND ${notTestPath('s.path')} AND ${notTestPath('d.path')}
+              GROUP BY d.repo, ${areaOf('d.path')}
+             HAVING COUNT(*) >= :min_fan_in) h
+             WHERE NOT EXISTS (SELECT 1 FROM wm_concepts k JOIN wm_concept_steps p ON p.concept_id = k.id
+                                WHERE k.status = 'verified' AND p.repo = h.repo AND ${areaOf('p.path')} = h.area)`;
+
+const UNCONCEPTUALIZED_REPOS = `(SELECT repo, COUNT(*) AS symbols FROM wm_symbols GROUP BY repo HAVING COUNT(*) >= ${CONCEPTS_MIN_SYMBOLS}) s
+             WHERE NOT EXISTS (SELECT 1 FROM wm_concepts k WHERE k.repo = s.repo AND k.status <> 'retired')`;
+
 // The plugin / MCP-server names the scan fixtures in src/test/ register.
 const FIXTURE_INVENTORY_ROW = (alias: string): string =>
   `${alias}.kind IN ('plugin','mcp')
@@ -173,10 +261,15 @@ const V33_RUN_WRITERS_SINCE = {
   min_schema: 33,
 } as const;
 
-/** Columns added in v29–v33 that stay NULL by design; they get no contract. */
+/** Columns (v29–v33, and repo_env's from v58) that stay NULL by design; they get no contract. */
 export const NULLABLE_COLUMNS: readonly NullableColumn[] = [
   { table: 'discussions', column: 'remote_comment_id', reason: 'set only on discussions ingested from a PR/MR comment; NULL for every local discussion' },
   { table: 'agent_runs', column: 'spawn_id', reason: 'set only on swe rows (one per Agent-tool spawn); bro rows have no spawn' },
+  { table: 'repo_env', column: 'confirmed_by', reason: 'stays NULL until the Human confirms the profile' },
+  { table: 'repo_env', column: 'runner_prefix', reason: "NULL when the ecosystem's commands run with no prefix" },
+  { table: 'repo_env', column: 'overrides_json', reason: 'NULL until an env_record call passes overrides' },
+  { table: 'repo_env', column: 'waivers_json', reason: 'NULL until an env_record call passes waivers' },
+  { table: 'repo_env', column: 'declined_json', reason: 'NULL until an env_record call passes declined items' },
 ];
 
 // bro is metered per session (one bro row per session, task_id NULL); the
@@ -204,9 +297,9 @@ const POPULATED_COLUMNS: readonly PopulatedColumn[] = [
     table: 'agent_runs',
     column: 'effort',
     created_column: 'started_at',
-    scope: `agent_type IN ('swe','pr-reviewer') AND usage_source = 'subagent_stop'
+    scope: `agent_type IN ('swe','code-reviewer') AND usage_source = 'subagent_stop'
                AND ${ts('started_at')} >= (SELECT MIN(${ts('started_at')}) FROM agent_runs WHERE effort IS NOT NULL)`,
-    scope_label: 'SubagentStop-metered swe/pr-reviewer rows since the first run carrying an effort',
+    scope_label: 'SubagentStop-metered swe/code-reviewer rows since the first run carrying an effort',
     floor: 0.05,
     min_schema: 37,
   },
@@ -264,15 +357,15 @@ export function buildDataContracts(documentedEventTypes: readonly string[]): rea
       id: 'swe_runs_metered',
       severity: 'error',
       min_schema: 30,
-      description: 'swe/pr-reviewer agent_runs completed in the last 7 days and not marked unmeasured carry tokens',
+      description: 'swe/code-reviewer agent_runs completed in the last 7 days and not marked unmeasured carry tokens',
       sql: `SELECT COUNT(*) FROM agent_runs
-             WHERE agent_type IN ('swe','pr-reviewer') AND completed_at IS NOT NULL AND ${ts('completed_at')} >= ${daysAgo(7)}
+             WHERE agent_type IN ('swe','code-reviewer') AND completed_at IS NOT NULL AND ${ts('completed_at')} >= ${daysAgo(7)}
                AND (usage_source IS NULL OR usage_source <> 'unmeasured')
                AND COALESCE(tokens_in, 0) = 0 AND COALESCE(tokens_out, 0) = 0
                AND COALESCE(cache_read_tokens, 0) = 0 AND COALESCE(cache_creation_tokens, 0) = 0`,
       expect: { op: '=', value: 0 },
       sample_sql: `SELECT id, task_id, agent_type, usage_source, completed_at FROM agent_runs
-             WHERE agent_type IN ('swe','pr-reviewer') AND completed_at IS NOT NULL AND ${ts('completed_at')} >= ${daysAgo(7)}
+             WHERE agent_type IN ('swe','code-reviewer') AND completed_at IS NOT NULL AND ${ts('completed_at')} >= ${daysAgo(7)}
                AND (usage_source IS NULL OR usage_source <> 'unmeasured')
                AND COALESCE(tokens_in, 0) = 0 AND COALESCE(tokens_out, 0) = 0
                AND COALESCE(cache_read_tokens, 0) = 0 AND COALESCE(cache_creation_tokens, 0) = 0
@@ -295,20 +388,26 @@ export function buildDataContracts(documentedEventTypes: readonly string[]): rea
     {
       id: 'closed_tasks_reviewed',
       severity: 'error',
-      description: 'tasks closed in the last 30 days and more than TMB_REVIEW_GRACE_HOURS (default 24) ago have a passing pr-reviewer verdict, a bro-written review_gate_waived row, or a review_gate_bypassed row from bro or hook:close-issue-on-merge (bro_atomic_close closes before pr-reviewer runs; tasks has no closed_at, so the close time is updated_at)',
+      min_schema: 66,
+      description: 'tasks closed in the last 30 days and more than TMB_REVIEW_GRACE_HOURS (default 24) ago have a passing code-reviewer verdict, a bro-written review_gate_waived row, or a review_gate_bypassed row from bro or hook:close-issue-on-merge (bro_atomic_close closes only after a pass, so an unreviewed close came another way: task_recover, task_update_status or a task closed before the review-first order; tasks has no closed_at, so the close time is updated_at). Tasks closed under workflow_mode agile are counted by agile_review_queued instead, and tasks closed under exempt owe no review',
       sql: `SELECT COUNT(*) FROM tasks t
-             WHERE t.status = 'closed' AND ${ts('t.updated_at')} >= ${daysAgo(30)}
-               AND ${ts('t.updated_at')} < strftime('%Y-%m-%dT%H:%M:%fZ','now', '-' || :grace_hours || ' hours')
-               AND NOT EXISTS (SELECT 1 FROM validation_attempts v WHERE v.task_id = t.id AND v.verdict = 'pass')
-               AND NOT EXISTS (SELECT 1 FROM audit a WHERE ${reviewSkipAuthoredSql('a')}
-                                AND ${auditTaskId('a')} = t.id)`,
+             WHERE ${UNREVIEWED_CLOSED_TASK('t')} AND ${storedReviewOwedSql('t')}`,
       expect: { op: '=', value: 0 },
       sample_sql: `SELECT t.id, t.issue_id, t.branch_id, t.updated_at FROM tasks t
-             WHERE t.status = 'closed' AND ${ts('t.updated_at')} >= ${daysAgo(30)}
-               AND ${ts('t.updated_at')} < strftime('%Y-%m-%dT%H:%M:%fZ','now', '-' || :grace_hours || ' hours')
-               AND NOT EXISTS (SELECT 1 FROM validation_attempts v WHERE v.task_id = t.id AND v.verdict = 'pass')
-               AND NOT EXISTS (SELECT 1 FROM audit a WHERE ${reviewSkipAuthoredSql('a')}
-                                AND ${auditTaskId('a')} = t.id)
+             WHERE ${UNREVIEWED_CLOSED_TASK('t')} AND ${storedReviewOwedSql('t')}
+             ORDER BY t.id DESC LIMIT 5`,
+      params: [{ name: 'grace_hours', env: 'TMB_REVIEW_GRACE_HOURS', default: REVIEW_GRACE_HOURS_DEFAULT }],
+    },
+    {
+      id: 'agile_review_queued',
+      severity: 'warn',
+      min_schema: 66,
+      description: 'tasks closed under workflow_mode agile in the last 30 days and more than TMB_REVIEW_GRACE_HOURS (default 24) ago with no passing code-reviewer verdict, bro-written review_gate_waived row, or review_gate_bypassed row from bro or hook:close-issue-on-merge, and neither batch-reviewed (a passing code-reviewer review_batch_recorded row naming the task at its current commit) nor waived (a bro review_waived row naming it at its current commit); the observed value is the size of the queued-review backlog',
+      sql: `SELECT COUNT(*) FROM tasks t
+             WHERE ${UNREVIEWED_CLOSED_TASK('t')} AND ${storedAgileSql('t')}`,
+      expect: { op: '=', value: 0 },
+      sample_sql: `SELECT t.id, t.issue_id, t.branch_id, t.updated_at FROM tasks t
+             WHERE ${UNREVIEWED_CLOSED_TASK('t')} AND ${storedAgileSql('t')}
              ORDER BY t.id DESC LIMIT 5`,
       params: [{ name: 'grace_hours', env: 'TMB_REVIEW_GRACE_HOURS', default: REVIEW_GRACE_HOURS_DEFAULT }],
     },
@@ -359,7 +458,7 @@ export function buildDataContracts(documentedEventTypes: readonly string[]): rea
     {
       id: 'no_unconsumed_reviewer_observations',
       severity: 'warn',
-      description: 'no reviewer_identity_observed row older than 1 hour is still unconsumed and unsuperseded (a pr-reviewer validation_record call that never recorded a verdict)',
+      description: 'no reviewer_identity_observed row older than 1 hour is still unconsumed and unsuperseded (a code-reviewer validation_record call that never recorded a verdict)',
       sql: `SELECT COUNT(*) FROM audit o
              WHERE ${UNCONSUMED_STALE_OBSERVATION('o')}`,
       expect: { op: '=', value: 0 },
@@ -386,7 +485,7 @@ export function buildDataContracts(documentedEventTypes: readonly string[]): rea
       severity: 'warn',
       min_schema: 36,
       description: 'tasks closed in the last 7 days, and not before the first recorded verification run, with a commit_sha, a non-empty verification[] and no verification_gate_waived row have a verification_runs row for that commit (the close gate records one per run); skipped while no run is recorded',
-      skip_when: { sql: 'SELECT COUNT(*) = 0 FROM verification_runs', reason: 'no_v36_timestamp' },
+      skip_when: { sql: 'SELECT COUNT(*) = 0 FROM verification_runs', reason: 'no_verification_runs_recorded' },
       sql: `SELECT COUNT(*) FROM tasks t
              WHERE ${VERIFIED_CLOSE_SCOPE}
                AND NOT EXISTS (SELECT 1 FROM verification_runs r WHERE ${runMatchesTaskCommit('r', 't')})`,
@@ -409,9 +508,21 @@ export function buildDataContracts(documentedEventTypes: readonly string[]): rea
              ORDER BY id DESC LIMIT 5`,
     },
     {
+      id: 'review_findings_resolved_at_matches_status',
+      severity: 'warn',
+      min_schema: 47,
+      description: 'every fixed review_findings row has resolved_at and no open one does (the verification gate sets both when an open finding\'s probe passes)',
+      sql: `SELECT COUNT(*) FROM review_findings
+             WHERE (status = 'fixed' AND resolved_at IS NULL) OR (status = 'open' AND resolved_at IS NOT NULL)`,
+      expect: { op: '=', value: 0 },
+      sample_sql: `SELECT id, task_id, attempt_n, status, resolved_at FROM review_findings
+             WHERE (status = 'fixed' AND resolved_at IS NULL) OR (status = 'open' AND resolved_at IS NOT NULL)
+             ORDER BY created_at DESC LIMIT 5`,
+    },
+    {
       id: 'no_fixture_rows_in_inventory',
       severity: 'warn',
-      description: 'no plugin or MCP-server cheatcodes row carries a scan test-fixture name (alpha, beta, alpha-server, fixture-*, test-plugin*, or a <name>@tmb-test-market ref): such a row means a test\'s scan.sh run reached this DB; report only — agents never delete these rows, the Human decides',
+      description: 'no plugin or MCP-server cheatcodes row carries a scan test-fixture name (alpha, beta, alpha-server, fixture-*, test-plugin*, or a <name>@tmb-test-market ref): such a row means a test\'s scan reached this DB; report only — agents never delete these rows, the Human decides',
       sql: `SELECT COUNT(*) FROM cheatcodes c
              WHERE ${FIXTURE_INVENTORY_ROW('c')}`,
       expect: { op: '=', value: 0 },
@@ -431,10 +542,81 @@ export function buildDataContracts(documentedEventTypes: readonly string[]): rea
              WHERE i.status = 'closed' AND t.status IN (${LIVE_TASK_STATUSES}) ORDER BY i.id DESC, t.id LIMIT 5`,
     },
     {
+      id: 'issues_open_after_remote_close',
+      severity: 'warn',
+      description: 'no open issue carries an issue_remote_closed_local_open audit row (issue_reconcile_remote found its GitHub/GitLab twin closed but left it open for live tasks): once those tasks close, rerun issue_reconcile_remote to close it',
+      sql: `SELECT COUNT(DISTINCT i.id) FROM issues i JOIN audit a ON a.issue_id = i.id
+             WHERE i.status = 'open' AND a.event_type = 'issue_remote_closed_local_open'`,
+      expect: { op: '=', value: 0 },
+      sample_sql: `SELECT i.id AS issue_id, ${auditField('a', 'remote_iid')} AS remote_iid, ${auditField('a', 'blocking_task_ids')} AS blocking_task_ids
+             FROM issues i JOIN audit a ON a.issue_id = i.id
+             WHERE i.status = 'open' AND a.event_type = 'issue_remote_closed_local_open'
+               AND a.id = (SELECT MAX(b.id) FROM audit b WHERE b.issue_id = i.id AND b.event_type = 'issue_remote_closed_local_open')
+             ORDER BY i.id DESC LIMIT 5`,
+    },
+    {
+      id: 'concepts_trusted',
+      severity: 'warn',
+      min_schema: CONCEPTS_SCHEMA,
+      description: 'no L2 concept is suspect or broken (a scan found an anchored step changed or gone, or a claim failing): re-verify it with world_model_concept_upsert or retire it',
+      sql: `SELECT COUNT(*) FROM wm_concepts WHERE status IN ('suspect','broken')`,
+      expect: { op: '=', value: 0 },
+      sample_sql: `SELECT id, repo, name, status, status_reason FROM wm_concepts WHERE status IN ('suspect','broken') ORDER BY id DESC LIMIT 5`,
+    },
+    {
+      id: 'concepts_cover_hot_areas',
+      severity: 'warn',
+      min_schema: CONCEPTS_SCHEMA,
+      description: `no directory reached by TMB_CONCEPT_AREA_MIN_FAN_IN (default ${CONCEPT_AREA_MIN_FAN_IN_DEFAULT}) or more calls from other directories of its repo (test code excluded on both ends) lacks a step of a verified L2 concept: write a concept for the area with world_model_concept_upsert, or raise TMB_CONCEPT_AREA_MIN_FAN_IN`,
+      sql: `SELECT COUNT(*) FROM ${UNCOVERED_HOT_AREAS}`,
+      expect: { op: '=', value: 0 },
+      sample_sql: `SELECT h.repo, h.area, h.fan_in FROM ${UNCOVERED_HOT_AREAS} ORDER BY h.fan_in DESC, h.repo, h.area LIMIT 5`,
+      params: [{ name: 'min_fan_in', env: 'TMB_CONCEPT_AREA_MIN_FAN_IN', default: CONCEPT_AREA_MIN_FAN_IN_DEFAULT }],
+    },
+    {
+      id: 'concept_proposals_not_stale',
+      severity: 'warn',
+      min_schema: COMPLETION_REPORT_SCHEMA,
+      description: `no concept a closed, reviewed task proposed in its completion report (report.concepts) is still pending — no concept_proposal_applied or concept_proposal_rejected row for its task and name — ${PENDING_PROPOSAL_DAYS} days after the close (tasks has no closed_at, so the close time is updated_at): scan_run applies a proposal once its anchors are in the scanned checkout's index`,
+      sql: `SELECT COUNT(*) FROM ${PENDING_PROPOSALS}`,
+      expect: { op: '=', value: 0 },
+      sample_sql: `SELECT t.id AS task_id, json_extract(c.value, '$.name') AS name, t.updated_at FROM ${PENDING_PROPOSALS} ORDER BY t.id DESC LIMIT 5`,
+    },
+    {
+      id: 'concept_proposals_not_rejected',
+      severity: 'warn',
+      description: 'no concept_proposal_rejected row from the last 30 days (a reviewed task\'s concept proposal still failed to upsert 14 days after its close; content_json.error names why)',
+      sql: `SELECT COUNT(*) FROM audit a WHERE a.event_type = 'concept_proposal_rejected' AND ${ts('a.created_at')} >= ${daysAgo(30)}`,
+      expect: { op: '=', value: 0 },
+      sample_sql: `SELECT a.id, a.issue_id, a.created_at, a.content_json FROM audit a
+             WHERE a.event_type = 'concept_proposal_rejected' AND ${ts('a.created_at')} >= ${daysAgo(30)}
+             ORDER BY a.id DESC LIMIT 5`,
+    },
+    {
+      id: 'concepts_cover_indexed_repos',
+      severity: 'warn',
+      min_schema: CONCEPTS_SCHEMA,
+      description: `no repo with ${CONCEPTS_MIN_SYMBOLS} or more wm_symbols rows has no live (non-retired) wm_concepts row: the L1 index is there but nobody has written its L2 concepts`,
+      sql: `SELECT COUNT(*) FROM ${UNCONCEPTUALIZED_REPOS}`,
+      expect: { op: '=', value: 0 },
+      sample_sql: `SELECT s.repo, s.symbols FROM ${UNCONCEPTUALIZED_REPOS} ORDER BY s.symbols DESC LIMIT 5`,
+    },
+    {
+      id: 'wm_files_symbols_indexed',
+      severity: 'warn',
+      min_schema: SYMBOLS_SCHEMA,
+      description: `every in-symbol-scope wm_files row is indexed at this extractor version (symbols_md5 = content_md5:${EXTRACTOR_VERSION}). A row stamped '${FAILED_SUFFIX}' threw on read or extraction and stays out of the symbol index until its content changes (indexRepoSymbols' failed_paths names the error); an unstamped or stale row was skipped because its repo's symbol pass threw (scan_run's symbols.error) — rerun scan_run`,
+      sql: `SELECT COUNT(*) FROM ${UNINDEXED_FILES}`,
+      expect: { op: '=', value: 0 },
+      sample_sql: `SELECT repo, path,
+             CASE WHEN symbols_md5 GLOB '*${FAILED_SUFFIX}' THEN 'failed' WHEN symbols_md5 IS NULL THEN 'unstamped' ELSE 'stale' END AS state,
+             updated_at FROM ${UNINDEXED_FILES} ORDER BY updated_at DESC, repo, path LIMIT ${UNINDEXED_SAMPLE_CAP}`,
+    },
+    {
       source: 'files',
       id: 'single_tmb_plugin_enabled',
       severity: 'error',
-      description: 'at most one enabled copy of this plugin applies to CLAUDE_PROJECT_DIR (installed_plugins.json + enabledPlugins in the project settings.local.json / settings.json and the user settings.json, read-only); Claude Code registers the hooks of only one copy per manifest name, so a second copy silently drops TMB\'s gates — run /plugin and disable the extra copy. Skipped when CLAUDE_PROJECT_DIR is unset or installed_plugins.json is unreadable',
+      description: 'at most one enabled copy of this plugin applies to CLAUDE_PROJECT_DIR (installed_plugins.json + enabledPlugins in the project settings.local.json / settings.json and the user settings.json, read-only); Claude Code registers the hooks of only one copy per manifest name, so a second copy silently drops TMB\'s gates — from the project root, run `claude plugin disable <plugin>@<marketplace> --scope <scope>` for the extra copy, then fully quit and relaunch Claude Code. Skipped when CLAUDE_PROJECT_DIR is unset or installed_plugins.json is unreadable', // cli-config-scope: printed
       expect: { op: '<=', value: 1 },
       check: singleTmbPluginEnabled,
     },
@@ -445,6 +627,14 @@ export function buildDataContracts(documentedEventTypes: readonly string[]): rea
       description: `no other live trajectory DB sits on the walk from CLAUDE_PROJECT_DIR up to the project root, or below the project root within ${STRAY_DB_MAX_DEPTH} levels; a nested DB splits the project's issues and tasks — each sample names the DB path with its issue and task counts, and /onboard offers to remove an empty one. A DB marked standalone is its own project and is not counted. Skipped when the checked DB is not a <project>/.claude/<plugin>/trajectory.db file`,
       expect: { op: '=', value: 0 },
       check: noOtherTrajectoryDbs,
+    },
+    {
+      source: 'files',
+      id: 'scratch_no_prose',
+      severity: 'warn',
+      description: 'no prose file (.md, .markdown, .txt, .rst) sits under the scratch folder beside the checked DB, at any depth: plans, decisions, specs and drafts live in the trajectory DB, so move each sampled file there with issue_update_description, discussion_append or task_update_spec, then delete it. Skipped when the checked DB has no file behind it',
+      expect: { op: '=', value: 0 },
+      check: scratchNoProse,
     },
   ];
 }

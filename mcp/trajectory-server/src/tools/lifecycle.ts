@@ -1,6 +1,10 @@
 import type { TrajectoryDB } from '../db.js';
 import { insertAudit } from './audit.js';
 import { closeOpenRunsForTask } from './agent-runs.js';
+import { dropTaskOverlay } from '../world-model/overlay.js';
+import { batchReviewedSql, GATE_SKIP_RECORDED_SQL, HAS_PASS_SQL, waivedSql } from '../review-sql.js';
+import { storedExemptSql } from '../stored-mode.js';
+import { sqlText, taskStatusUpdate } from '../task-status.js';
 
 // Task statuses that still hold work open on an issue.
 export const LIVE_TASK_STATUSES = ['pending', 'running', 'needs_validation', 'completed'] as const;
@@ -8,38 +12,6 @@ export const LIVE_TASK_STATUSES = ['pending', 'running', 'needs_validation', 'co
 const LIVE_IN = LIVE_TASK_STATUSES.map((s) => `'${s}'`).join(', ');
 
 export const WAIVE_REVIEW_REASON_MIN = 10;
-
-// A task has a passing review when a validation_attempts row with
-// verdict='pass' was recorded at or after the review anchor of its current
-// commit: the earliest bro_verification_pass audit row naming this task and
-// this commit_sha (bro's first verification of that exact commit). No such
-// row = no anchor = no pass; completed_at is not an anchor because no audit
-// row records which sha a completion carried. validation_attempts carries no
-// commit_sha, so time is the only link. close-issue-on-merge.sh
-// (_CIM_HAS_PASS) and cleanup-worktree-on-task-close.sh (_CWC_HAS_PASS) hold
-// byte-identical copies; a unit test pins them equal.
-export const HAS_PASS_SQL = `EXISTS (SELECT 1 FROM validation_attempts va
-  WHERE va.task_id = t.id AND va.verdict = 'pass' AND va.created_at >= (
-    SELECT MIN(a.created_at) FROM audit a
-      WHERE a.event_type = 'bro_verification_pass' AND json_valid(a.content_json)
-        AND json_extract(a.content_json, '$.task_id') = t.id
-        AND json_extract(a.content_json, '$.commit_sha') = t.commit_sha))`;
-
-// A recorded bypass or waiver for the task's current commit means the
-// trajectory already says the review gate was skipped. Only bro authors a
-// waiver; a bypass is bro's (a server close path) or close-issue-on-merge's.
-// Rows from any other author do not count. close-issue-on-merge.sh holds a
-// byte-identical copy (_CIM_SKIP_RECORDED). trajectory_doctor's
-// closed_tasks_reviewed contract trusts the same authors.
-export const reviewSkipAuthoredSql = (alias: string): string =>
-  `((${alias}.event_type = 'review_gate_waived' AND ${alias}.from_node = 'bro')
-      OR (${alias}.event_type = 'review_gate_bypassed' AND ${alias}.from_node IN ('bro', 'hook:close-issue-on-merge')))`;
-
-export const GATE_SKIP_RECORDED_SQL = `EXISTS (SELECT 1 FROM audit g
-  WHERE ${reviewSkipAuthoredSql('g')}
-    AND json_valid(g.content_json)
-    AND json_extract(g.content_json, '$.task_id') = t.id
-    AND COALESCE(json_extract(g.content_json, '$.commit_sha'), '') = COALESCE(t.commit_sha, ''))`;
 
 export interface LifecycleTask {
   id: number;
@@ -73,13 +45,14 @@ function reviewStateAt(db: TrajectoryDB, taskId: number, commitSha: string | nul
   return { pass: row?.pass === 1, skipRecorded: row?.skip === 1 };
 }
 
-// Closed tasks of an issue with neither a passing review nor a recorded
-// bypass/waiver for their current commit.
+// Closed tasks of an issue with neither a passing review, a batch review, an
+// agile review_waived row nor a recorded bypass/waiver for their current
+// commit. A task closed under exempt owes no review, so it is never listed.
 export function closedTasksWithoutReview(db: TrajectoryDB, issueId: number | string): LifecycleTask[] {
   return db.all<LifecycleTask>(
     `SELECT t.id, t.issue_id, t.branch_id, t.status, t.commit_sha FROM tasks t
-      WHERE t.issue_id = ? AND t.status = 'closed'
-        AND NOT ${HAS_PASS_SQL} AND NOT ${GATE_SKIP_RECORDED_SQL}
+      WHERE t.issue_id = ? AND t.status = 'closed' AND NOT ${storedExemptSql('t')}
+        AND NOT ${HAS_PASS_SQL} AND NOT ${GATE_SKIP_RECORDED_SQL} AND NOT ${batchReviewedSql('t')} AND NOT ${waivedSql('t')}
       ORDER BY t.id`,
     [issueId],
   );
@@ -112,6 +85,32 @@ export function recordReviewBypassIfUnreviewed(
   return true;
 }
 
+// Call inside the transaction that closes a task under workflow_mode 'agile',
+// with task.commit_sha set to the sha the close writes: when the task has no
+// passing review for that commit, one bro review_queued audit row queues it
+// for the grouped review (AGILE_QUEUED_SQL), at most one per (task, commit).
+// Returns whether the task is queued for that commit.
+export function recordReviewQueuedIfUnreviewed(db: TrajectoryDB, task: LifecycleTask, now: string): boolean {
+  if (reviewStateAt(db, task.id, task.commit_sha).pass) return false;
+  const queued = db.get<{ n: number }>(
+    `SELECT COUNT(*) AS n FROM audit q
+      WHERE q.event_type = 'review_queued' AND q.from_node = 'bro' AND json_valid(q.content_json)
+        AND json_extract(q.content_json, '$.task_id') = ? AND json_extract(q.content_json, '$.commit_sha') = ?`,
+    [task.id, task.commit_sha],
+  );
+  if ((queued?.n ?? 0) > 0) return true;
+  insertAudit(db, {
+    issue_id: task.issue_id,
+    branch_id: task.branch_id,
+    from_node: 'bro',
+    event_type: 'review_queued',
+    summary: `Task ${task.id} closed under agile review mode, queued for review`,
+    content_json: JSON.stringify({ task_id: task.id, commit_sha: task.commit_sha }),
+    created_at: now,
+  });
+  return true;
+}
+
 // Escalates every live task of an issue (cascade of issue_close), one
 // task_escalated_by_issue_close audit row each, open runs closed issue_closed.
 export function escalateLiveTasksForIssueClose(
@@ -121,10 +120,12 @@ export function escalateLiveTasksForIssueClose(
   now: string,
 ): void {
   for (const task of tasks) {
-    db.run(
-      `UPDATE tasks SET status = 'escalated', completed_at = NULL, updated_at = ? WHERE id = ?`,
-      [now, task.id],
-    );
+    const escalate = taskStatusUpdate({
+      status: 'escalated',
+      set: { completed_at: null, updated_at: now },
+      where: sqlText('id = ?', task.id),
+    });
+    db.run(escalate.sql, escalate.params);
     insertAudit(db, {
       issue_id: task.issue_id,
       branch_id: task.branch_id,
@@ -135,6 +136,7 @@ export function escalateLiveTasksForIssueClose(
       created_at: now,
     });
     closeOpenRunsForTask(db, task.id, now, 'issue_closed');
+    dropTaskOverlay(db, task.id);
   }
 }
 
@@ -182,7 +184,12 @@ export function sweepStaleTasks(db: TrajectoryDB, now: string): StaleSweepResult
   if (stale.length > 0) {
     db.transaction(() => {
       for (const task of stale) {
-        db.run(`UPDATE tasks SET status = 'failed', completed_at = NULL, updated_at = ? WHERE id = ?`, [now, task.id]);
+        const sweep = taskStatusUpdate({
+          status: 'failed',
+          set: { completed_at: null, updated_at: now },
+          where: sqlText('id = ?', task.id),
+        });
+        db.run(sweep.sql, sweep.params);
         insertAudit(db, {
           issue_id: task.issue_id,
           branch_id: task.branch_id,

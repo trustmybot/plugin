@@ -13,7 +13,9 @@
 // "github-flow → pr_target=main", "gitflow → protected_branches=[main, develop]"
 // rules live here, not in the skill.
 
-import { spawnSync } from 'node:child_process';
+import { findOnPath } from './cheatcode-runtime.js';
+import { runGitAsync } from '../utils/git-run.js';
+import { spawnAsync } from '../utils/spawn-async.js';
 import { existsSync, lstatSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -30,12 +32,30 @@ import {
   type OtherClaudeDb,
 } from '../platform.js';
 import { insertAudit } from './audit.js';
-import { SUBPROCESS_TIMEOUT_MS, AUTH_PROBE_TIMEOUT_MS } from '../utils/timeouts.js';
+import {
+  PREPUSH_HOOK_KEY,
+  PREPUSH_HOOK_SETTINGS,
+  WORKFLOW_MODES,
+  WORKFLOW_MODE_KEY,
+  isPrepushHookSetting,
+  isWorkflowMode,
+  writeConfigValueJson,
+  type PrepushHookSetting,
+  type WorkflowMode,
+} from './config.js';
+import { SUBPROCESS_TIMEOUT_MS } from '../utils/timeouts.js';
 import { liveCliBlockReason } from '../utils/live-cli-guard.js';
 import { classifyUrl } from '../utils/classify-url.js';
 import type { Provider } from '../utils/classify-url.js';
-import { repoRowPath, resolveSoleRepoPath } from '../utils/repo-paths.js';
-import { remotesView, repoRemotes, upsertRepoRemotes, type RemoteProvider } from '../repos/remotes.js';
+import { repoRowPath, resolveSoleRepo, resolveSoleRepoPath } from '../utils/repo-paths.js';
+import {
+  remotesView,
+  repoRemotes,
+  setRemoteSync,
+  upsertRepoRemotes,
+  type RemoteProvider,
+  type SyncProvider,
+} from '../repos/remotes.js';
 import type { Tool, CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { TrajectoryDB } from '../db.js';
 import { requireRoles } from '../middleware/agent-scope.js';
@@ -51,6 +71,24 @@ import {
   type SandboxRecord,
 } from './onboard-sandbox.js';
 import { scanWorkspace, type Recommendation, type WorkspaceScan } from './onboard-scan.js';
+import {
+  NO_ENV_PROFILE_NOTE,
+  proposeVerificationDefaults,
+  readVerificationDefaults,
+  VERIFICATION_DEFAULTS_FILE,
+  verificationDefaultsBaseRef,
+  verificationDefaultsMissing,
+  writeVerificationDefaults,
+  type VerificationDefaultCandidate,
+} from './verification-defaults.js';
+import {
+  hasPathClasses,
+  PATH_CLASSES_FILE,
+  proposePathClassesAt,
+  readPathClasses,
+  writePathClasses,
+  type PathClasses,
+} from '../path-classes.js';
 
 // Resolve the installed plugin's source root: prefer CLAUDE_PLUGIN_ROOT (must
 // have .claude-plugin/plugin.json), else walk up from this module until that
@@ -97,22 +135,32 @@ interface DetectedRemote {
   url: string;
 }
 
-function probeGit(cwd: string): {
+const GIT_PROBE_TIMEOUT_MS = 3000;
+
+// The Human confirming a repo's policy through /onboard gives it the
+// project's mode, so an exempt repo is cleared to NULL; truest and agile
+// stay (GH 3279).
+const WRITE_REPO_POLICY_SQL =
+  `UPDATE repos SET target_branch = ?, branching_model = ?, protected_branches = ?,
+     mode = CASE WHEN mode = 'exempt' THEN NULL ELSE mode END
+   WHERE name = ?`;
+
+async function probeGit(cwd: string): Promise<{
   in_git: boolean;
   detected_remotes: DetectedRemote[];
   origin_kind: Provider | null;
-} {
-  const opts = { encoding: 'utf8' as const, timeout: 3000, cwd };
+}> {
+  const opts = { timeout: GIT_PROBE_TIMEOUT_MS };
 
-  const inGitR = spawnSync('git', ['rev-parse', '--show-toplevel'], opts);
+  const inGitR = await runGitAsync(cwd, ['rev-parse', '--show-toplevel'], opts);
   const in_git = inGitR.status === 0;
   if (!in_git) return { in_git: false, detected_remotes: [], origin_kind: null };
 
-  const remotesR = spawnSync('git', ['remote', '-v'], opts);
+  const remotesR = await runGitAsync(cwd, ['remote', '-v'], opts);
   const detected_remotes: DetectedRemote[] = [];
   if (remotesR.status === 0) {
     const seen = new Set<string>();
-    const lines = (remotesR.stdout ?? '').split('\n');
+    const lines = remotesR.stdout.split('\n');
     for (const line of lines) {
       const m = line.match(/^(\S+)\s+(\S+)\s+\(fetch\)/);
       if (!m) continue;
@@ -134,43 +182,40 @@ function probeGit(cwd: string): {
 // Whether a branch ref exists in the repo at `cwd`. Mirrors the hooks'
 // rev-parse --verify probe (resolve-repo.sh): a missing ref means that repo
 // cannot run a model whose long-lived target is that branch.
-function branchExists(cwd: string, branch: string): boolean {
-  const r = spawnSync('git', ['-C', cwd, 'rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], {
-    encoding: 'utf8',
-    timeout: 3000,
-  });
+async function branchExists(cwd: string, branch: string): Promise<boolean> {
+  const r = await runGitAsync(cwd, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], { timeout: GIT_PROBE_TIMEOUT_MS });
   return r.status === 0;
 }
 
 // The repo's real default branch — same resolution order as the hooks'
 // tmb_repo_default_branch (resolve-repo.sh): origin/HEAD's target → first of
 // main/master/dev that exists → the checked-out HEAD → 'main'.
-function repoDefaultBranch(cwd: string): string {
-  const opts = { encoding: 'utf8' as const, timeout: 3000 };
-  const head = spawnSync('git', ['-C', cwd, 'symbolic-ref', '--short', 'refs/remotes/origin/HEAD'], opts);
+async function repoDefaultBranch(cwd: string): Promise<string> {
+  const opts = { timeout: GIT_PROBE_TIMEOUT_MS };
+  const head = await runGitAsync(cwd, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'], opts);
   if (head.status === 0) {
-    const b = (head.stdout ?? '').trim().replace(/^origin\//, '');
+    const b = head.stdout.trim().replace(/^origin\//, '');
     if (b) return b;
   }
   for (const cand of ['main', 'master', 'dev']) {
-    const r = spawnSync('git', ['-C', cwd, 'show-ref', '--verify', '--quiet', `refs/heads/${cand}`], opts);
+    const r = await runGitAsync(cwd, ['show-ref', '--verify', '--quiet', `refs/heads/${cand}`], opts);
     if (r.status === 0) return cand;
   }
-  const cur = spawnSync('git', ['-C', cwd, 'symbolic-ref', '--short', 'HEAD'], opts);
+  const cur = await runGitAsync(cwd, ['symbolic-ref', '--short', 'HEAD'], opts);
   if (cur.status === 0) {
-    const b = (cur.stdout ?? '').trim();
+    const b = cur.stdout.trim();
     if (b) return b;
   }
   return 'main';
 }
 
-function probeCli(cmd: string): { installed: boolean; authed: boolean } {
-  const which = spawnSync('command', ['-v', cmd], { encoding: 'utf8', timeout: AUTH_PROBE_TIMEOUT_MS, shell: true });
-  const installed = which.status === 0 && (which.stdout ?? '').trim().length > 0;
+// `command -v <cmd>` as a PATH lookup, with no shell spawn; an empty PATH entry means `dir`.
+async function probeCli(cmd: string, dir: string): Promise<{ installed: boolean; authed: boolean }> {
+  const installed = findOnPath(cmd, { projectRoot: dir }) !== null;
   if (!installed) return { installed: false, authed: false };
 
   if (liveCliBlockReason()) return { installed: true, authed: false };
-  const authR = spawnSync(cmd, ['auth', 'status'], { encoding: 'utf8', timeout: SUBPROCESS_TIMEOUT_MS });
+  const authR = await spawnAsync(cmd, ['auth', 'status'], { encoding: 'utf8', timeout: SUBPROCESS_TIMEOUT_MS });
   return { installed: true, authed: authR.status === 0 };
 }
 
@@ -190,48 +235,73 @@ function readConfig(db: TrajectoryDB, key: string): unknown {
 }
 
 function writeConfig(db: TrajectoryDB, key: string, value: unknown): void {
-  db.run(
-    `INSERT INTO plugin_config (key, value_json)
-     VALUES (?, ?)
-     ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json`,
-    [key, JSON.stringify(value)],
-  );
+  writeConfigValueJson(db, key, JSON.stringify(value), 'bro');
 }
 
-// Read the four repo-scoped policy keys from the repos table and its
-// repo_remotes rows — the sole source of truth (#980). The first row is the
-// representative sample the `applied` payload and the workspace PR-target Keep
-// option read; rows may differ after per-repo applies.
-// Returns null for each field on an empty repos table or a NULL column.
+type RemoteView = ReturnType<typeof remotesView>;
+
+interface RepoPolicy {
+  repo: string;
+  branching_model: string | null;
+  pr_target: string | null;
+  protected_branches: unknown;
+  remotes: RemoteView;
+}
+
+function parseJsonColumn(s: string | null): unknown {
+  if (!s) return null;
+  try {
+    return JSON.parse(s);
+  } catch {
+    return null;
+  }
+}
+
+// Each repos row's four repo-scoped policy keys, from its columns and its
+// repo_remotes rows — the sole source of truth (#980), in name order.
+function readRepoPolicies(db: TrajectoryDB): RepoPolicy[] {
+  return db
+    .all<{
+      name: string;
+      target_branch: string | null;
+      branching_model: string | null;
+      protected_branches: string | null;
+    }>(`SELECT name, target_branch, branching_model, protected_branches FROM repos ORDER BY name`)
+    .map((row) => ({
+      repo: row.name,
+      branching_model: row.branching_model,
+      pr_target: row.target_branch,
+      protected_branches: parseJsonColumn(row.protected_branches),
+      remotes: remotesView(repoRemotes(db, row.name)),
+    }));
+}
+
+// The first repos row: the representative sample the workspace Keep options
+// read. Null fields on an empty repos table or a NULL column.
 function readRepoPolicy(db: TrajectoryDB): {
   branching_model: string | null;
   pr_target: string | null;
   protected_branches: unknown;
-  remote_list: Array<{ name: string; provider: string; url: string }> | null;
+  remote_list: RemoteView | null;
 } {
-  const row = db.get<{
-    name: string;
-    target_branch: string | null;
-    branching_model: string | null;
-    protected_branches: string | null;
-  }>(
-    `SELECT name, target_branch, branching_model, protected_branches
-       FROM repos ORDER BY name LIMIT 1`,
-  );
-  const parseJson = (s: string | null): unknown => {
-    if (!s) return null;
-    try {
-      return JSON.parse(s);
-    } catch {
-      return null;
-    }
-  };
+  const first = readRepoPolicies(db)[0];
   return {
-    branching_model: row?.branching_model ?? null,
-    pr_target: row?.target_branch ?? null,
-    protected_branches: parseJson(row?.protected_branches ?? null),
-    remote_list: row ? remotesView(repoRemotes(db, row.name)) : null,
+    branching_model: first?.branching_model ?? null,
+    pr_target: first?.pr_target ?? null,
+    protected_branches: first?.protected_branches ?? null,
+    remote_list: first?.remotes ?? null,
   };
+}
+
+// The workspace policy as onboard_state_get and the workspace onboard_apply
+// report it: a lone repo's keys at the top level, or one `repos[]` entry per
+// repo when there are several, so no repo stands in for the rest (GH 1589).
+function workspacePolicyView(
+  policies: RepoPolicy[],
+  single: Omit<RepoPolicy, 'repo' | 'remotes'> & { remotes: RemoteView | null },
+): Record<string, unknown> {
+  if (policies.length >= 2) return { repos: policies };
+  return single;
 }
 
 interface RepoPolicyRow {
@@ -565,10 +635,106 @@ function sandboxQuestion(
   };
   return {
     question:
-      "Turn on Claude Code's Bash sandbox? Writes .claude/settings.local.json in this project: sandbox.enabled, sandbox.filesystem.allowWrite, sandbox.network.allowedDomains, sandbox.enableWeakerNetworkIsolation (macOS only), env.npm_config_cache and env.BUN_INSTALL_CACHE_DIR. When TMB creates that file in a git work tree, it also adds it to .gitignore.",
+      "Turn on Claude Code's Bash sandbox? Writes .claude/settings.local.json in this project: sandbox.enabled, sandbox.filesystem.allowWrite, sandbox.network.allowedDomains, sandbox.network.allowLocalBinding, sandbox.enableWeakerNetworkIsolation (macOS only), env.npm_config_cache and env.BUN_INSTALL_CACHE_DIR. When TMB creates that file in a git work tree, it also adds it to .gitignore.",
     header: 'Sandbox',
     multiSelect: false,
     ...assemble(keep, [no, yes], advice, 'no'),
+  };
+}
+
+function bugReportQuestion(current: string | null, isReonboard: boolean): BuiltQuestion {
+  return {
+    question:
+      'When TMB itself breaks, bro can draft a bug report for github.com/trustmybot/plugin. You see each report in full and it is filed only if you say yes, from your GitHub account. Reports are public. Bro strips paths, tokens and your code from the draft.',
+    header: 'Bug reports',
+    multiSelect: false,
+    ...assemble(keepOption(current, isReonboard), BUG_REPORT_OPTIONS, NO_ADVICE, 'no'),
+  };
+}
+
+const REVIEW_MODE_ADVICE: Advice = {
+  evidence: [],
+  reason: 'Truest is the default: nothing reaches your working branch unreviewed.',
+  wire: 'truest',
+};
+
+// Only /onboard stores the mode, so a stored one always gets a Keep option.
+function reviewModeQuestion(current: WorkflowMode | null): BuiltQuestion {
+  return {
+    question:
+      'How should code changes be reviewed? Truest reviews every task before it is pushed. Agile, for trying out a feature, closes tasks without that review and reviews the work as a whole before it merges.',
+    header: 'Review mode',
+    multiSelect: false,
+    ...assemble(keepOption(current, true), REVIEW_MODE_OPTIONS, REVIEW_MODE_ADVICE, 'truest'),
+  };
+}
+
+const PREPUSH_HOOK_ADVICE: Advice = {
+  evidence: [],
+  reason: 'On is the default: the hook only observes and never blocks a push.',
+  wire: 'on',
+};
+
+// Only /onboard stores the setting, so a stored one always gets a Keep option.
+function prepushHookQuestion(current: PrepushHookSetting | null): BuiltQuestion {
+  return {
+    question:
+      'TMB installs a git pre-push hook in each repo. It records every agent push and never blocks one. Keep it on?',
+    header: 'Pre-push hook',
+    multiSelect: false,
+    ...assemble(keepOption(current, true), PREPUSH_HOOK_OPTIONS, PREPUSH_HOOK_ADVICE, 'on'),
+  };
+}
+
+// AskUserQuestion takes 2-4 options per question and at most 4 questions.
+const AUQ_MAX_OPTIONS = 4;
+const AUQ_MAX_QUESTIONS = 4;
+const NO_DEFAULTS_WIRE = '__none__';
+
+// The candidates as multiSelect questions, spread evenly so none holds a lone
+// option; a single candidate gets a None option beside it.
+function verificationDefaultsQuestions(repo: string, ref: string, candidates: VerificationDefaultCandidate[]): BuiltQuestion[] {
+  const shown = candidates.slice(0, AUQ_MAX_OPTIONS * AUQ_MAX_QUESTIONS);
+  const count = Math.ceil(shown.length / AUQ_MAX_OPTIONS);
+  const groups = Array.from({ length: count }, (_, i) =>
+    shown.slice(Math.round((i * shown.length) / count), Math.round(((i + 1) * shown.length) / count)),
+  );
+  return groups.map((group, i) => {
+    const options: QuestionOption[] = group.map((c) => ({ label: c.command, description: `${c.category}, from ${c.source}`, wire: c.command }));
+    if (options.length === 1) options.push({ label: 'None', description: 'Write no defaults file.', wire: NO_DEFAULTS_WIRE });
+    return {
+      question: `Which commands should every ${repo} task run before it closes? They go into ${VERIFICATION_DEFAULTS_FILE}.`,
+      header: count > 1 ? `Checks ${i + 1}/${count}` : 'Checks',
+      multiSelect: true,
+      ...assemble(null, options, NO_ADVICE, null),
+      evidence: [`${repo} has no ${VERIFICATION_DEFAULTS_FILE} on ${ref}; these commands come from its recorded env profile.`],
+    };
+  });
+}
+
+const PATH_CLASSES_OPTIONS: QuestionOption[] = [
+  { label: 'Use the detected classes', description: 'Bro edits docs and prompts directly; code still goes through review.', wire: 'proposed' },
+  { label: 'Keep everything as code', description: 'Every change goes through swe and code review.', wire: 'code' },
+];
+
+function classesEvidence(classes: PathClasses): string[] {
+  return [
+    ...(classes.docs ? [`docs: ${classes.docs.paths.join(', ')}`] : []),
+    ...(classes.prompts ? [`prompts: ${classes.prompts.paths.join(', ')}`] : []),
+  ];
+}
+
+function pathClassesQuestion(repo: string, ref: string, proposal: PathClasses, onRef: boolean): BuiltQuestion {
+  const advice: Advice = { evidence: [], reason: `Detected from the files on ${ref}.`, wire: 'proposed' };
+  return {
+    question: `Which ${repo} files are docs or prompts rather than code? They go into ${PATH_CLASSES_FILE}.`,
+    header: 'Path classes',
+    multiSelect: false,
+    ...assemble(keepOption(PATH_CLASSES_FILE, onRef), PATH_CLASSES_OPTIONS, advice, null),
+    evidence: [
+      ...(onRef ? [`${repo} already has ${PATH_CLASSES_FILE} on ${ref}.`] : []),
+      ...classesEvidence(proposal),
+    ],
   };
 }
 
@@ -608,6 +774,52 @@ const REMOTE_OPTIONS: QuestionOption[] = [
   { label: 'GitLab (CLI not installed)', description: '', wire: 'gitlab' },
 ];
 
+// The Remote answer as provider IDs: an array (the multiSelect answer) or a
+// legacy single string, each entry a wire value or a label.
+function parseRemoteAnswer(raw: unknown): SyncProvider[] {
+  const entries = Array.isArray(raw)
+    ? raw.filter((s): s is string => typeof s === 'string')
+    : typeof raw === 'string'
+      ? [raw]
+      : [];
+  return entries.map((r) => {
+    const resolved = resolveOption(r, REMOTE_OPTIONS) ?? r;
+    if (resolved !== 'github' && resolved !== 'gitlab') {
+      throw new Error(`remote entries must be 'github' or 'gitlab' (got '${resolved}')`);
+    }
+    return resolved;
+  });
+}
+
+// Record the Remote choice on one repo; a warning for each chosen provider it has no remote for.
+function applyRemoteChoice(db: TrajectoryDB, repo: string, providers: ReadonlyArray<SyncProvider>): string[] {
+  return setRemoteSync(db, repo, providers).map(
+    (p) => `no ${p} remote on repo "${repo}"; issues for it will not sync to ${HOST_NAMES[p]}`,
+  );
+}
+
+// The Checks answers as commands, each once, without the None option.
+function parseVerificationDefaultsAnswer(raw: unknown): string[] {
+  if (!Array.isArray(raw) || raw.some((c) => typeof c !== 'string' || c.trim() === '')) {
+    throw new Error('verification_defaults must be an array of non-empty commands');
+  }
+  const commands = (raw as string[]).map((c) => c.trim()).filter((c) => c !== NO_DEFAULTS_WIRE && c.toLowerCase() !== 'none');
+  return [...new Set(commands)];
+}
+
+type PathClassesAnswer = 'proposed' | 'code' | typeof KEEP_SENTINEL;
+
+function parsePathClassesAnswer(raw: unknown): PathClassesAnswer {
+  const resolved = typeof raw === 'string' ? resolveOption(raw, PATH_CLASSES_OPTIONS) : null;
+  if (resolved !== 'proposed' && resolved !== 'code' && resolved !== KEEP_SENTINEL) {
+    throw new Error(`path_classes must be 'proposed', 'code' or '${KEEP_SENTINEL}' (got ${JSON.stringify(raw)})`);
+  }
+  return resolved;
+}
+
+// Answers that each write one repo's .config/tmb file; with no shape they are applied alone.
+const REPO_FILE_KEYS = ['verification_defaults', 'path_classes'] as const;
+
 const ISSUE_SYNC_OPTIONS: QuestionOption[] = [
   { label: 'Auto — sync to the remote you picked', description: '', wire: 'auto' },
   { label: 'Off — issues stay on this computer', description: '', wire: 'off' },
@@ -617,6 +829,23 @@ const HEADLESS_OPTIONS: QuestionOption[] = [
   { label: 'No', description: '', wire: 'no' },
   { label: 'Yes', description: '', wire: 'yes' },
 ];
+
+const BUG_REPORT_OPTIONS: QuestionOption[] = [
+  { label: 'No', description: 'Bro never offers to file a report.', wire: 'no' },
+  { label: 'Yes', description: 'Bro drafts each report and files it only after you approve.', wire: 'yes' },
+];
+
+const REVIEW_MODE_OPTIONS: QuestionOption[] = [
+  { label: 'Truest', description: 'Every task is reviewed before it is pushed.', wire: 'truest' },
+  { label: 'Agile', description: 'Tasks close unreviewed; the work is reviewed as a whole before it merges.', wire: 'agile' },
+];
+
+const PREPUSH_HOOK_OPTIONS: QuestionOption[] = [
+  { label: 'On', description: 'TMB records what its push check would decide. Cost: none, it never blocks.', wire: 'on' },
+  { label: 'Off', description: 'TMB adds nothing to your pushes. Cost: pushes go unrecorded; each session says so.', wire: 'off' },
+];
+
+const ALONE_APPLY_KEYS = ['headless_enforcement', 'bug_report_consent'] as const;
 
 const SANDBOX_YES_RECOMMENDED = 'Yes (Recommended)';
 
@@ -651,13 +880,13 @@ export function onboardTools(db: TrajectoryDB, dbPath = '', shimEnv: OnboardShim
     {
       name: 'onboard_state_get',
       description:
-        'Read onboard state: first-run flag, current plugin_config, git/CLI probe (origin URL → provider, gh/glab auth), and nesting {session_dir, project_root, nested, other_dbs:[{path, issues, tasks, empty}]} for Round 0. Call once before AskUserQuestion.',
+        'Read onboard state once before AskUserQuestion: first-run flag, plugin_config, git/CLI probe (origin URL → provider, gh/glab auth) and the Round 0 nesting {session_dir, project_root, nested, other_dbs}.',
       inputSchema: { type: 'object', properties: {} },
     },
     {
       name: 'onboard_get_questions',
       description:
-        'Build AUQ-ready question objects for one /onboard round. Applies Keep options, disabled CLI options, probe defaults. Each option carries wire — pass option.wire (or label) to onboard_apply. Each question carries evidence[] and recommended_reason to show above it.',
+        'AskUserQuestion-ready questions for one /onboard round, with Keep options, disabled CLI options and probe defaults applied. Pass option.wire (or label) to onboard_apply; show each question\'s evidence[] and recommended_reason above it.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -668,14 +897,14 @@ export function onboardTools(db: TrajectoryDB, dbPath = '', shimEnv: OnboardShim
           },
           round: {
             type: 'string',
-            enum: ['shape', 'main', 'sync', 'sandbox'],
+            enum: ['shape', 'main', 'remote', 'sync', 'sandbox', 'bug_report', 'review_mode', 'prepush_hook', 'verification_defaults', 'path_classes'],
             description:
-              "'shape' = Round 1 (project shape — Local-only vs Remote-tracked; probe-derived default_index). 'main' = Round 2 questions (branching, plus pr_target/remote on remote shape). 'sync' = Round 3 (remote shape only — issue_sync). 'sandbox' = sandbox_enforcement (any shape; a fresh onboard defaults to Yes only on the platform where the recorded sandbox network probe passed and when no remote is SSH, else No; re-onboard defaults to Keep).",
+              "'shape' = Round 1 (project shape — Local-only vs Remote-tracked; probe-derived default_index). 'main' = Round 2 questions (branching, plus pr_target/remote on remote shape). 'remote' = the Remote question alone (remote shape only), asked once after the per-repo loop. 'sync' = Round 3 (remote shape only — issue_sync). 'sandbox' = sandbox_enforcement (any shape; a fresh onboard defaults to Yes only on the platform where the recorded sandbox network probe passed and when no remote is SSH, else No; re-onboard to Keep). 'bug_report' = bug_report_consent (any shape; whether bro may offer to draft a TMB bug report, filed only after the Human approves each one; a fresh onboard defaults to No, re-onboard to Keep). 'review_mode' = the project review mode (any shape): truest (recommended, the default) or agile, plus Keep first when a mode is stored. 'prepush_hook' = TMB's pre-push hook (any shape): on (recommended, the default) or off, Keep first when stored. 'verification_defaults' = one repo's verification defaults (any shape): multiSelect questions over the lint, typecheck and test commands of its recorded root env profile, asked only when its PR target has no " + VERIFICATION_DEFAULTS_FILE + "; otherwise no questions and notes[] says why (no profile: run env_detect, then env_record). 'path_classes' = one repo's no-code path classes (any shape): one question whose evidence[] lists the docs and prompts globs detected from the files on its PR target, with options proposed (recommended), code (every path stays code) and Keep when the PR target already has " + PATH_CLASSES_FILE + "; nothing detected, an invalid file or an unresolvable PR target gives no questions and notes[] says why.",
           },
           repo: {
             type: 'string',
             description:
-              "Optional. Scope the branching + pr_target questions to a single repos row (a Keep option appears only for a field that repo has stored). Only valid with round='main', for either shape. Must match an existing repos.name. Omit for workspace-wide questions.",
+              "Optional. Scope the branching + pr_target questions to a single repos row (a Keep option appears only for a field that repo has stored). Valid with round='main', for either shape, and with round='verification_defaults' or 'path_classes' (required there when the workspace has several repos). Must match an existing repos.name. Omit for workspace-wide questions.",
           },
         },
         required: ['round'],
@@ -684,7 +913,7 @@ export function onboardTools(db: TrajectoryDB, dbPath = '', shimEnv: OnboardShim
     {
       name: 'onboard_apply',
       description:
-        'Persist /onboard answers in one transaction. Derives pr_target + protected_branches from branching_model, writes onboarded marker. Accepts wire values or human-readable labels (case-insensitive). Keep options omit the key. Round 0: standalone=true alone makes the nested session dir its own project; remove_stray_dbs (alone or with shape) deletes empty stray DBs. headless_enforcement alone (after onboarding) turns headless enforcement on or off on request.',
+        'Persist /onboard answers atomically: derives pr_target + protected_branches from branching_model, writes the onboarded marker. Takes wire values or labels, any case; a Keep answer (__keep__) keeps the stored value.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -692,7 +921,7 @@ export function onboardTools(db: TrajectoryDB, dbPath = '', shimEnv: OnboardShim
             type: 'string',
             enum: ['local', 'remote'],
             description:
-              'Required for the onboarding answers. Omit only for a Round-0-only call (standalone, or remove_stray_dbs alone) or for headless_enforcement alone on an onboarded project.',
+              'Required for the onboarding answers. Omit only for a Round-0-only call (standalone, or remove_stray_dbs alone) or for headless_enforcement and/or bug_report_consent alone on an onboarded project.',
           },
           standalone: {
             type: 'boolean',
@@ -715,12 +944,12 @@ export function onboardTools(db: TrajectoryDB, dbPath = '', shimEnv: OnboardShim
           remote: {
             type: 'array',
             items: { type: 'string', enum: ['github', 'gitlab'] },
-            description: 'Optional when shape=remote. Array of provider IDs (multiSelect AUQ answer). Single-element ["github"] or ["gitlab"], or ["github","gitlab"] for dual-host. Omitted or empty: each repo\'s GitHub/GitLab remotes are probed from its git tree, with a warning when none has one. Ignored on local.',
+            description: 'The Remote answer when shape=remote: array of provider IDs (multiSelect AUQ answer), both for dual-host. Issue and milestone sync reach only the chosen providers: per repo, one remote of each (the primary when it has that provider) is marked sync and every other remote is not, with a warning for a chosen provider a repo has no remote for. With repo: recorded on that repo only. Omitted or empty: each repo\'s git remotes are still recorded and its sync choice is left as it is. Ignored on local.',
           },
           issue_sync: {
             type: 'string',
             enum: ['auto', 'off'],
-            description: 'The Round 3 answer when shape=remote; omitted means "off". Always "off" on local.',
+            description: 'The Round 3 answer when shape=remote; omitted keeps the stored value, "off" when none is stored. Always "off" on local.',
           },
           headless_enforcement: {
             type: 'string',
@@ -732,12 +961,41 @@ export function onboardTools(db: TrajectoryDB, dbPath = '', shimEnv: OnboardShim
             type: 'string',
             enum: ['yes', 'no'],
             description:
-              "Optional. 'yes' writes Claude Code's Bash sandbox block (sandbox.enabled + filesystem.allowWrite = the project and the model cache + network.allowedDomains = GitHub, the npm registry and each HTTPS remote's host + enableWeakerNetworkIsolation on macOS, plus env npm/bun caches under the project) into the project's .claude/settings.local.json; 'no' removes what TMB wrote. Omit to keep the stored answer (default 'no').",
+              "Optional. 'yes' writes Claude Code's Bash sandbox block (writes to the project and model cache, network to GitHub, npm and each HTTPS remote's host, loopback binding, weaker network isolation on macOS, npm/bun caches in the project) into the project's .claude/settings.local.json; 'no' removes what TMB wrote. Omit to keep the stored answer (default 'no').",
+          },
+          bug_report_consent: {
+            type: 'string',
+            enum: ['yes', 'no'],
+            description:
+              "Optional. The 'bug_report' round answer: 'yes' lets bro offer to draft a TMB bug report for github.com/trustmybot/plugin, filed only after the Human approves each one; 'no' means bro never offers. Omit to keep the stored answer (default 'no'). Also accepted alone (no shape) on an onboarded project, with or without headless_enforcement.",
+          },
+          review_mode: {
+            type: 'string',
+            enum: [...WORKFLOW_MODES, KEEP_SENTINEL],
+            description:
+              "Optional. The 'review_mode' round answer, stored as the project's workflow_mode: 'truest' reviews each task before it is pushed, 'agile' closes tasks without the per-task review and reviews the work as a whole before it merges. Omit (or '__keep__') to keep the stored mode (unset reads as truest). Only with shape; /onboard is the only path that sets it.",
+          },
+          prepush_hook: {
+            type: 'string',
+            enum: [...PREPUSH_HOOK_SETTINGS, KEEP_SENTINEL],
+            description:
+              "Optional. The 'prepush_hook' round answer: 'on' installs TMB's pre-push hook at session start, 'off' removes it. Omit or '__keep__' to keep it (unset is on). Only with shape.",
+          },
+          verification_defaults: {
+            type: 'array',
+            items: { type: 'string' },
+            description:
+              "Optional. The 'verification_defaults' round answers: the chosen commands, for repo (or the sole repo). Writes {\"version\":1,\"commands\":[...]} to " + VERIFICATION_DEFAULTS_FILE + " in the repo's working tree and never commits; result verification_defaults {path, commands, written, refused, commit_needed, message}: it takes effect once committed to the PR target. An existing file with other commands is refused and left as it is; the rest of the apply still lands. Accepted alone (no shape), with repo.",
+          },
+          path_classes: {
+            type: 'string',
+            description:
+              "Optional. The 'path_classes' round answer for repo (or the sole repo): 'proposed' writes the classes detected from the files on its PR target to " + PATH_CLASSES_FILE + " in the repo's working tree and never commits; 'code' and '__keep__' write nothing. Result path_classes {path, choice, classes, written, refused, commit_needed, message}: it takes effect once committed to the PR target. An existing file with other classes is refused and left as it is; the rest of the apply still lands. Accepted alone (no shape), with repo, and together with verification_defaults.",
           },
           repo: {
             type: 'string',
             description:
-              "Optional. Scope the write to a single repos row: only that row's target_branch/branching_model/protected_branches are updated; other repos rows, remotes, issue_sync, and the onboarded marker are NOT touched. Must match an existing repos.name. Omit for the workspace-wide apply, which never changes a populated row's branching_model/target_branch/protected_branches.",
+              "Optional. Scope the write to a single repos row: only that row's target_branch/branching_model/protected_branches are updated, plus its Remote choice when remote is passed on shape=remote; other repos rows, issue_sync, and the onboarded marker are NOT touched. Must match an existing repos.name. Omit for the workspace-wide apply, which never changes a populated row's branching_model/target_branch/protected_branches.",
           },
         },
       },
@@ -797,6 +1055,51 @@ export function onboardTools(db: TrajectoryDB, dbPath = '', shimEnv: OnboardShim
       throw new Error(`headless_enforcement must be 'yes' or 'no' (got '${value}')`);
     }
     return { value, stored, answered };
+  };
+
+  const resolveBugReportConsent = (raw: string | undefined): string => {
+    let value = (readConfig(db, 'bug_report_consent') as string | null) ?? 'no';
+    if (raw !== undefined) {
+      const resolved = resolveOption(raw, BUG_REPORT_OPTIONS);
+      if (resolved !== KEEP_SENTINEL) value = resolved ?? raw;
+    }
+    if (value !== 'yes' && value !== 'no') {
+      throw new Error(`bug_report_consent must be 'yes' or 'no' (got '${value}')`);
+    }
+    return value;
+  };
+
+  // writeConfigValueJson runs no validation, so the answer is checked here.
+  // null means no change: the answer was omitted or Keep.
+  const resolveReviewMode = (raw: unknown): WorkflowMode | null => {
+    if (raw === undefined) return null;
+    const resolved = typeof raw === 'string' ? resolveOption(raw, REVIEW_MODE_OPTIONS) : null;
+    if (resolved === KEEP_SENTINEL) return null;
+    if (!isWorkflowMode(resolved)) {
+      throw new Error(`review_mode must be ${WORKFLOW_MODES.map((m) => `'${m}'`).join(', ')} or '${KEEP_SENTINEL}' (got ${JSON.stringify(raw)})`);
+    }
+    return resolved;
+  };
+
+  const storedReviewMode = (): WorkflowMode | null => {
+    const stored = readConfig(db, WORKFLOW_MODE_KEY);
+    return isWorkflowMode(stored) ? stored : null;
+  };
+
+  // Checked here for the same reason as review_mode; null means no change.
+  const resolvePrepushHook = (raw: unknown): PrepushHookSetting | null => {
+    if (raw === undefined) return null;
+    const resolved = typeof raw === 'string' ? resolveOption(raw, PREPUSH_HOOK_OPTIONS) : null;
+    if (resolved === KEEP_SENTINEL) return null;
+    if (!isPrepushHookSetting(resolved)) {
+      throw new Error(`prepush_hook must be ${PREPUSH_HOOK_SETTINGS.map((s) => `'${s}'`).join(', ')} or '${KEEP_SENTINEL}' (got ${JSON.stringify(raw)})`);
+    }
+    return resolved;
+  };
+
+  const storedPrepushHook = (): PrepushHookSetting | null => {
+    const stored = readConfig(db, PREPUSH_HOOK_KEY);
+    return isPrepushHookSetting(stored) ? stored : null;
   };
 
   // Headless enforcement is opt-in: 'yes' writes the shim into the project's
@@ -917,14 +1220,93 @@ export function onboardTools(db: TrajectoryDB, dbPath = '', shimEnv: OnboardShim
     return { removed, refused };
   };
 
+  const repoFileTarget = (answer: string, name: string | undefined): { name: string; path: string } => {
+    const repo = resolveSoleRepo(db, name);
+    if (repo) return repo;
+    throw new Error(name ? `unknown repo '${name}' — no matching repos row` : `${answer} needs repo unless the workspace has exactly one repo`);
+  };
+
+  const verificationDefaultsRound = (repoName: string | undefined): Record<string, unknown> => {
+    const target = repoFileTarget('verification_defaults', repoName);
+    const ref = verificationDefaultsBaseRef(db, target.name, target.path);
+    if (ref === null) return { questions: [], notes: [`${target.name}: its PR target branch does not resolve in git`] };
+    const defaults = readVerificationDefaults(target.path, ref);
+    if (!verificationDefaultsMissing(target.path, ref, defaults)) {
+      const note = 'error' in defaults ? `${VERIFICATION_DEFAULTS_FILE} on ${ref} is invalid: ${defaults.error}` : `${target.name} already has ${VERIFICATION_DEFAULTS_FILE} on ${ref}`;
+      return { questions: [], notes: [note] };
+    }
+    const proposal = proposeVerificationDefaults(db, target.name);
+    if ('reason' in proposal) return { questions: [], reason: proposal.reason, notes: [NO_ENV_PROFILE_NOTE] };
+    if (proposal.candidates.length === 0) {
+      return { questions: [], notes: [`${target.name}'s recorded env profile has no lint, typecheck or test command`] };
+    }
+    return { questions: verificationDefaultsQuestions(target.name, ref, proposal.candidates) };
+  };
+
+  const applyVerificationDefaults = (target: { name: string; path: string }, commands: string[]): Record<string, unknown> => {
+    if (commands.length === 0) {
+      return {
+        repo: target.name,
+        path: join(target.path, VERIFICATION_DEFAULTS_FILE),
+        commands,
+        written: false,
+        refused: false,
+        commit_needed: false,
+        message: 'no command chosen; nothing written',
+      };
+    }
+    return { ...writeVerificationDefaults(target.name, target.path, verificationDefaultsBaseRef(db, target.name, target.path), commands) };
+  };
+
+  // The classes file is read at the same PR-target base as the verification defaults.
+  const pathClassesRound = (repoName: string | undefined): Record<string, unknown> => {
+    const target = repoFileTarget('path_classes', repoName);
+    const ref = verificationDefaultsBaseRef(db, target.name, target.path);
+    if (ref === null) return { questions: [], notes: [`${target.name}: its PR target branch does not resolve in git`] };
+    const current = readPathClasses(target.path, ref);
+    if ('error' in current) return { questions: [], notes: [`${PATH_CLASSES_FILE} on ${ref} is invalid: ${current.error}`] };
+    const proposal = proposePathClassesAt(target.path, ref);
+    if ('error' in proposal) return { questions: [], notes: [proposal.error] };
+    if (!hasPathClasses(proposal.classes)) {
+      return { questions: [], notes: [`no docs or prompt files detected on ${ref}; ${target.name}'s path classes stay as they are`] };
+    }
+    return { questions: [pathClassesQuestion(target.name, ref, proposal.classes, current.classes !== null)] };
+  };
+
+  const applyPathClasses = (target: { name: string; path: string }, choice: PathClassesAnswer): Record<string, unknown> => {
+    const path = join(target.path, PATH_CLASSES_FILE);
+    const nothing = (message: string): Record<string, unknown> => ({
+      repo: target.name,
+      path,
+      choice,
+      written: false,
+      refused: false,
+      commit_needed: false,
+      message,
+    });
+    if (choice === KEEP_SENTINEL) return nothing(`${PATH_CLASSES_FILE} kept as it is`);
+    if (choice === 'code') {
+      return nothing(
+        existsSync(path)
+          ? `nothing written; the existing ${PATH_CLASSES_FILE} was left in place, remove it to keep every path as code`
+          : 'nothing written; every path stays code',
+      );
+    }
+    const ref = verificationDefaultsBaseRef(db, target.name, target.path);
+    if (ref === null) return nothing(`nothing written: ${target.name}'s PR target branch does not resolve in git`);
+    const proposal = proposePathClassesAt(target.path, ref);
+    if ('error' in proposal) return nothing(`nothing written: ${proposal.error}`);
+    if (!hasPathClasses(proposal.classes)) return nothing(`nothing written: no docs or prompt files detected on ${ref}`);
+    return { choice, ...writePathClasses(target.name, target.path, ref, proposal.classes) };
+  };
+
   const handlers: Record<string, Fn> = {
     onboard_state_get: requireRoles(
       'onboard_state_get',
       ['bro'],
       wrapHandler(async () => {
-        const git = probeGit(probeDir());
-        const gh = probeCli('gh');
-        const glab = probeCli('glab');
+        const dir = probeDir();
+        const [git, gh, glab] = await Promise.all([probeGit(dir), probeCli('gh', dir), probeCli('glab', dir)]);
 
         const onboarded = readOnboardedFlag(db);
         // first_run is signalled by identity row absence. The row is a pure
@@ -933,17 +1315,23 @@ export function onboardTools(db: TrajectoryDB, dbPath = '', shimEnv: OnboardShim
         // on cold restart (#95).
         const first_run = !onboarded;
 
-        const policy = readRepoPolicy(db);
+        const policies = readRepoPolicies(db);
+        const first = policies[0];
         return ok({
           first_run,
           current: {
-            branching_model: policy.branching_model,
-            pr_target: policy.pr_target,
-            protected_branches: policy.protected_branches,
-            remotes: policy.remote_list,
+            ...workspacePolicyView(policies, {
+              branching_model: first?.branching_model ?? null,
+              pr_target: first?.pr_target ?? null,
+              protected_branches: first?.protected_branches ?? null,
+              remotes: first?.remotes ?? null,
+            }),
             issue_sync: readConfig(db, 'issue_sync'),
             headless_enforcement: readConfig(db, 'headless_enforcement') ?? 'no',
             sandbox_enforcement: readConfig(db, 'sandbox_enforcement') ?? 'no',
+            bug_report_consent: readConfig(db, 'bug_report_consent') ?? 'no',
+            review_mode: storedReviewMode() ?? 'truest',
+            prepush_hook: storedPrepushHook() ?? 'on',
           },
           probe: {
             in_git: git.in_git,
@@ -965,10 +1353,23 @@ export function onboardTools(db: TrajectoryDB, dbPath = '', shimEnv: OnboardShim
       ['bro'],
       wrapHandler(async (args) => {
         const shape = args['shape'] as 'local' | 'remote' | undefined;
-        const round = args['round'] as 'shape' | 'main' | 'sync' | 'sandbox';
+        const round = args['round'] as
+          | 'shape'
+          | 'main'
+          | 'remote'
+          | 'sync'
+          | 'sandbox'
+          | 'bug_report'
+          | 'review_mode'
+          | 'prepush_hook'
+          | 'verification_defaults'
+          | 'path_classes';
         const repo = args['repo'] as string | undefined;
 
-        const git = probeGit(probeDir());
+        if (round === 'verification_defaults') return ok(verificationDefaultsRound(repo));
+        if (round === 'path_classes') return ok(pathClassesRound(repo));
+
+        const git = await probeGit(probeDir());
 
         if (round === 'shape') {
           return ok({ questions: [shapeQuestion(git.origin_kind, shapeAdvice(scanWorkspace(db), git.origin_kind))] });
@@ -982,11 +1383,24 @@ export function onboardTools(db: TrajectoryDB, dbPath = '', shimEnv: OnboardShim
           });
         }
 
+        if (round === 'bug_report') {
+          const current = readConfig(db, 'bug_report_consent') as string | null;
+          return ok({ questions: [bugReportQuestion(current, readOnboardedFlag(db))] });
+        }
+
+        if (round === 'review_mode') {
+          return ok({ questions: [reviewModeQuestion(storedReviewMode())] });
+        }
+
+        if (round === 'prepush_hook') {
+          return ok({ questions: [prepushHookQuestion(storedPrepushHook())] });
+        }
+
         // Per-repo path: branching + pr_target questions seeded from THAT repos
         // row, for either shape. Only valid on round='main'. Each Keep option
-        // appears only when that field holds a stored value; the remote
-        // provider (git-derived) and issue_sync (global, sync round) stay out
-        // of the per-repo path.
+        // appears only when that field holds a stored value; the Remote
+        // question (round='remote', asked once after the loop) and issue_sync
+        // (global, sync round) stay out of the per-repo path.
         if (repo !== undefined) {
           if (round !== 'main') {
             throw new Error(`repo param is only valid with round='main' (got '${round}')`);
@@ -1010,8 +1424,7 @@ export function onboardTools(db: TrajectoryDB, dbPath = '', shimEnv: OnboardShim
         const currentPrTarget = policy.pr_target;
         const currentSync = readConfig(db, 'issue_sync') as string | null;
 
-        const gh = probeCli('gh');
-        const glab = probeCli('glab');
+        const [gh, glab] = await Promise.all([probeCli('gh', probeDir()), probeCli('glab', probeDir())]);
 
         const questions: BuiltQuestion[] = [];
 
@@ -1028,6 +1441,11 @@ export function onboardTools(db: TrajectoryDB, dbPath = '', shimEnv: OnboardShim
             questions.push(remoteQuestion(gh.installed, glab.installed, remoteAdvice(git.origin_kind, scan)));
           }
           // shape=local + first-run yields questions=[] — skill skips AUQ Round 2.
+        } else if (round === 'remote') {
+          if (shape !== 'remote') {
+            throw new Error(`round='remote' only valid for shape='remote' (got '${String(shape)}')`);
+          }
+          questions.push(remoteQuestion(gh.installed, glab.installed, remoteAdvice(git.origin_kind, scanWorkspace(db))));
         } else if (round === 'sync') {
           if (shape !== 'remote') {
             throw new Error(`round='sync' only valid for shape='remote' (got '${String(shape)}')`);
@@ -1057,6 +1475,27 @@ export function onboardTools(db: TrajectoryDB, dbPath = '', shimEnv: OnboardShim
           }
           return ok(makeStandalone());
         }
+        const chosenDefaults =
+          args['verification_defaults'] === undefined ? null : parseVerificationDefaultsAnswer(args['verification_defaults']);
+        const chosenClasses = args['path_classes'] === undefined ? null : parsePathClassesAnswer(args['path_classes']);
+        const repoFileAnswers = REPO_FILE_KEYS.filter((k) => args[k] !== undefined).join(' and ');
+        const fileTarget = repoFileAnswers === '' ? null : repoFileTarget(repoFileAnswers, args['repo'] as string | undefined);
+        const repoFileFields = (): { verification_defaults?: Record<string, unknown>; path_classes?: Record<string, unknown> } =>
+          fileTarget === null
+            ? {}
+            : {
+                ...(chosenDefaults ? { verification_defaults: applyVerificationDefaults(fileTarget, chosenDefaults) } : {}),
+                ...(chosenClasses ? { path_classes: applyPathClasses(fileTarget, chosenClasses) } : {}),
+              };
+        if (fileTarget && args['shape'] === undefined) {
+          const others = Object.keys(args).filter(
+            (k) => !([...REPO_FILE_KEYS, 'repo', 'agent'] as string[]).includes(k) && args[k] !== undefined,
+          );
+          if (others.length > 0) {
+            throw new Error(`${repoFileAnswers} without shape is applied alone — drop ${others.join(', ')}, or pass shape for the full apply`);
+          }
+          return ok({ ok: true, ...repoFileFields() });
+        }
         const rawStray = args['remove_stray_dbs'];
         if (rawStray !== undefined && (!Array.isArray(rawStray) || rawStray.some((p) => typeof p !== 'string'))) {
           throw new Error('remove_stray_dbs must be an array of DB paths from nesting.other_dbs');
@@ -1065,22 +1504,31 @@ export function onboardTools(db: TrajectoryDB, dbPath = '', shimEnv: OnboardShim
         if (strayPaths !== undefined && args['shape'] === undefined) {
           return ok({ ok: true, stray_dbs: removeStrayDbs(strayPaths) });
         }
-        if (args['shape'] === undefined && args['headless_enforcement'] !== undefined) {
+        const aloneKeys = ALONE_APPLY_KEYS.filter((k) => args[k] !== undefined);
+        if (args['shape'] === undefined && aloneKeys.length > 0) {
+          const named = aloneKeys.join(' and ');
           const others = Object.keys(args).filter(
-            (k) => k !== 'headless_enforcement' && k !== 'agent' && args[k] !== undefined,
+            (k) => !(ALONE_APPLY_KEYS as readonly string[]).includes(k) && k !== 'agent' && args[k] !== undefined,
           );
           if (others.length > 0) {
-            throw new Error(`headless_enforcement without shape is applied alone — drop ${others.join(', ')}, or pass shape for the full apply`);
+            throw new Error(`${named} without shape is applied alone — drop ${others.join(', ')}, or pass shape for the full apply`);
           }
           if (!readOnboardedFlag(db)) {
-            throw new Error('headless_enforcement alone needs an onboarded project — run /onboard first');
+            throw new Error(`${named} alone needs an onboarded project — run /onboard first`);
           }
-          const headless = resolveHeadless(args['headless_enforcement'] as string);
-          writeConfig(db, 'headless_enforcement', headless.value);
-          return ok({
-            ok: true,
-            applied: { headless_enforcement: headless.value, headless_shim: applyHeadlessShim(headless) },
-          });
+          const headless = args['headless_enforcement'] !== undefined ? resolveHeadless(args['headless_enforcement'] as string) : null;
+          const consent = args['bug_report_consent'] !== undefined ? resolveBugReportConsent(args['bug_report_consent'] as string) : null;
+          const applied: Record<string, unknown> = {};
+          if (headless) {
+            writeConfig(db, 'headless_enforcement', headless.value);
+            applied['headless_enforcement'] = headless.value;
+            applied['headless_shim'] = applyHeadlessShim(headless);
+          }
+          if (consent !== null) {
+            writeConfig(db, 'bug_report_consent', consent);
+            applied['bug_report_consent'] = consent;
+          }
+          return ok({ ok: true, applied });
         }
 
         const shape = args['shape'] as 'local' | 'remote';
@@ -1089,9 +1537,10 @@ export function onboardTools(db: TrajectoryDB, dbPath = '', shimEnv: OnboardShim
         }
 
         // Per-repo path: write branching_model + derived protected_branches +
-        // target_branch to ONLY this repos row. Other repos rows, remotes,
-        // issue_sync, and the onboarded marker are untouched. Keep sentinels
-        // read from the repos row, not the global config.
+        // target_branch to ONLY this repos row, plus its Remote choice when
+        // `remote` is passed on shape=remote. Other repos rows, issue_sync,
+        // and the onboarded marker are untouched. Keep sentinels read from the
+        // repos row, not the global config.
         const repo = args['repo'] as string | undefined;
         if (repo !== undefined) {
           const repoRow = readRepoRow(db, repo);
@@ -1132,20 +1581,29 @@ export function onboardTools(db: TrajectoryDB, dbPath = '', shimEnv: OnboardShim
           }
 
           const protectedRepo = deriveProtectedBranches(branchingRepo, prTargetRepo);
+          const remoteRepo = shape === 'remote' ? parseRemoteAnswer(args['remote']) : [];
 
-          db.run(
-            `UPDATE repos SET target_branch = ?, branching_model = ?, protected_branches = ? WHERE name = ?`,
-            [prTargetRepo, branchingRepo, JSON.stringify(protectedRepo), repo],
-          );
+          let repoWarnings: string[] = [];
+          db.transaction(() => {
+            db.run(
+              WRITE_REPO_POLICY_SQL,
+              [prTargetRepo, branchingRepo, JSON.stringify(protectedRepo), repo],
+            );
+            if (remoteRepo.length > 0) repoWarnings = applyRemoteChoice(db, repo, remoteRepo);
+          });
+          const repoWarning = repoWarnings.length > 0 ? repoWarnings.join('; ') : undefined;
 
           return ok({
             ok: true,
+            ...(repoWarning ? { warning: repoWarning } : {}),
             applied: {
               repo,
               branching_model: branchingRepo,
               pr_target: prTargetRepo,
               protected_branches: protectedRepo,
+              ...(remoteRepo.length > 0 ? { remote: remoteRepo } : {}),
             },
+            ...repoFileFields(),
           });
         }
 
@@ -1180,29 +1638,10 @@ export function onboardTools(db: TrajectoryDB, dbPath = '', shimEnv: OnboardShim
           }
         }
 
-        let remotes: Array<{ name: string; provider: Provider; url: string }> = [];
         let issue_sync: 'auto' | 'off' = 'off';
-        let warning: string | undefined;
-        let remoteList: string[] = [];
+        let remoteList: SyncProvider[] = [];
         if (shape === 'remote') {
-          const rawRemote = args['remote'];
-          // Accept array (canonical, post-multiSelect) or string (legacy/single).
-          if (Array.isArray(rawRemote)) {
-            remoteList = rawRemote.filter((s): s is string => typeof s === 'string');
-          } else if (typeof rawRemote === 'string') {
-            remoteList = [rawRemote];
-          }
-          // Resolve each entry — accept wire value or label.
-          remoteList = remoteList.map((r) => {
-            const resolved = resolveOption(r, REMOTE_OPTIONS);
-            if (resolved !== null) return resolved;
-            return r;
-          });
-          for (const r of remoteList) {
-            if (r !== 'github' && r !== 'gitlab') {
-              throw new Error(`remote entries must be 'github' or 'gitlab' (got '${r}')`);
-            }
-          }
+          remoteList = parseRemoteAnswer(args['remote']);
 
           // Resolve issue_sync — accept wire value or label; Keep → use existing.
           const rawSync = args['issue_sync'] as string | undefined;
@@ -1215,47 +1654,18 @@ export function onboardTools(db: TrajectoryDB, dbPath = '', shimEnv: OnboardShim
             } else {
               issue_sync = (rawSync as 'auto' | 'off') ?? 'off';
             }
+          } else {
+            // Omitted = Keep: a re-onboard keeps a stored value; a first onboard writes off.
+            issue_sync = readConfig(db, 'issue_sync') === 'auto' ? 'auto' : 'off';
           }
           if (issue_sync !== 'auto' && issue_sync !== 'off') {
             throw new Error(`issue_sync must be 'auto' or 'off' (got '${String(issue_sync)}')`);
           }
         }
 
-        // Build the chosen-provider remotes from a given repo's own git tree;
-        // with no `remote` answer, every GitHub/GitLab remote that tree has.
-        // Stable order: github first, then gitlab. The first entry uses
-        // name='origin'; if both are present the second uses the provider name.
-        const remotesForPath = (
-          path: string,
-        ): Array<{ name: string; provider: Provider; url: string }> => {
-          const detected = probeGit(path).detected_remotes;
-          const findUrl = (p: Provider): string => detected.find((r) => r.provider === p)?.url ?? '';
-          const wanted =
-            remoteList.length > 0 ? remoteList : (['github', 'gitlab'] as const).filter((p) => findUrl(p).length > 0);
-          const out: Array<{ name: string; provider: Provider; url: string }> = [];
-          const wantedGh = wanted.includes('github');
-          const wantedGl = wanted.includes('gitlab');
-          if (wantedGh) out.push({ name: 'origin', provider: 'github', url: findUrl('github') });
-          if (wantedGl) {
-            out.push({ name: wantedGh ? 'gitlab' : 'origin', provider: 'gitlab', url: findUrl('gitlab') });
-          }
-          return out;
-        };
-
-        // The `applied` payload reflects the managed (probe) repo's resolution
-        // for backward compatibility with the single-repo summary that callers
-        // already consume.
-        if (shape === 'remote') {
-          remotes = remotesForPath(probeDir());
-          // Defensive: if the origin remote's URL is still blank after the
-          // probe, issue-sync will silently skip (blank_remote_url). Surface a
-          // warning so the operator can fix the repo's git remote rather than
-          // discover the silent skip later (#675).
-          const origin = remotes.find((r) => r.name === 'origin');
-          if (origin && origin.url.length === 0) {
-            warning = `remote URL not detected for ${origin.provider}; issues will not sync — check the repo's git remote`;
-          }
-        }
+        // The managed (probe) repo's real git remotes: the fallback for a repo
+        // whose own tree can't be probed, and the sandbox's known remote hosts.
+        const managedRemotes: DetectedRemote[] = shape === 'remote' ? (await probeGit(probeDir())).detected_remotes : [];
 
         const headless = resolveHeadless(args['headless_enforcement'] as string | undefined);
         const headless_enforcement = headless.value;
@@ -1270,24 +1680,63 @@ export function onboardTools(db: TrajectoryDB, dbPath = '', shimEnv: OnboardShim
           throw new Error(`sandbox_enforcement must be 'yes' or 'no' (got '${sandbox_enforcement}')`);
         }
 
+        const bug_report_consent = resolveBugReportConsent(args['bug_report_consent'] as string | undefined);
+        const reviewModeAnswer = resolveReviewMode(args['review_mode']);
+        const prepushHookAnswer = resolvePrepushHook(args['prepush_hook']);
+
         // A NULL row gets the explicit answers, reconciled against its own git
         // tree (#13: a repo without the gitflow target branch falls back to
         // github-flow + its real default branch), else github-flow + its real
         // default branch.
-        const seedPolicy = (repoPath: string, inGit: boolean): { model: string; target: string } => {
-          const defaultBranch = (): string =>
+        const seedPolicy = async (repoPath: string, inGit: boolean): Promise<{ model: string; target: string }> => {
+          const defaultBranch = async (): Promise<string> =>
             inGit ? repoDefaultBranch(repoPath) : derivePrTargetDefault('github-flow');
           if (branching_model === undefined) {
-            return { model: 'github-flow', target: pr_target ?? defaultBranch() };
+            return { model: 'github-flow', target: pr_target ?? (await defaultBranch()) };
           }
           const target = pr_target ?? derivePrTargetDefault(branching_model);
-          if (inGit && branching_model === 'gitflow' && !branchExists(repoPath, target)) {
-            return { model: 'github-flow', target: defaultBranch() };
+          if (inGit && branching_model === 'gitflow' && !(await branchExists(repoPath, target))) {
+            return { model: 'github-flow', target: await defaultBranch() };
           }
           return { model: branching_model, target };
         };
 
-        let anyRemote = remotes.some((r) => r.url.length > 0);
+        // The repos table is the sole source of truth for the four repo-scoped
+        // keys (#980). Populated rows keep their per-repo policy; only NULL
+        // rows are seeded. Each repo's real git remotes are probed from its
+        // own path, the same set scan records (#979); a repo whose git tree
+        // can't be probed gets the managed repo's remotes. The Remote answer
+        // then marks which of them issue and milestone sync reach. The git
+        // probes run before the transaction, which cannot await them.
+        const rows = db.all<{ name: string; path: string; branching_model: string | null }>(
+          `SELECT name, path, branching_model FROM repos`,
+        );
+        const probed: Array<{ name: string; inGit: boolean; detected: DetectedRemote[]; seed: { model: string; target: string } | null }> = [];
+        for (const row of rows) {
+          let repoPath = row.path;
+          let inGit = false;
+          let detected: DetectedRemote[] = [];
+          try {
+            repoPath = repoRowPath(db, row.path);
+            const probe = await probeGit(repoPath);
+            inGit = probe.in_git;
+            detected = probe.detected_remotes;
+          } catch {
+            inGit = false;
+          }
+          let seed: { model: string; target: string } | null = null;
+          if (row.branching_model === null) {
+            try {
+              seed = await seedPolicy(repoPath, inGit);
+            } catch {
+              seed = await seedPolicy(repoPath, false);
+            }
+          }
+          probed.push({ name: row.name, inGit, detected, seed });
+        }
+
+        let anyRemote = false;
+        const remoteWarnings: string[] = [];
         db.transaction(() => {
           // Mark project as onboarded via plugin_config (#2876).
           // The legacy `identity` table is dropped by the v1→v2 migration in db.ts on first boot after upgrade.
@@ -1296,57 +1745,36 @@ export function onboardTools(db: TrajectoryDB, dbPath = '', shimEnv: OnboardShim
           writeConfig(db, 'issue_sync', issue_sync);
           writeConfig(db, 'headless_enforcement', headless_enforcement);
           writeConfig(db, 'sandbox_enforcement', sandbox_enforcement);
+          writeConfig(db, 'bug_report_consent', bug_report_consent);
+          if (reviewModeAnswer !== null) writeConfig(db, WORKFLOW_MODE_KEY, reviewModeAnswer);
+          if (prepushHookAnswer !== null) writeConfig(db, PREPUSH_HOOK_KEY, prepushHookAnswer);
 
-          // The repos table is the sole source of truth for the four repo-scoped
-          // keys (#980). Populated rows keep their per-repo policy; only NULL
-          // rows are seeded. Remotes are probed from each repo's own path so
-          // scan-captured per-repo remotes (#979) survive; a repo whose git
-          // tree can't be probed gets the managed repo's remotes.
-          const rows = db.all<{ name: string; path: string; branching_model: string | null }>(
-            `SELECT name, path, branching_model FROM repos`,
-          );
-          for (const row of rows) {
-            let repoPath = row.path;
-            let inGit = false;
-            try {
-              repoPath = repoRowPath(db, row.path);
-              inGit = probeGit(repoPath).in_git;
-            } catch {
-              inGit = false;
-            }
-            if (row.branching_model === null) {
-              let seed: { model: string; target: string };
-              try {
-                seed = seedPolicy(repoPath, inGit);
-              } catch {
-                seed = seedPolicy(repoPath, false);
-              }
+          for (const { name, inGit, detected, seed } of probed) {
+            if (seed !== null) {
               db.run(
-                `UPDATE repos SET target_branch = ?, branching_model = ?, protected_branches = ? WHERE name = ?`,
-                [seed.target, seed.model, JSON.stringify(deriveProtectedBranches(seed.model, seed.target)), row.name],
+                WRITE_REPO_POLICY_SQL,
+                [seed.target, seed.model, JSON.stringify(deriveProtectedBranches(seed.model, seed.target)), name],
               );
             }
-            let effRemotes = shape === 'remote' ? remotes : [];
-            if (shape === 'remote' && inGit) {
-              try {
-                effRemotes = remotesForPath(repoPath);
-              } catch {
-                effRemotes = remotes;
-              }
-            }
-            if (effRemotes.some((r) => r.url.length > 0)) anyRemote = true;
-            upsertRepoRemotes(db, row.name, effRemotes);
+            const effRemotes = shape === 'remote' ? (inGit ? detected : managedRemotes) : [];
+            if (effRemotes.length > 0) anyRemote = true;
+            upsertRepoRemotes(db, name, effRemotes);
+            if (remoteList.length > 0) remoteWarnings.push(...applyRemoteChoice(db, name, remoteList));
           }
         });
 
-        if (shape === 'remote' && !anyRemote && !warning) {
+        let warning: string | undefined;
+        if (shape === 'remote' && !anyRemote) {
           warning = "no git remote detected on any repo; issues will not sync — check each repo's git remote";
+        } else if (remoteWarnings.length > 0) {
+          warning = remoteWarnings.join('; ');
         }
 
-        const managed = readRepoPolicy(db);
-        const appliedModel = managed.branching_model ?? branching_model ?? 'github-flow';
-        const appliedTarget = managed.pr_target ?? pr_target ?? derivePrTargetDefault(appliedModel);
-        const appliedProtected = Array.isArray(managed.protected_branches)
+        const policies = readRepoPolicies(db);
+        const managed = policies[0];
+        const appliedModel = managed?.branching_model ?? branching_model ?? 'github-flow';
+        const appliedTarget = managed?.pr_target ?? pr_target ?? derivePrTargetDefault(appliedModel);
+        const appliedProtected = Array.isArray(managed?.protected_branches)
           ? managed.protected_branches
           : deriveProtectedBranches(appliedModel, appliedTarget);
 
@@ -1361,7 +1789,7 @@ export function onboardTools(db: TrajectoryDB, dbPath = '', shimEnv: OnboardShim
           if (sandbox_enforcement === 'yes') {
             const result = writeProjectSandbox({
               projectRoot: sandboxProjectRoot(),
-              remoteUrls: knownRemoteUrls(remotes.map((r) => r.url)),
+              remoteUrls: knownRemoteUrls(managedRemotes.map((r) => r.url)),
               toolCacheDir: join(dirname(dbPath), 'cache'),
               platform: shimEnv.platform ?? process.platform,
               previous: record,
@@ -1374,6 +1802,7 @@ export function onboardTools(db: TrajectoryDB, dbPath = '', shimEnv: OnboardShim
               ...(result.allowed_domains ? { allowed_domains: result.allowed_domains } : {}),
               ...(result.env ? { env: result.env } : {}),
               ...(result.weaker_network_isolation !== undefined ? { weaker_network_isolation: result.weaker_network_isolation } : {}),
+              ...(result.allow_local_binding !== undefined ? { allow_local_binding: result.allow_local_binding } : {}),
               ...(result.gitignore_appended !== undefined ? { gitignore_appended: result.gitignore_appended } : {}),
               ...(result.reason ? { reason: result.reason } : {}),
             };
@@ -1392,17 +1821,23 @@ export function onboardTools(db: TrajectoryDB, dbPath = '', shimEnv: OnboardShim
           ...(strayPaths !== undefined ? { stray_dbs: removeStrayDbs(strayPaths) } : {}),
           applied: {
             onboarded: true,
-            branching_model: appliedModel,
-            pr_target: appliedTarget,
-            protected_branches: appliedProtected,
-            remotes,
+            ...workspacePolicyView(policies, {
+              branching_model: appliedModel,
+              pr_target: appliedTarget,
+              protected_branches: appliedProtected,
+              remotes: managed?.remotes ?? [],
+            }),
             issue_sync,
             headless_enforcement,
             headless_shim,
             sandbox_enforcement,
             sandbox,
+            bug_report_consent,
+            review_mode: storedReviewMode() ?? 'truest',
+            prepush_hook: storedPrepushHook() ?? 'on',
             ...(warning ? { warning } : {}),
           },
+          ...repoFileFields(),
         });
       }),
     ),

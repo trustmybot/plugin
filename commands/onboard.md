@@ -1,12 +1,12 @@
 ---
-description: Configure or change identity, branching model, PR target, remotes, issue-sync, and the Bash sandbox. Server-driven — bro orchestrates AskUserQuestion rounds.
+description: Configure or change identity, branching model, PR target, remotes, issue-sync, the Bash sandbox, the review mode (truest or agile), the pre-push hook, and verification defaults. Server-driven — bro orchestrates AskUserQuestion rounds.
 argument-hint: (none)
-allowed-tools: AskUserQuestion, mcp__plugin_tmb_trajectory-server__onboard_state_get, mcp__plugin_tmb_trajectory-server__onboard_get_questions, mcp__plugin_tmb_trajectory-server__onboard_apply, mcp__plugin_tmb_trajectory-server__repos_list, mcp__plugin_tmb_trajectory-server__audit_append
+allowed-tools: AskUserQuestion, mcp__plugin_tmb_trajectory-server__onboard_state_get, mcp__plugin_tmb_trajectory-server__onboard_get_questions, mcp__plugin_tmb_trajectory-server__onboard_apply, mcp__plugin_tmb_trajectory-server__repos_list, mcp__plugin_tmb_trajectory-server__audit_append, mcp__plugin_tmb_trajectory-server__env_get, mcp__plugin_tmb_trajectory-server__env_detect, mcp__plugin_tmb_trajectory-server__env_record
 ---
 
 # Onboard / Re-onboard
 
-Bro orchestrates an AskUserQuestion ceremony in 3-5 rounds — Round 0 runs only when the session is nested below the project or another trajectory DB exists, Round 3 only when `shape == 'remote'`. Pass answers between AUQ and the server; all deterministic logic lives in the `onboard_*` MCP tools.
+Bro orchestrates an AskUserQuestion ceremony in 8-10 rounds — Round 0 runs only when the session is nested below the project or another trajectory DB exists, Round 3 only when `shape == 'remote'`. Pass answers between AUQ and the server; all deterministic logic lives in the `onboard_*` MCP tools.
 
 ## 1. Read state (one MCP call)
 
@@ -14,7 +14,7 @@ Call `onboard_state_get(agent='bro')`. Returns `{ first_run, current, probe, nes
 
 ## 2. Ask the questions
 
-Run the AskUserQuestion ceremony in up to five rounds.
+Run the AskUserQuestion ceremony in up to ten rounds.
 
 Every question from `onboard_get_questions` carries `evidence` (short facts from the scan) and `recommended_reason` (why the option marked `recommended: true` comes first, or `null` when the evidence picks none). Before each AskUserQuestion, write that round's `evidence` lines in chat as a short list, each line once, then each question's `recommended_reason` as one sentence. They stay in chat prose: feed the option labels and descriptions to AskUserQuestion exactly as the server built them. The Human confirms what the scan found instead of guessing.
 
@@ -54,6 +54,8 @@ Branching model and PR target are per-repo. Enumerate repos with `repos_list(age
 - Name the repo in chat, quote that repo's own `evidence` lines and `recommended_reason`, then feed the returned branching + PR-target questions into `AskUserQuestion`.
 - Call `onboard_apply(agent='bro', shape=<shape>, repo=<name>, branching_model=<answer>, pr_target=<answer>)` — writes only that repo's row.
 
+After the loop, if `shape == 'remote'`, call `onboard_get_questions(agent='bro', shape='remote', round='remote')` and ask its Remote question once for the workspace.
+
 `shape` is required on each apply (the value resolved in Round 1). The per-repo questions run for either shape and are branching + PR target only.
 
 When the round returns no questions, skip its AUQ. The server puts the recommended option first and pre-selects it, keeps `Keep "<current>"` first on re-onboard, and disables unavailable CLI options.
@@ -64,17 +66,43 @@ If `shape == 'remote'`, call `onboard_get_questions(agent='bro', shape='remote',
 
 ### Round 4 — Bash sandbox
 
-Call `onboard_get_questions(agent='bro', round='sandbox')` and feed the returned question into `AskUserQuestion`. Store the answer as `sandbox_enforcement` (default: the question's first option). The Yes/No question itself names `<project>/.claude/settings.local.json` and the keys it writes, so the Human consents to that exact edit. `yes` writes a Claude Code sandbox block into that file that keeps Bash writes in this project and the model cache, and gives Bash a network allow-list of the hosts TMB needs plus the host of each of the repo's HTTPS remotes. On a fresh onboard the question defaults to `Yes (Recommended)` only on the platform the recorded sandbox probe measured (macOS today) and only when no git remote uses SSH; otherwise it defaults to `No`. `yes` also sets `env` entries `npm_config_cache` and `BUN_INSTALL_CACHE_DIR` pointing under the plugin state dir's `cache/`, and on macOS only `sandbox.enableWeakerNetworkIsolation`, which slightly weakens isolation so Go tools such as `gh` can reach the TLS trust service. When TMB creates `settings.local.json` in a git work tree, it adds the file to `.gitignore`.
+Call `onboard_get_questions(agent='bro', round='sandbox')` and feed the returned question into `AskUserQuestion`. Store the answer as `sandbox_enforcement` (default: the question's first option). The Yes/No question itself names `<project>/.claude/settings.local.json` and the keys it writes, so the Human consents to that exact edit. `yes` writes a Claude Code sandbox block into that file that keeps Bash writes in this project and the model cache, and gives Bash a network allow-list of the hosts TMB needs plus the host of each of the repo's HTTPS remotes, and sets `sandbox.network.allowLocalBinding` so loopback servers such as `/dashboard` start inside the sandbox. On a fresh onboard the question defaults to `Yes (Recommended)` only on the platform the recorded sandbox probe measured (macOS today) and only when no git remote uses SSH; otherwise it defaults to `No`. `yes` also sets `env` entries `npm_config_cache` and `BUN_INSTALL_CACHE_DIR` pointing under the plugin state dir's `cache/`, and on macOS only `sandbox.enableWeakerNetworkIsolation`, which slightly weakens isolation so Go tools such as `gh` can reach the TLS trust service. When TMB creates `settings.local.json` in a git work tree, it adds the file to `.gitignore`.
+
+### Round 5 — Bug reports
+
+Call `onboard_get_questions(agent='bro', round='bug_report')` and feed the returned question into `AskUserQuestion`. Store the answer as `bug_report_consent` (default: the question's first option, `No` on a fresh onboard and `Keep` on re-onboard). `yes` lets bro offer a report for github.com/trustmybot/plugin when TMB itself breaks; the Human sees each report in full and approves it before bro files it.
+
+### Round 5b — Review mode
+
+Call `onboard_get_questions(agent='bro', round='review_mode')` and feed the returned question into `AskUserQuestion` as the server built it. Store the answer as `review_mode` (default: the question's first option, `truest` on a fresh onboard and `Keep` when a mode is stored). Only the Human switches the mode, through this round: `config_set` refuses `workflow_mode`, so when the Human asks bro to change it, point them to `/onboard`.
+
+### Round 5c — Pre-push hook
+
+Call `onboard_get_questions(agent='bro', round='prepush_hook')` and feed the returned question into `AskUserQuestion` as the server built it. Store the answer as `prepush_hook` (default: the question's first option, `on` on a fresh onboard and `Keep` when a setting is stored). `off` stops TMB installing its pre-push hook and removes it from each repo at the next session start, which then says so once; the command-text push judge stays on. Only the Human switches it, through this round: `config_set` refuses `prepush_hook`, so when the Human asks bro to change it, point them to `/onboard`.
+
+### Round 6 — Verification defaults (per repo)
+
+`.config/tmb/verification-defaults.json` holds the repo checks `task_provision` appends to a code task's verification; it is read from the PR target branch. For each repo `<name>`, before this round, record its env profile: call `env_get(agent='bro', repo=<name>)`, and when it has no root profile (`package_path` `.`) run `env_detect`, resolve the lint, typecheck and test commands from its evidence, and record them with `env_record`.
+
+Then call `onboard_get_questions(agent='bro', round='verification_defaults', repo=<name>)`. When it returns questions, feed them into `AskUserQuestion` (multi-select: each option is a command from the profile) and call `onboard_apply(agent='bro', verification_defaults=[<chosen commands>], repo=<name>)` on its own. When it returns none, show its `notes` in chat and move on.
+
+The apply writes the file to the repo's working tree only, never commits, and never replaces an existing file with other content (`refused: true`). When the result's `verification_defaults.commit_needed` is true, tell the Human to commit the file to the PR target: until then `task_provision` does not see it.
+
+### Round 7 — No-code path classes (per repo)
+
+`.config/tmb/path-classes.json` names which paths of a repo are docs and which are prompts; every other path stays code. It is read from the PR target branch. For each repo `<name>`, call `onboard_get_questions(agent='bro', round='path_classes', repo=<name>)`. When it returns a question, show its evidence lines (the detected globs) and feed it into `AskUserQuestion`, then call `onboard_apply(agent='bro', path_classes=<answer>, repo=<name>)` on its own. When it returns none, show its `notes` in chat and move on.
+
+The apply writes the file to the repo's working tree only, never commits, and never replaces an existing file with other content (`refused: true`). When the result's `path_classes.commit_needed` is true, tell the Human to commit the file to the PR target: until then it does not take effect.
 
 ## 3. Apply (transactional)
 
 Per-repo branching + PR target are already applied in Round 2 (one `onboard_apply(shape=<shape>, repo=<name>, ...)` per repo, each writing only that repo's row).
 
-The final apply is workspace-level: call `onboard_apply(agent='bro', shape=<shape>, ...)` with **no** `repo` to write `remote` (the Round 2 Remote answer; on the per-repo path omit `remote` and the server probes each repo's git remotes, warning when none has one), the global `issue_sync` answer, `sandbox_enforcement`, and the `onboarded` marker, plus `remove_stray_dbs` from Round 0 when the Human chose any. `shape` is required on every apply except the Round 0 ones (`standalone=true` alone, or `remove_stray_dbs` alone). Omit `branching_model` / `pr_target` on this call: it sets only these workspace answers, never changes a repo's Round 2 policy, and gives a repo that has none yet GitHub Flow and its default branch.
+The final apply is workspace-level: call `onboard_apply(agent='bro', shape=<shape>, ...)` with **no** `repo` to write `remote` (the Remote answer; always pass it on remote shape — issue and milestone sync reach only the chosen providers, and the server warns about a repo with no remote of a chosen one), the global `issue_sync` answer, `sandbox_enforcement`, `bug_report_consent`, `review_mode`, `prepush_hook`, and the `onboarded` marker, plus `remove_stray_dbs` from Round 0 when the Human chose any. `shape` is required on the onboarding-answer applies (each Round 2 per-repo apply and this final apply); every other `onboard_apply` call in this file goes without it. Omit `branching_model` / `pr_target` on this call: it sets only these workspace answers, never changes a repo's Round 2 policy, and gives a repo that has none yet GitHub Flow and its default branch.
 
 The server accepts both option wire values and their labels. Pass `Keep "<current>"` answers by omitting that field — the server treats omission as "no change". Each apply recomputes protected branches and wraps its writes in a transaction.
 
-Returns `{ ok: true, stray_dbs?: { removed, refused }, applied: { onboarded: true, branching_model, pr_target, protected_branches, remotes, issue_sync, headless_enforcement, headless_shim, sandbox_enforcement, sandbox } }`. `headless_enforcement` is not asked during onboarding and stays `no` unless enabled on request (see below).
+Returns `{ ok: true, stray_dbs?: { removed, refused }, applied: { onboarded: true, branching_model, pr_target, protected_branches, remotes, issue_sync, headless_enforcement, headless_shim, sandbox_enforcement, sandbox, bug_report_consent, review_mode, prepush_hook } }`. `headless_enforcement` is not asked during onboarding and stays `no` unless enabled on request (see below).
 
 The apply never touches the project's `CLAUDE.md`: bro's persona loads from the plugin through its persona hooks. `onboard_apply` takes no `persona` argument and rejects one with `persona_input_removed`.
 
@@ -87,9 +115,13 @@ Plugin hooks do not fire in non-interactive `claude -p` runs. When the Human men
 
 `TMB_DISABLE_HEADLESS_HINT=1` silences the hint.
 
+## Bug reports (on request)
+
+When the Human asks bro to stop offering TMB bug reports, call `onboard_apply(agent='bro', bug_report_consent='no')`; to start offering them, `onboard_apply(agent='bro', bug_report_consent='yes')`. The server accepts it alone on an onboarded project and refuses it before `/onboard`.
+
 ## 4. Confirm to the Human
 
-Render a short summary — project shape, then per repo its branching model, PR target, and protected branches, plus the workspace remotes, the global issue sync, and the Bash sandbox — then close with "Tell me what you want to work on."
+Render a short summary — project shape, then per repo its branching model, PR target, protected branches, and verification defaults (with any file still to commit), plus the workspace remotes, the global issue sync, the Bash sandbox, whether bro offers bug reports, the review mode, and whether the pre-push hook is on — then close with "Tell me what you want to work on."
 
 ## Error handling
 

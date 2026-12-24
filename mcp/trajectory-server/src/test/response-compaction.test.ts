@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { seedReviewerObservation, tempDB } from './helpers.js';
+import { TEST_PROBES, seedPassingRun, seedReviewerObservation, tempDB } from './helpers.js';
 import { discussionTools } from '../tools/discussions.js';
 import { auditTools } from '../tools/audit.js';
 import { validationTools } from '../tools/validation.js';
@@ -355,12 +355,13 @@ describe('fields projection — validation_history (#210)', () => {
     const taskId = await createTask(db, issueId);
     const validation = validationTools(db);
 
+    seedPassingRun(db, taskId);
     seedReviewerObservation(db, taskId, 1);
     await call(validation.handlers, 'validation_record', {
-      agent: 'pr-reviewer',
+      agent: 'code-reviewer',
       task_id: taskId,
       attempt_n: 1,
-      verdict: 'pass',
+      verdict: 'pass', probes: TEST_PROBES,
       feedback: 'Looks good',
       mcp_available: true,
       subagent_session_id: 'test-session-proj',
@@ -391,12 +392,13 @@ describe('fields projection — validation_history (#210)', () => {
     const taskId = await createTask(db, issueId);
     const validation = validationTools(db);
 
+    seedPassingRun(db, taskId);
     seedReviewerObservation(db, taskId, 1);
     await call(validation.handlers, 'validation_record', {
-      agent: 'pr-reviewer',
+      agent: 'code-reviewer',
       task_id: taskId,
       attempt_n: 1,
-      verdict: 'pass',
+      verdict: 'pass', probes: TEST_PROBES,
       feedback: 'Looks good',
       mcp_available: true,
       subagent_session_id: 'test-session-compat',

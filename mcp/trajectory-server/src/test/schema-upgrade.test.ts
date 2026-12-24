@@ -23,6 +23,8 @@ import { remotesView, repoRemotes } from '../repos/remotes.js';
 import { DATA_CONTRACTS, isSqlContract } from '../data-contracts.js';
 import { runDataContracts, trajectoryDbReader } from '../tools/trajectory-doctor.js';
 
+const MIGRATE = { migrate: true } as const;
+
 const tmpDirs: string[] = [];
 
 function makeTmpDir(): string {
@@ -565,13 +567,13 @@ describe('schema upgrade — v1 -> v2 migration framework', () => {
     seed.exec(`INSERT INTO identity (id) VALUES (1)`);
     seed.close();
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const meta = db.get<{ schema_version: number }>(
       'SELECT schema_version FROM plugin_meta LIMIT 1',
     );
     assert.ok(meta, 'plugin_meta row required');
-    assert.equal(meta.schema_version, 40);
+    assert.equal(meta.schema_version, 76);
 
     const identity = db.get<{ name: string }>(
       "SELECT name FROM sqlite_master WHERE type='table' AND name='identity'",
@@ -645,7 +647,7 @@ describe('schema upgrade — v1 -> v2 migration framework', () => {
     assert.equal(onboardedRow.value_json, 'true');
 
     const backups = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     );
     assert.equal(backups.length, 1, 'exactly one backup file must exist');
 
@@ -662,16 +664,16 @@ describe('schema upgrade — v1 -> v2 migration framework', () => {
     const dbPath = join(tmpDir, 'trajectory.db');
     seedLegacyV1Db(dbPath, 'rc-current');
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const meta = db.get<{ schema_version: number }>(
       'SELECT schema_version FROM plugin_meta LIMIT 1',
     );
     assert.ok(meta);
-    assert.equal(meta.schema_version, 40);
+    assert.equal(meta.schema_version, 76);
 
     const backups = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     );
     assert.equal(backups.length, 1, 'backup must exist for rc-current upgrade');
 
@@ -688,19 +690,19 @@ describe('schema upgrade — v1 -> v2 migration framework', () => {
     const dbPath = join(tmpDir, 'trajectory.db');
     seedLegacyV1Db(dbPath, 'pre-2886');
 
-    const db1 = new TrajectoryDB(dbPath);
+    const db1 = new TrajectoryDB(dbPath, undefined, MIGRATE);
     db1.close();
 
     const firstCount = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     ).length;
     assert.equal(firstCount, 1, 'first upgrade creates exactly one backup');
 
-    const db2 = new TrajectoryDB(dbPath);
+    const db2 = new TrajectoryDB(dbPath, undefined, MIGRATE);
     db2.close();
 
     const secondCount = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     ).length;
     assert.equal(secondCount, 1, 'reopening at v4 must not create another backup');
   });
@@ -713,8 +715,8 @@ describe('schema upgrade — v1 -> v2 migration framework', () => {
     // Open the legacy DB in WAL mode and write a row, leaving an
     // uncheckpointed WAL. We DO NOT close — that would auto-checkpoint
     // and defeat the test. The TrajectoryDB constructor below opens its
-    // own connection; its `backupDbBeforeMigration` must call
-    // `PRAGMA wal_checkpoint(FULL)` so the .bak captures this write.
+    // own connection; its `backupDbBeforeMigration` snapshots with
+    // `VACUUM INTO`, which reads -wal contents, so the .bak captures this write.
     const seedDb = new DatabaseSync(dbPath);
     seedDb.exec('PRAGMA journal_mode = WAL');
     seedDb.exec(
@@ -724,15 +726,15 @@ describe('schema upgrade — v1 -> v2 migration framework', () => {
     // The TrajectoryDB opens a separate connection — SQLite's WAL
     // arbitration plus busy_timeout handle the overlap.
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const backupFile = readdirSync(dirname(dbPath)).find(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     );
     assert.ok(backupFile, 'backup file must exist');
 
     // Open the .bak as a standalone DB (no WAL companion) and verify the
-    // pending-WAL row was captured by the checkpoint+copy sequence.
+    // pending-WAL row was captured by the VACUUM INTO snapshot.
     const bak = new DatabaseSync(join(dirname(dbPath), backupFile));
     const row = bak
       .prepare("SELECT objective FROM issues WHERE id = 42")
@@ -741,7 +743,7 @@ describe('schema upgrade — v1 -> v2 migration framework', () => {
 
     assert.ok(
       row && row.objective === 'wal-pending',
-      'pending WAL write must be visible in .bak — wal_checkpoint(FULL) failed to flush before copyFile',
+      'pending WAL write must be visible in .bak — the VACUUM INTO snapshot missed the -wal contents',
     );
 
     seedDb.close();
@@ -758,7 +760,7 @@ describe('schema upgrade — v1 -> v2 migration framework', () => {
     raw.close();
 
     assert.throws(
-      () => new TrajectoryDB(dbPath),
+      () => new TrajectoryDB(dbPath, undefined, MIGRATE),
       /newer than code's max/,
       'must reject schema_version > TARGET',
     );
@@ -784,13 +786,13 @@ describe('schema upgrade — v2 -> v3 migration (FTS5 infrastructure)', () => {
     );
     seed.close();
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const meta = db.get<{ schema_version: number }>(
       'SELECT schema_version FROM plugin_meta LIMIT 1',
     );
     assert.ok(meta, 'plugin_meta row required');
-    assert.equal(meta.schema_version, 40, 'schema_version must be 40 after migration');
+    assert.equal(meta.schema_version, 76, 'schema_version must be 76 after migration');
 
     // file_registry FTS was retired in v7; discussions_fts and audit_fts remain.
     for (const ftsTable of ['discussions_fts', 'audit_fts']) {
@@ -812,9 +814,9 @@ describe('schema upgrade — v2 -> v3 migration (FTS5 infrastructure)', () => {
     assert.ok((auditFtsCount?.n ?? 0) >= 1, 'audit_fts must be backfilled');
 
     const backups = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     );
-    assert.equal(backups.length, 1, 'exactly one pre-v40 backup must exist');
+    assert.equal(backups.length, 1, 'exactly one pre-v76 backup must exist');
 
     db.close();
   });
@@ -824,7 +826,7 @@ describe('schema upgrade — v2 -> v3 migration (FTS5 infrastructure)', () => {
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV2Db(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     db.run(
       `INSERT INTO discussions (issue_id, author, kind, body, created_at)
@@ -852,7 +854,7 @@ describe('schema upgrade — v2 -> v3 migration (FTS5 infrastructure)', () => {
     const idRow = seed.prepare('SELECT last_insert_rowid() AS id').get() as { id: number };
     seed.close();
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     db.run(`UPDATE discussions SET body = 'updated content after change' WHERE id = ?`, [
       idRow.id,
@@ -884,7 +886,7 @@ describe('schema upgrade — v2 -> v3 migration (FTS5 infrastructure)', () => {
     const idRow = seed.prepare('SELECT last_insert_rowid() AS id').get() as { id: number };
     seed.close();
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const before = db.get<{ body: string }>(
       "SELECT body FROM discussions_fts WHERE discussions_fts MATCH 'uniquetoken9901'",
@@ -906,19 +908,19 @@ describe('schema upgrade — v2 -> v3 migration (FTS5 infrastructure)', () => {
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV2Db(dbPath);
 
-    const db1 = new TrajectoryDB(dbPath);
+    const db1 = new TrajectoryDB(dbPath, undefined, MIGRATE);
     db1.close();
 
     const firstCount = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     ).length;
     assert.equal(firstCount, 1, 'first v4 upgrade creates exactly one backup');
 
-    const db2 = new TrajectoryDB(dbPath);
+    const db2 = new TrajectoryDB(dbPath, undefined, MIGRATE);
     db2.close();
 
     const secondCount = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     ).length;
     assert.equal(secondCount, 1, 'reopening at v4 must not create another backup');
   });
@@ -1172,13 +1174,13 @@ describe('schema upgrade — v4 -> v5 migration (gh_iid + gl_iid columns)', () =
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV4Db(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const meta = db.get<{ schema_version: number }>(
       'SELECT schema_version FROM plugin_meta LIMIT 1',
     );
     assert.ok(meta, 'plugin_meta row required');
-    assert.equal(meta.schema_version, 40, 'schema_version must be 40 after v4->v5 migration');
+    assert.equal(meta.schema_version, 76, 'schema_version must be 76 after v4->v5 migration');
 
     const cols = db.all<{ name: string }>('PRAGMA table_info(issues)').map((c) => c.name);
     assert.ok(cols.includes('gh_iid'), 'gh_iid column must exist after migration');
@@ -1194,7 +1196,7 @@ describe('schema upgrade — v4 -> v5 migration (gh_iid + gl_iid columns)', () =
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV4Db(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const ghRow = db.get<{ gh_iid: number | null; gl_iid: number | null }>(
       'SELECT gh_iid, gl_iid FROM issues WHERE id = 1',
@@ -1210,7 +1212,7 @@ describe('schema upgrade — v4 -> v5 migration (gh_iid + gl_iid columns)', () =
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV4Db(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const glRow = db.get<{ gh_iid: number | null; gl_iid: number | null }>(
       'SELECT gh_iid, gl_iid FROM issues WHERE id = 2',
@@ -1226,7 +1228,7 @@ describe('schema upgrade — v4 -> v5 migration (gh_iid + gl_iid columns)', () =
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV4Db(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const noRemoteRow = db.get<{ gh_iid: number | null; gl_iid: number | null }>(
       'SELECT gh_iid, gl_iid FROM issues WHERE id = 3',
@@ -1242,19 +1244,19 @@ describe('schema upgrade — v4 -> v5 migration (gh_iid + gl_iid columns)', () =
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV4Db(dbPath);
 
-    const db1 = new TrajectoryDB(dbPath);
+    const db1 = new TrajectoryDB(dbPath, undefined, MIGRATE);
     db1.close();
 
     const firstCount = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     ).length;
     assert.equal(firstCount, 1, 'first v5 upgrade creates exactly one backup');
 
-    const db2 = new TrajectoryDB(dbPath);
+    const db2 = new TrajectoryDB(dbPath, undefined, MIGRATE);
     db2.close();
 
     const secondCount = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     ).length;
     assert.equal(secondCount, 1, 'reopening at v5 must not create another backup');
   });
@@ -1263,12 +1265,12 @@ describe('schema upgrade — v4 -> v5 migration (gh_iid + gl_iid columns)', () =
     const tmpDir = makeTmpDir();
     const dbPath = join(tmpDir, 'trajectory.db');
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const meta = db.get<{ schema_version: number }>(
       'SELECT schema_version FROM plugin_meta LIMIT 1',
     );
-    assert.equal(meta?.schema_version, 40, 'fresh DB schema_version must be 40');
+    assert.equal(meta?.schema_version, 76, 'fresh DB schema_version must be 76');
 
     const cols = db.all<{ name: string }>('PRAGMA table_info(issues)').map((c) => c.name);
     assert.ok(cols.includes('gh_iid'), 'gh_iid must exist in fresh DB');
@@ -1284,13 +1286,13 @@ describe('schema upgrade — v3 -> v4 migration (embedding tables)', () => {
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV3Db(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const meta = db.get<{ schema_version: number }>(
       'SELECT schema_version FROM plugin_meta LIMIT 1',
     );
     assert.ok(meta, 'plugin_meta row required');
-    assert.equal(meta.schema_version, 40, 'schema_version must be 40 after migration');
+    assert.equal(meta.schema_version, 76, 'schema_version must be 76 after migration');
 
     for (const t of ['discussions_embeddings', 'audit_embeddings', 'audit_embeddings']) {
       const row = db.get<{ name: string }>(
@@ -1318,9 +1320,9 @@ describe('schema upgrade — v3 -> v4 migration (embedding tables)', () => {
     assert.equal(embCount?.n, 0, 'embedding tables must be empty after migration (no backfill)');
 
     const backups = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     );
-    assert.equal(backups.length, 1, 'exactly one pre-v40 backup must exist');
+    assert.equal(backups.length, 1, 'exactly one pre-v76 backup must exist');
 
     db.close();
   });
@@ -1330,13 +1332,13 @@ describe('schema upgrade — v3 -> v4 migration (embedding tables)', () => {
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV2Db(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const meta = db.get<{ schema_version: number }>(
       'SELECT schema_version FROM plugin_meta LIMIT 1',
     );
     assert.ok(meta);
-    assert.equal(meta.schema_version, 40, 'v2 DB must reach v40 via chained migrations');
+    assert.equal(meta.schema_version, 76, 'v2 DB must reach v45 via chained migrations');
 
     for (const t of ['discussions_fts', 'audit_fts']) {
       const row = db.get<{ name: string }>(
@@ -1354,7 +1356,7 @@ describe('schema upgrade — v3 -> v4 migration (embedding tables)', () => {
       assert.ok(row !== undefined, `${t} must exist after migration chain`);
     }
 
-    // file_registry tables were dropped at v7 (ADR 0001); verify they're gone.
+    // file_registry tables were dropped at v7; verify they're gone.
     for (const t of ['file_registry', 'file_registry_fts', 'file_registry_embeddings']) {
       const row = db.get<{ name: string }>(
         "SELECT name FROM sqlite_master WHERE name=?",
@@ -1371,19 +1373,19 @@ describe('schema upgrade — v3 -> v4 migration (embedding tables)', () => {
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV3Db(dbPath);
 
-    const db1 = new TrajectoryDB(dbPath);
+    const db1 = new TrajectoryDB(dbPath, undefined, MIGRATE);
     db1.close();
 
     const firstCount = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     ).length;
     assert.equal(firstCount, 1, 'first v4 upgrade creates exactly one backup');
 
-    const db2 = new TrajectoryDB(dbPath);
+    const db2 = new TrajectoryDB(dbPath, undefined, MIGRATE);
     db2.close();
 
     const secondCount = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     ).length;
     assert.equal(secondCount, 1, 'reopening at v4 must not create another backup');
   });
@@ -1393,7 +1395,7 @@ describe('schema upgrade — v3 -> v4 migration (embedding tables)', () => {
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV3Db(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     db.run(
       `INSERT INTO discussions (id, issue_id, author, kind, body, created_at)
@@ -1503,22 +1505,22 @@ describe('schema upgrade — v8 -> v9 migration (cache-class token columns + pr_
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV8Db(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const meta = db.get<{ schema_version: number }>(
       'SELECT schema_version FROM plugin_meta LIMIT 1',
     );
     assert.ok(meta, 'plugin_meta row required');
-    assert.equal(meta.schema_version, 40, 'schema_version must be 40 after migration');
+    assert.equal(meta.schema_version, 76, 'schema_version must be 76 after migration');
 
     const cols = db.all<{ name: string }>('PRAGMA table_info(agent_runs)').map((c) => c.name);
     assert.ok(cols.includes('cache_read_tokens'), 'cache_read_tokens must exist after v9 migration');
     assert.ok(cols.includes('cache_creation_tokens'), 'cache_creation_tokens must exist after v9 migration');
 
     const backups = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     );
-    assert.equal(backups.length, 1, 'exactly one pre-v40 backup must exist');
+    assert.equal(backups.length, 1, 'exactly one pre-v76 backup must exist');
 
     db.close();
   });
@@ -1528,7 +1530,7 @@ describe('schema upgrade — v8 -> v9 migration (cache-class token columns + pr_
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV8Db(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const cols = db.all<{ name: string }>('PRAGMA table_info(pr_review_runs)').map((c) => c.name);
     assert.ok(cols.includes('task_id'), 'task_id must exist in pr_review_runs after v9 migration');
@@ -1553,19 +1555,19 @@ describe('schema upgrade — v8 -> v9 migration (cache-class token columns + pr_
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV8Db(dbPath);
 
-    const db1 = new TrajectoryDB(dbPath);
+    const db1 = new TrajectoryDB(dbPath, undefined, MIGRATE);
     db1.close();
 
     const firstCount = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     ).length;
     assert.equal(firstCount, 1, 'first v9 upgrade creates exactly one backup');
 
-    const db2 = new TrajectoryDB(dbPath);
+    const db2 = new TrajectoryDB(dbPath, undefined, MIGRATE);
     db2.close();
 
     const secondCount = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     ).length;
     assert.equal(secondCount, 1, 'reopening at v9 must not create another backup');
   });
@@ -1574,7 +1576,7 @@ describe('schema upgrade — v8 -> v9 migration (cache-class token columns + pr_
     const tmpDir = makeTmpDir();
     const dbPath = join(tmpDir, 'trajectory.db');
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     db.run(
       `INSERT INTO issues (objective, description, status, created_at, updated_at) VALUES ('test', '', 'open', datetime('now'), datetime('now'))`,
@@ -1663,13 +1665,13 @@ describe('schema upgrade — v9 -> v10 migration (prompt_bearing column)', () =>
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV9Db(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const meta = db.get<{ schema_version: number }>(
       'SELECT schema_version FROM plugin_meta LIMIT 1',
     );
     assert.ok(meta, 'plugin_meta row required');
-    assert.equal(meta.schema_version, 40, 'schema_version must be 40 after v9->v10 migration');
+    assert.equal(meta.schema_version, 76, 'schema_version must be 76 after v9->v10 migration');
 
     const cols = db.all<{ name: string }>('PRAGMA table_info(tasks)').map((c) => c.name);
     assert.ok(cols.includes('prompt_bearing'), 'tasks.prompt_bearing must exist after migration');
@@ -1682,7 +1684,7 @@ describe('schema upgrade — v9 -> v10 migration (prompt_bearing column)', () =>
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV9Db(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const task = db.get<{ prompt_bearing: number }>('SELECT prompt_bearing FROM tasks WHERE id = 1');
     assert.ok(task, 'seeded task must survive migration');
@@ -1696,7 +1698,7 @@ describe('schema upgrade — v9 -> v10 migration (prompt_bearing column)', () =>
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV9Db(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     db.run(
       `INSERT INTO tasks (issue_id, branch_id, description, status, spec_body, prompt_bearing, created_at, updated_at)
@@ -1717,19 +1719,19 @@ describe('schema upgrade — v9 -> v10 migration (prompt_bearing column)', () =>
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV9Db(dbPath);
 
-    const db1 = new TrajectoryDB(dbPath);
+    const db1 = new TrajectoryDB(dbPath, undefined, MIGRATE);
     db1.close();
 
     const firstCount = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     ).length;
     assert.equal(firstCount, 1, 'first v10 upgrade creates exactly one backup');
 
-    const db2 = new TrajectoryDB(dbPath);
+    const db2 = new TrajectoryDB(dbPath, undefined, MIGRATE);
     db2.close();
 
     const secondCount = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     ).length;
     assert.equal(secondCount, 1, 'reopening at v10 must not create another backup');
   });
@@ -1738,12 +1740,12 @@ describe('schema upgrade — v9 -> v10 migration (prompt_bearing column)', () =>
     const tmpDir = makeTmpDir();
     const dbPath = join(tmpDir, 'trajectory.db');
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const meta = db.get<{ schema_version: number }>(
       'SELECT schema_version FROM plugin_meta LIMIT 1',
     );
-    assert.equal(meta?.schema_version, 40, 'fresh DB schema_version must be 40');
+    assert.equal(meta?.schema_version, 76, 'fresh DB schema_version must be 76');
 
     const cols = db.all<{ name: string }>('PRAGMA table_info(tasks)').map((c) => c.name);
     assert.ok(cols.includes('prompt_bearing'), 'prompt_bearing must exist in fresh DB');
@@ -1818,13 +1820,13 @@ describe('schema upgrade — v10 -> v11 migration (per-repo target_branch column
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV10Db(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const meta = db.get<{ schema_version: number }>(
       'SELECT schema_version FROM plugin_meta LIMIT 1',
     );
     assert.ok(meta, 'plugin_meta row required');
-    assert.equal(meta.schema_version, 40, 'schema_version must be 40 after v10->v11 migration');
+    assert.equal(meta.schema_version, 76, 'schema_version must be 76 after v10->v11 migration');
 
     const cols = db.all<{ name: string }>('PRAGMA table_info(repos)').map((c) => c.name);
     assert.ok(cols.includes('target_branch'), 'repos.target_branch must exist after migration');
@@ -1839,7 +1841,7 @@ describe('schema upgrade — v10 -> v11 migration (per-repo target_branch column
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV10Db(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const row = db.get<{
       target_branch: string | null;
@@ -1883,7 +1885,7 @@ describe('schema upgrade — v10 -> v11 migration (per-repo target_branch column
     `);
     raw.close();
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const row = db.get<{ target_branch: string | null }>(
       'SELECT target_branch FROM repos WHERE name = ?', ['bare-repo'],
@@ -1899,19 +1901,19 @@ describe('schema upgrade — v10 -> v11 migration (per-repo target_branch column
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV10Db(dbPath);
 
-    const db1 = new TrajectoryDB(dbPath);
+    const db1 = new TrajectoryDB(dbPath, undefined, MIGRATE);
     db1.close();
 
     const firstCount = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     ).length;
     assert.equal(firstCount, 1, 'first v11 upgrade creates exactly one backup');
 
-    const db2 = new TrajectoryDB(dbPath);
+    const db2 = new TrajectoryDB(dbPath, undefined, MIGRATE);
     db2.close();
 
     const secondCount = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     ).length;
     assert.equal(secondCount, 1, 'reopening at v11 must not create another backup');
   });
@@ -1920,12 +1922,12 @@ describe('schema upgrade — v10 -> v11 migration (per-repo target_branch column
     const tmpDir = makeTmpDir();
     const dbPath = join(tmpDir, 'trajectory.db');
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const meta = db.get<{ schema_version: number }>(
       'SELECT schema_version FROM plugin_meta LIMIT 1',
     );
-    assert.equal(meta?.schema_version, 40, 'fresh DB schema_version must be 40');
+    assert.equal(meta?.schema_version, 76, 'fresh DB schema_version must be 76');
 
     const cols = db.all<{ name: string }>('PRAGMA table_info(repos)').map((c) => c.name);
     assert.ok(cols.includes('target_branch'), 'target_branch must exist in fresh DB repos table');
@@ -2013,26 +2015,26 @@ function seedV11Db(dbPath: string): void {
 }
 
 describe('schema upgrade — v11 -> v12 migration (usage_baseline_json column)', () => {
-  it('v11 DB upgrades through v12 to v40; usage_baseline_json is dropped again at v31', () => {
+  it('v11 DB upgrades through v12 to v56; usage_baseline_json is dropped again at v31', () => {
     const tmpDir = makeTmpDir();
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV11Db(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const meta = db.get<{ schema_version: number }>(
       'SELECT schema_version FROM plugin_meta LIMIT 1',
     );
     assert.ok(meta, 'plugin_meta row required');
-    assert.equal(meta.schema_version, 40, 'schema_version must be 40 after v11->v12 migration');
+    assert.equal(meta.schema_version, 76, 'schema_version must be 76 after v11->v12 migration');
 
     const cols = db.all<{ name: string }>('PRAGMA table_info(agent_runs)').map((c) => c.name);
     assert.ok(!cols.includes('usage_baseline_json'), 'usage_baseline_json is dropped by the v31 step of the chain');
 
     const backups = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     );
-    assert.equal(backups.length, 1, 'exactly one .pre-v40 backup must be written on upgrade');
+    assert.equal(backups.length, 1, 'exactly one .pre-v76 backup must be written on upgrade');
 
     db.close();
   });
@@ -2042,7 +2044,7 @@ describe('schema upgrade — v11 -> v12 migration (usage_baseline_json column)',
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV11Db(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const run = db.get<{ id: number }>('SELECT id FROM agent_runs WHERE id = 1');
     assert.ok(run, 'seeded agent_run must survive migration');
@@ -2055,19 +2057,19 @@ describe('schema upgrade — v11 -> v12 migration (usage_baseline_json column)',
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV11Db(dbPath);
 
-    const db1 = new TrajectoryDB(dbPath);
+    const db1 = new TrajectoryDB(dbPath, undefined, MIGRATE);
     db1.close();
 
     const firstCount = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     ).length;
     assert.equal(firstCount, 1, 'first v12 upgrade creates exactly one backup');
 
-    const db2 = new TrajectoryDB(dbPath);
+    const db2 = new TrajectoryDB(dbPath, undefined, MIGRATE);
     db2.close();
 
     const secondCount = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     ).length;
     assert.equal(secondCount, 1, 'reopening at v12 must not create another backup');
   });
@@ -2076,12 +2078,12 @@ describe('schema upgrade — v11 -> v12 migration (usage_baseline_json column)',
     const tmpDir = makeTmpDir();
     const dbPath = join(tmpDir, 'trajectory.db');
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const meta = db.get<{ schema_version: number }>(
       'SELECT schema_version FROM plugin_meta LIMIT 1',
     );
-    assert.equal(meta?.schema_version, 40, 'fresh DB schema_version must be 40');
+    assert.equal(meta?.schema_version, 76, 'fresh DB schema_version must be 76');
 
     const cols = db.all<{ name: string }>('PRAGMA table_info(agent_runs)').map((c) => c.name);
     assert.ok(!cols.includes('usage_baseline_json'), 'usage_baseline_json must not exist in a fresh DB');
@@ -2146,22 +2148,22 @@ describe('schema upgrade — v12 -> v13 migration (typed files/verification colu
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV12Db(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const meta = db.get<{ schema_version: number }>(
       'SELECT schema_version FROM plugin_meta LIMIT 1',
     );
     assert.ok(meta, 'plugin_meta row required');
-    assert.equal(meta.schema_version, 40, 'schema_version must be 40 after v12->v13 migration');
+    assert.equal(meta.schema_version, 76, 'schema_version must be 76 after v12->v13 migration');
 
     const cols = db.all<{ name: string }>('PRAGMA table_info(tasks)').map((c) => c.name);
     assert.ok(cols.includes('files'), 'tasks.files must exist after migration');
     assert.ok(cols.includes('verification'), 'tasks.verification must exist after migration');
 
     const backups = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     );
-    assert.equal(backups.length, 1, 'exactly one .pre-v40 backup must be written on upgrade');
+    assert.equal(backups.length, 1, 'exactly one .pre-v76 backup must be written on upgrade');
 
     db.close();
   });
@@ -2171,7 +2173,7 @@ describe('schema upgrade — v12 -> v13 migration (typed files/verification colu
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV12Db(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const row = db.get<{ id: number; files: string; verification: string }>(
       'SELECT id, files, verification FROM tasks WHERE id = 1',
@@ -2192,19 +2194,19 @@ describe('schema upgrade — v12 -> v13 migration (typed files/verification colu
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV12Db(dbPath);
 
-    const db1 = new TrajectoryDB(dbPath);
+    const db1 = new TrajectoryDB(dbPath, undefined, MIGRATE);
     db1.close();
 
     const firstCount = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     ).length;
     assert.equal(firstCount, 1, 'first v13 upgrade creates exactly one backup');
 
-    const db2 = new TrajectoryDB(dbPath);
+    const db2 = new TrajectoryDB(dbPath, undefined, MIGRATE);
     db2.close();
 
     const secondCount = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     ).length;
     assert.equal(secondCount, 1, 'reopening at v13 must not create another backup');
   });
@@ -2213,12 +2215,12 @@ describe('schema upgrade — v12 -> v13 migration (typed files/verification colu
     const tmpDir = makeTmpDir();
     const dbPath = join(tmpDir, 'trajectory.db');
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const meta = db.get<{ schema_version: number }>(
       'SELECT schema_version FROM plugin_meta LIMIT 1',
     );
-    assert.equal(meta?.schema_version, 40, 'fresh DB schema_version must be 40');
+    assert.equal(meta?.schema_version, 76, 'fresh DB schema_version must be 76');
 
     const cols = db.all<{ name: string }>('PRAGMA table_info(tasks)').map((c) => c.name);
     assert.ok(cols.includes('files'), 'files must exist in fresh DB tasks');
@@ -2274,13 +2276,13 @@ describe('schema upgrade — v13 -> v14 migration (cheatcode install stage, #659
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV13Db(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const meta = db.get<{ schema_version: number }>(
       'SELECT schema_version FROM plugin_meta LIMIT 1',
     );
     assert.ok(meta, 'plugin_meta row required');
-    assert.equal(meta.schema_version, 40, 'schema_version must be 40 after v13->v14 migration');
+    assert.equal(meta.schema_version, 76, 'schema_version must be 76 after v13->v14 migration');
 
     for (const t of ['cheatcodes', 'cheatcode_attachments']) {
       const row = db.get<{ name: string }>(
@@ -2291,9 +2293,9 @@ describe('schema upgrade — v13 -> v14 migration (cheatcode install stage, #659
     }
 
     const backups = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     );
-    assert.equal(backups.length, 1, 'exactly one .pre-v40 backup must be written on upgrade');
+    assert.equal(backups.length, 1, 'exactly one .pre-v76 backup must be written on upgrade');
 
     db.close();
   });
@@ -2303,19 +2305,19 @@ describe('schema upgrade — v13 -> v14 migration (cheatcode install stage, #659
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV13Db(dbPath);
 
-    const db1 = new TrajectoryDB(dbPath);
+    const db1 = new TrajectoryDB(dbPath, undefined, MIGRATE);
     db1.close();
 
     const firstCount = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     ).length;
     assert.equal(firstCount, 1, 'first v18 upgrade creates exactly one backup');
 
-    const db2 = new TrajectoryDB(dbPath);
+    const db2 = new TrajectoryDB(dbPath, undefined, MIGRATE);
     db2.close();
 
     const secondCount = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     ).length;
     assert.equal(secondCount, 1, 'reopening at v18 must not create another backup');
   });
@@ -2325,7 +2327,7 @@ describe('schema upgrade — v13 -> v14 migration (cheatcode install stage, #659
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV13Db(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const cc = db.run(
       `INSERT INTO cheatcodes (name, kind, source_url, version, trust_tier, status, installed_at)
@@ -2398,21 +2400,21 @@ describe('schema upgrade — v14 -> v15 migration (cheatcode install scope, #659
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV14Db(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const meta = db.get<{ schema_version: number }>(
       'SELECT schema_version FROM plugin_meta LIMIT 1',
     );
     assert.ok(meta, 'plugin_meta row required');
-    assert.equal(meta.schema_version, 40, 'schema_version must be 40 after v14->v15 migration');
+    assert.equal(meta.schema_version, 76, 'schema_version must be 76 after v14->v15 migration');
 
     const cols = db.all<{ name: string }>('PRAGMA table_info(cheatcodes)').map((c) => c.name);
     assert.ok(cols.includes('scope'), 'cheatcodes.scope must exist after migration');
 
     const backups = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     );
-    assert.equal(backups.length, 1, 'exactly one .pre-v40 backup must be written on upgrade');
+    assert.equal(backups.length, 1, 'exactly one .pre-v76 backup must be written on upgrade');
 
     db.close();
   });
@@ -2422,7 +2424,7 @@ describe('schema upgrade — v14 -> v15 migration (cheatcode install scope, #659
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV14Db(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const row = db.get<{ name: string; scope: string; origin: string }>(
       `SELECT name, scope, origin FROM cheatcodes WHERE name = 'pdf'`,
@@ -2439,19 +2441,19 @@ describe('schema upgrade — v14 -> v15 migration (cheatcode install scope, #659
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV14Db(dbPath);
 
-    const db1 = new TrajectoryDB(dbPath);
+    const db1 = new TrajectoryDB(dbPath, undefined, MIGRATE);
     db1.close();
 
     const firstCount = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     ).length;
     assert.equal(firstCount, 1, 'first v18 upgrade creates exactly one backup');
 
-    const db2 = new TrajectoryDB(dbPath);
+    const db2 = new TrajectoryDB(dbPath, undefined, MIGRATE);
     db2.close();
 
     const secondCount = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     ).length;
     assert.equal(secondCount, 1, 'reopening at v18 must not create another backup');
   });
@@ -2524,13 +2526,13 @@ describe('schema upgrade — v15 -> v16 migration (drop dead rules + rule_invoca
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV15Db(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const meta = db.get<{ schema_version: number }>(
       'SELECT schema_version FROM plugin_meta LIMIT 1',
     );
     assert.ok(meta, 'plugin_meta row required');
-    assert.equal(meta.schema_version, 40, 'schema_version must be 40 after v15->v16 migration');
+    assert.equal(meta.schema_version, 76, 'schema_version must be 76 after v15->v16 migration');
 
     for (const t of ['rules', 'rule_invocations']) {
       const row = db.get<{ name: string }>(
@@ -2541,9 +2543,9 @@ describe('schema upgrade — v15 -> v16 migration (drop dead rules + rule_invoca
     }
 
     const backups = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     );
-    assert.equal(backups.length, 1, 'exactly one .pre-v40 backup must be written on upgrade');
+    assert.equal(backups.length, 1, 'exactly one .pre-v76 backup must be written on upgrade');
 
     db.close();
   });
@@ -2553,19 +2555,19 @@ describe('schema upgrade — v15 -> v16 migration (drop dead rules + rule_invoca
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV15Db(dbPath);
 
-    const db1 = new TrajectoryDB(dbPath);
+    const db1 = new TrajectoryDB(dbPath, undefined, MIGRATE);
     db1.close();
 
     const firstCount = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     ).length;
     assert.equal(firstCount, 1, 'first v18 upgrade creates exactly one backup');
 
-    const db2 = new TrajectoryDB(dbPath);
+    const db2 = new TrajectoryDB(dbPath, undefined, MIGRATE);
     db2.close();
 
     const secondCount = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     ).length;
     assert.equal(secondCount, 1, 'reopening at v18 must not create another backup');
   });
@@ -2619,13 +2621,13 @@ describe('schema upgrade — v16 -> v17 migration (drop dead commands catalog, #
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV16Db(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const meta = db.get<{ schema_version: number }>(
       'SELECT schema_version FROM plugin_meta LIMIT 1',
     );
     assert.ok(meta, 'plugin_meta row required');
-    assert.equal(meta.schema_version, 40, 'schema_version must be 40 after chained v16->v18 migration');
+    assert.equal(meta.schema_version, 76, 'schema_version must be 76 after chained v16->v18 migration');
 
     const row = db.get<{ name: string }>(
       "SELECT name FROM sqlite_master WHERE type='table' AND name='commands'",
@@ -2633,9 +2635,9 @@ describe('schema upgrade — v16 -> v17 migration (drop dead commands catalog, #
     assert.equal(row, undefined, 'commands table must be dropped after migration');
 
     const backups = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     );
-    assert.equal(backups.length, 1, 'exactly one .pre-v40 backup must be written on upgrade');
+    assert.equal(backups.length, 1, 'exactly one .pre-v76 backup must be written on upgrade');
 
     db.close();
   });
@@ -2645,19 +2647,19 @@ describe('schema upgrade — v16 -> v17 migration (drop dead commands catalog, #
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV16Db(dbPath);
 
-    const db1 = new TrajectoryDB(dbPath);
+    const db1 = new TrajectoryDB(dbPath, undefined, MIGRATE);
     db1.close();
 
     const firstCount = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     ).length;
     assert.equal(firstCount, 1, 'first v18 upgrade creates exactly one backup');
 
-    const db2 = new TrajectoryDB(dbPath);
+    const db2 = new TrajectoryDB(dbPath, undefined, MIGRATE);
     db2.close();
 
     const secondCount = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     ).length;
     assert.equal(secondCount, 1, 'reopening at v18 must not create another backup');
   });
@@ -2725,13 +2727,13 @@ describe('schema upgrade — v17 -> v19 chain (drop dead skill stats #97, then u
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV17Db(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const meta = db.get<{ schema_version: number }>(
       'SELECT schema_version FROM plugin_meta LIMIT 1',
     );
     assert.ok(meta, 'plugin_meta row required');
-    assert.equal(meta.schema_version, 40, 'schema_version must be 40 after the v17->v19 chain');
+    assert.equal(meta.schema_version, 76, 'schema_version must be 76 after the v17->v19 chain');
 
     // skills is gone; cheatcodes is the unified registry.
     const skillsTable = db.get<{ name: string }>(
@@ -2766,9 +2768,9 @@ describe('schema upgrade — v17 -> v19 chain (drop dead skill stats #97, then u
     assert.equal(violations.length, 0, 'no dangling FKs after the unification');
 
     const backups = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     );
-    assert.equal(backups.length, 1, 'exactly one .pre-v40 backup must be written on upgrade');
+    assert.equal(backups.length, 1, 'exactly one .pre-v76 backup must be written on upgrade');
 
     db.close();
   });
@@ -2778,19 +2780,19 @@ describe('schema upgrade — v17 -> v19 chain (drop dead skill stats #97, then u
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV17Db(dbPath);
 
-    const db1 = new TrajectoryDB(dbPath);
+    const db1 = new TrajectoryDB(dbPath, undefined, MIGRATE);
     db1.close();
 
     const firstCount = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     ).length;
     assert.equal(firstCount, 1, 'first v18 upgrade creates exactly one backup');
 
-    const db2 = new TrajectoryDB(dbPath);
+    const db2 = new TrajectoryDB(dbPath, undefined, MIGRATE);
     db2.close();
 
     const secondCount = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     ).length;
     assert.equal(secondCount, 1, 'reopening at v18 must not create another backup');
   });
@@ -2882,12 +2884,12 @@ describe('schema upgrade — v18 -> v19 migration (unify skills into cheatcodes,
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV18Db(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const meta = db.get<{ schema_version: number }>(
       'SELECT schema_version FROM plugin_meta LIMIT 1',
     );
-    assert.equal(meta!.schema_version, 40, 'schema_version must be 40 after the v18->v19->v20 chain');
+    assert.equal(meta!.schema_version, 76, 'schema_version must be 76 after the v18->v19->v20 chain');
 
     assert.equal(
       db.get<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table' AND name='skills'"),
@@ -2921,9 +2923,9 @@ describe('schema upgrade — v18 -> v19 migration (unify skills into cheatcodes,
     assert.equal(violations.length, 0, 'no dangling FKs after the unification');
 
     const backups = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     );
-    assert.equal(backups.length, 1, 'exactly one .pre-v40 backup written');
+    assert.equal(backups.length, 1, 'exactly one .pre-v76 backup written');
 
     db.close();
   });
@@ -2933,18 +2935,18 @@ describe('schema upgrade — v18 -> v19 migration (unify skills into cheatcodes,
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV18Db(dbPath);
 
-    const db1 = new TrajectoryDB(dbPath);
+    const db1 = new TrajectoryDB(dbPath, undefined, MIGRATE);
     const firstCount = db1.get<{ n: number }>('SELECT COUNT(*) AS n FROM cheatcodes')!.n;
     db1.close();
 
-    const db2 = new TrajectoryDB(dbPath);
+    const db2 = new TrajectoryDB(dbPath, undefined, MIGRATE);
     const secondCount = db2.get<{ n: number }>('SELECT COUNT(*) AS n FROM cheatcodes')!.n;
     db2.close();
 
     assert.equal(firstCount, secondCount, 'row count is stable across re-opens');
 
     const backups = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     ).length;
     assert.equal(backups, 1, 'reopening at v19 must not create another backup');
   });
@@ -3025,12 +3027,12 @@ describe('schema upgrade — v19 -> v20 migration (correct builtin-skill seed dr
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV19Db(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const meta = db.get<{ schema_version: number }>(
       'SELECT schema_version FROM plugin_meta LIMIT 1',
     );
-    assert.equal(meta!.schema_version, 40, 'schema_version must be 40 after v19->v20');
+    assert.equal(meta!.schema_version, 76, 'schema_version must be 76 after v19->v20');
 
     const dead = db.get<{ name: string }>(
       "SELECT name FROM cheatcodes WHERE name = 'tmb_agent-creator'",
@@ -3055,9 +3057,9 @@ describe('schema upgrade — v19 -> v20 migration (correct builtin-skill seed dr
     assert.equal(violations.length, 0, 'no dangling FKs after the seed correction');
 
     const backups = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     );
-    assert.equal(backups.length, 1, 'exactly one .pre-v40 backup written');
+    assert.equal(backups.length, 1, 'exactly one .pre-v76 backup written');
 
     db.close();
   });
@@ -3067,11 +3069,11 @@ describe('schema upgrade — v19 -> v20 migration (correct builtin-skill seed dr
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV19Db(dbPath);
 
-    const db1 = new TrajectoryDB(dbPath);
+    const db1 = new TrajectoryDB(dbPath, undefined, MIGRATE);
     const firstCount = db1.get<{ n: number }>('SELECT COUNT(*) AS n FROM cheatcodes')!.n;
     db1.close();
 
-    const db2 = new TrajectoryDB(dbPath);
+    const db2 = new TrajectoryDB(dbPath, undefined, MIGRATE);
     const secondCount = db2.get<{ n: number }>('SELECT COUNT(*) AS n FROM cheatcodes')!.n;
     const stillGone = db2.get<{ name: string }>(
       "SELECT name FROM cheatcodes WHERE name = 'tmb_agent-creator'",
@@ -3086,7 +3088,7 @@ describe('schema upgrade — v19 -> v20 migration (correct builtin-skill seed dr
     assert.ok(stillPresent, 'tmb_cheatcode stays present on re-open');
 
     const backups = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     ).length;
     assert.equal(backups, 1, 'reopening at v21 must not create another backup');
   });
@@ -3164,12 +3166,12 @@ describe('schema upgrade — v20 -> v21 migration (retire skill_invocations, #11
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV20Db(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const meta = db.get<{ schema_version: number }>(
       'SELECT schema_version FROM plugin_meta LIMIT 1',
     );
-    assert.equal(meta!.schema_version, 40, 'schema_version must be 40 after the v20->v21->v22 chain');
+    assert.equal(meta!.schema_version, 76, 'schema_version must be 76 after the v20->v21->v22 chain');
 
     const invocationsTable = db.get<{ name: string }>(
       "SELECT name FROM sqlite_master WHERE type='table' AND name='skill_invocations'",
@@ -3185,9 +3187,9 @@ describe('schema upgrade — v20 -> v21 migration (retire skill_invocations, #11
     assert.equal(violations.length, 0, 'no dangling FKs after dropping skill_invocations');
 
     const backups = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     );
-    assert.equal(backups.length, 1, 'exactly one .pre-v40 backup written');
+    assert.equal(backups.length, 1, 'exactly one .pre-v76 backup written');
 
     db.close();
   });
@@ -3197,10 +3199,10 @@ describe('schema upgrade — v20 -> v21 migration (retire skill_invocations, #11
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV20Db(dbPath);
 
-    const db1 = new TrajectoryDB(dbPath);
+    const db1 = new TrajectoryDB(dbPath, undefined, MIGRATE);
     db1.close();
 
-    const db2 = new TrajectoryDB(dbPath);
+    const db2 = new TrajectoryDB(dbPath, undefined, MIGRATE);
     const stillGone = db2.get<{ name: string }>(
       "SELECT name FROM sqlite_master WHERE type='table' AND name='skill_invocations'",
     );
@@ -3209,7 +3211,7 @@ describe('schema upgrade — v20 -> v21 migration (retire skill_invocations, #11
     assert.equal(stillGone, undefined, 'skill_invocations stays gone on re-open');
 
     const backups = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     ).length;
     assert.equal(backups, 1, 'reopening at v21 must not create another backup');
   });
@@ -3257,12 +3259,12 @@ describe('schema upgrade — v21 -> v22 migration (issues.milestone, #83/#763)',
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV21Db(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const meta = db.get<{ schema_version: number }>(
       'SELECT schema_version FROM plugin_meta LIMIT 1',
     );
-    assert.equal(meta!.schema_version, 40, 'schema_version must be 40 after v21->v22');
+    assert.equal(meta!.schema_version, 76, 'schema_version must be 76 after v21->v22');
 
     const cols = db.all<{ name: string }>('PRAGMA table_info(issues)').map((c) => c.name);
     assert.ok(cols.includes('milestone'), 'issues.milestone column must exist after v21->v22');
@@ -3275,9 +3277,9 @@ describe('schema upgrade — v21 -> v22 migration (issues.milestone, #83/#763)',
     assert.equal(row!.milestone, null, 'existing rows backfill milestone to NULL');
 
     const backups = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     );
-    assert.equal(backups.length, 1, 'exactly one .pre-v40 backup written');
+    assert.equal(backups.length, 1, 'exactly one .pre-v76 backup written');
 
     db.close();
   });
@@ -3287,16 +3289,16 @@ describe('schema upgrade — v21 -> v22 migration (issues.milestone, #83/#763)',
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV21Db(dbPath);
 
-    const db1 = new TrajectoryDB(dbPath);
+    const db1 = new TrajectoryDB(dbPath, undefined, MIGRATE);
     db1.close();
 
-    const db2 = new TrajectoryDB(dbPath);
+    const db2 = new TrajectoryDB(dbPath, undefined, MIGRATE);
     const cols = db2.all<{ name: string }>('PRAGMA table_info(issues)').map((c) => c.name);
     db2.close();
     assert.ok(cols.includes('milestone'), 'milestone column stays on re-open');
 
     const backups = readdirSync(dirname(dbPath)).filter(
-      (f) => f.startsWith(basename(dbPath) + '.pre-v40.') && f.endsWith('.bak'),
+      (f) => f.startsWith(basename(dbPath) + '.pre-v76.') && f.endsWith('.bak'),
     ).length;
     assert.equal(backups, 1, 'reopening at v25 must not create another backup');
   });
@@ -3312,12 +3314,12 @@ describe('schema upgrade — v22 -> v23 repos-centric migration (#155)', () => {
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV21Db(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const meta = db.get<{ schema_version: number }>(
       'SELECT schema_version FROM plugin_meta LIMIT 1',
     );
-    assert.equal(meta!.schema_version, 40, 'schema_version must be 40 after v22->v23');
+    assert.equal(meta!.schema_version, 76, 'schema_version must be 76 after v22->v23');
 
     const milestonesExists = db.get<{ name: string }>(
       "SELECT name FROM sqlite_master WHERE type='table' AND name='milestones'",
@@ -3424,12 +3426,12 @@ describe('schema upgrade — v23 -> v24 cheatcode registry integrity (#150/#152)
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV23Cheatcodes(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const meta = db.get<{ schema_version: number }>(
       'SELECT schema_version FROM plugin_meta LIMIT 1',
     );
-    assert.equal(meta!.schema_version, 40, 'schema_version must be 40 after the v23->v24->v25 chain');
+    assert.equal(meta!.schema_version, 76, 'schema_version must be 76 after the v23->v24->v25 chain');
 
     // (#150) Every scan_discovered garbage row is gone.
     const garbage = db.all<{ name: string }>(
@@ -3520,12 +3522,12 @@ describe('schema upgrade — v24 -> v25 split tmb_push-triage (#161)', () => {
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV24PushTriage(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const meta = db.get<{ schema_version: number }>(
       'SELECT schema_version FROM plugin_meta LIMIT 1',
     );
-    assert.equal(meta!.schema_version, 40, 'schema_version must be 40 after v24->v25');
+    assert.equal(meta!.schema_version, 76, 'schema_version must be 76 after v24->v25');
 
     const dead = db.get<{ name: string }>(
       "SELECT name FROM cheatcodes WHERE name = 'tmb_push-triage' AND origin = 'builtin'",
@@ -3559,8 +3561,8 @@ describe('schema upgrade — v24 -> v25 split tmb_push-triage (#161)', () => {
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV24PushTriage(dbPath);
 
-    new TrajectoryDB(dbPath).close();
-    const db = new TrajectoryDB(dbPath);
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const rows = db.all<{ name: string }>(
       "SELECT name FROM cheatcodes WHERE name IN ('tmb_push-gate','tmb_comment-triage') ORDER BY name",
@@ -3623,7 +3625,7 @@ function seedV25ValidationAttempts(dbPath: string): void {
 
   const ins = db.prepare(
     `INSERT INTO validation_attempts (task_id, attempt_n, agent, verdict, feedback, subagent_session_id, repo, created_at)
-     VALUES (?, ?, 'pr-reviewer', ?, ?, ?, 'plugin', datetime('now'))`,
+     VALUES (?, ?, 'code-reviewer', ?, ?, ?, 'plugin', datetime('now'))`,
   );
   ins.run(1, 1, 'pass', 'MCP available: yes\nLGTM', 'sess-a');
   ins.run(2, 1, 'fail', 'MCP available: no — honor-system fallback\nMCP was down', 'sess-b');
@@ -3638,12 +3640,12 @@ describe('schema upgrade — v25 -> v26 typed mcp_available (#157)', () => {
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV25ValidationAttempts(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const meta = db.get<{ schema_version: number }>(
       'SELECT schema_version FROM plugin_meta LIMIT 1',
     );
-    assert.equal(meta!.schema_version, 40, 'schema_version must be 40 after v25->v26');
+    assert.equal(meta!.schema_version, 76, 'schema_version must be 76 after v25->v26');
 
     const cols = db.all<{ name: string }>('PRAGMA table_info(validation_attempts)');
     assert.ok(cols.some((c) => c.name === 'mcp_available'), 'mcp_available column must exist post-migration');
@@ -3671,7 +3673,7 @@ describe('schema upgrade — v25 -> v26 typed mcp_available (#157)', () => {
     // Free-prose feedback that the old CHECK would have rejected now inserts cleanly.
     db.run(
       `INSERT INTO validation_attempts (task_id, attempt_n, agent, verdict, feedback, mcp_available, created_at)
-       VALUES (3, 1, 'pr-reviewer', 'pass', 'arbitrary prose with no prefix', 1, datetime('now'))`,
+       VALUES (3, 1, 'code-reviewer', 'pass', 'arbitrary prose with no prefix', 1, datetime('now'))`,
     );
     const prose = db.get<{ feedback: string }>(
       'SELECT feedback FROM validation_attempts WHERE task_id = 3 AND attempt_n = 1',
@@ -3686,8 +3688,8 @@ describe('schema upgrade — v25 -> v26 typed mcp_available (#157)', () => {
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV25ValidationAttempts(dbPath);
 
-    new TrajectoryDB(dbPath).close();
-    const db = new TrajectoryDB(dbPath);
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const count = db.get<{ n: number }>('SELECT COUNT(*) AS n FROM validation_attempts');
     assert.equal(count!.n, 2, 'the two seeded rows survive a second open');
@@ -3733,12 +3735,12 @@ describe('schema upgrade — v26 -> v27 repos is sole source of truth (#980)', (
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV26PolicyKeys(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const meta = db.get<{ schema_version: number }>(
       'SELECT schema_version FROM plugin_meta LIMIT 1',
     );
-    assert.equal(meta!.schema_version, 40, 'schema_version must be 40 after v26->v27');
+    assert.equal(meta!.schema_version, 76, 'schema_version must be 76 after v26->v27');
 
     // The four keys are gone from plugin_config.
     for (const key of ['pr_target', 'branching_model', 'protected_branches', 'remotes']) {
@@ -3769,7 +3771,7 @@ describe('schema upgrade — v26 -> v27 repos is sole source of truth (#980)', (
     assert.equal(repo!.protected_branches, '["main","dev"]', 'protected_branches drained from global');
     assert.deepEqual(
       remotesView(repoRemotes(db, 'plugin')),
-      [{ name: 'origin', provider: 'github', url: 'https://github.com/x/plugin' }],
+      [{ name: 'origin', provider: 'github', url: 'https://github.com/x/plugin', sync: true }],
       'remotes drained from global, then into repo_remotes at v35',
     );
 
@@ -3788,7 +3790,7 @@ describe('schema upgrade — v26 -> v27 repos is sole source of truth (#980)', (
     );
     raw.close();
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const repo = db.get<{ target_branch: string | null; branching_model: string | null }>(
       'SELECT target_branch, branching_model FROM repos WHERE name = ?',
@@ -3805,8 +3807,8 @@ describe('schema upgrade — v26 -> v27 repos is sole source of truth (#980)', (
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV26PolicyKeys(dbPath);
 
-    new TrajectoryDB(dbPath).close();
-    const db = new TrajectoryDB(dbPath);
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const remaining = db.get<{ n: number }>(
       "SELECT COUNT(*) AS n FROM plugin_config WHERE key IN ('pr_target','branching_model','protected_branches','remotes')",
@@ -3836,7 +3838,7 @@ function seedV27NoLabels(dbPath: string): void {
 }
 
 describe('schema upgrade — v27 -> v28 issues.labels column (#53)', () => {
-  it('adds the nullable labels column and lands schema_version at 40', () => {
+  it('adds the nullable labels column and lands schema_version at 76', () => {
     const tmpDir = makeTmpDir();
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV27NoLabels(dbPath);
@@ -3849,12 +3851,12 @@ describe('schema upgrade — v27 -> v28 issues.labels column (#53)', () => {
     assert.ok(!preCols.includes('labels'), 'seed must not carry the labels column');
     pre.close();
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     const meta = db.get<{ schema_version: number }>(
       'SELECT schema_version FROM plugin_meta LIMIT 1',
     );
-    assert.equal(meta!.schema_version, 40, 'schema_version must be 40 after v27->v28');
+    assert.equal(meta!.schema_version, 76, 'schema_version must be 76 after v27->v28');
 
     const cols = db.all<{ name: string }>('PRAGMA table_info(issues)').map((c) => c.name);
     assert.ok(cols.includes('labels'), 'v27->v28 must add issues.labels');
@@ -3894,9 +3896,9 @@ function seedV28(dbPath: string): void {
     INSERT INTO tasks (id, issue_id, branch_id, description, status, attempts, repo, created_at, updated_at)
       VALUES (11, 6, 'fix/b', 'b', 'running', 0, 'plugin', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
     INSERT INTO validation_attempts (task_id, attempt_n, agent, verdict, feedback, mcp_available, repo, created_at)
-      VALUES (10, 1, 'pr-reviewer', 'fail', 'nope', 1, 'plugin', '2026-01-01T00:00:00.000Z');
+      VALUES (10, 1, 'code-reviewer', 'fail', 'nope', 1, 'plugin', '2026-01-01T00:00:00.000Z');
     INSERT INTO validation_attempts (task_id, attempt_n, agent, verdict, feedback, mcp_available, repo, created_at)
-      VALUES (10, 2, 'pr-reviewer', 'pass', 'ok', 0, 'plugin', '2026-01-02T00:00:00.000Z');
+      VALUES (10, 2, 'code-reviewer', 'pass', 'ok', 0, 'plugin', '2026-01-02T00:00:00.000Z');
     INSERT INTO discussions (id, issue_id, author, kind, body, repo, created_at)
       VALUES (20, 5, 'bro', 'decision', 'pick the flamingo approach', 'plugin', '2026-01-01T00:00:00.000Z');
     INSERT INTO discussions (id, issue_id, author, kind, body, repo, created_at)
@@ -3919,13 +3921,13 @@ describe('schema upgrade — v28 -> v29 constraints, drops, cursor-only pr_revie
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV28(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
     assertV29Shape(db);
 
     assert.equal(
-      readdirSync(tmpDir).filter((f) => f.includes('.pre-v40.') && f.endsWith('.bak')).length,
+      readdirSync(tmpDir).filter((f) => f.includes('.pre-v76.') && f.endsWith('.bak')).length,
       1,
-      'exactly one pre-v40 backup must exist',
+      'exactly one pre-v76 backup must exist',
     );
 
     const legacy = db.get<{ gh_iid: number | null; remote_kind: string; milestone: string }>(
@@ -3986,11 +3988,11 @@ describe('schema upgrade — v28 -> v29 constraints, drops, cursor-only pr_revie
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV28(dbPath);
 
-    new TrajectoryDB(dbPath).close();
-    const db = new TrajectoryDB(dbPath);
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
     assertV29Shape(db);
     assert.equal(
-      readdirSync(tmpDir).filter((f) => f.includes('.pre-v40.') && f.endsWith('.bak')).length,
+      readdirSync(tmpDir).filter((f) => f.includes('.pre-v76.') && f.endsWith('.bak')).length,
       1,
       'reopening at v29 must not create another backup',
     );
@@ -4010,7 +4012,7 @@ describe('schema upgrade — v28 -> v29 constraints, drops, cursor-only pr_revie
     raw.close();
 
     assert.throws(
-      () => new TrajectoryDB(dbPath),
+      () => new TrajectoryDB(dbPath, undefined, MIGRATE),
       (e: Error) =>
         /migrateV28toV29/.test(e.message) &&
         e.message.includes('tasks.status = "in_progress"') &&
@@ -4077,13 +4079,13 @@ describe('schema upgrade — v29 -> v30 metering columns, remote_comment_id, one
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV29(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
     assertV37Shape(db);
     assertTimestampsIso(db);
     assert.equal(
-      readdirSync(tmpDir).filter((f) => f.includes('.pre-v40.') && f.endsWith('.bak')).length,
+      readdirSync(tmpDir).filter((f) => f.includes('.pre-v76.') && f.endsWith('.bak')).length,
       1,
-      'exactly one pre-v40 backup must exist',
+      'exactly one pre-v76 backup must exist',
     );
 
     const runs = db
@@ -4188,18 +4190,18 @@ describe('schema upgrade — v29 -> v30 metering columns, remote_comment_id, one
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV29(dbPath);
 
-    const first = new TrajectoryDB(dbPath);
+    const first = new TrajectoryDB(dbPath, undefined, MIGRATE);
     const snapshot = (db: TrajectoryDB): unknown[] =>
       db.all('SELECT * FROM agent_runs ORDER BY id').map((r) => ({ ...(r as object) }));
     const before = snapshot(first);
     first.close();
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
     assertV37Shape(db);
     assertTimestampsIso(db);
     assert.deepEqual(snapshot(db), before, 'agent_runs rows are unchanged by a reopen');
     assert.equal(
-      readdirSync(tmpDir).filter((f) => f.includes('.pre-v40.') && f.endsWith('.bak')).length,
+      readdirSync(tmpDir).filter((f) => f.includes('.pre-v76.') && f.endsWith('.bak')).length,
       1,
       'reopening at the current version must not create another backup',
     );
@@ -4216,7 +4218,7 @@ describe('schema upgrade — v29 -> v30 metering columns, remote_comment_id, one
     raw.close();
 
     assert.throws(
-      () => new TrajectoryDB(dbPath),
+      () => new TrajectoryDB(dbPath, undefined, MIGRATE),
       (e: Error) => /migrateV29toV30/.test(e.message) && e.message.includes('audit.created_at = "yesterday"'),
     );
 
@@ -4263,12 +4265,12 @@ describe('schema upgrade — v30 -> v31 drops agent_runs.tokens_total and usage_
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV30(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
     assertV37Shape(db);
     assert.equal(
-      readdirSync(tmpDir).filter((f) => f.includes('.pre-v40.') && f.endsWith('.bak')).length,
+      readdirSync(tmpDir).filter((f) => f.includes('.pre-v76.') && f.endsWith('.bak')).length,
       1,
-      'exactly one pre-v40 backup must exist',
+      'exactly one pre-v76 backup must exist',
     );
     const runs = db
       .all<Record<string, unknown>>(
@@ -4313,17 +4315,17 @@ describe('schema upgrade — v30 -> v31 drops agent_runs.tokens_total and usage_
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV30(dbPath);
 
-    const first = new TrajectoryDB(dbPath);
+    const first = new TrajectoryDB(dbPath, undefined, MIGRATE);
     const snapshot = (db: TrajectoryDB): unknown[] =>
       db.all('SELECT * FROM agent_runs ORDER BY id').map((r) => ({ ...(r as object) }));
     const before = snapshot(first);
     first.close();
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
     assertV37Shape(db);
     assert.deepEqual(snapshot(db), before, 'agent_runs rows are unchanged by a reopen');
     assert.equal(
-      readdirSync(tmpDir).filter((f) => f.includes('.pre-v40.') && f.endsWith('.bak')).length,
+      readdirSync(tmpDir).filter((f) => f.includes('.pre-v76.') && f.endsWith('.bak')).length,
       1,
       'reopening at the current version must not create another backup',
     );
@@ -4368,7 +4370,7 @@ function openWithoutPluginRoot(dbPath: string): TrajectoryDB {
   const saved = process.env['CLAUDE_PLUGIN_ROOT'];
   delete process.env['CLAUDE_PLUGIN_ROOT'];
   try {
-    return new TrajectoryDB(dbPath);
+    return new TrajectoryDB(dbPath, undefined, MIGRATE);
   } finally {
     if (saved !== undefined) process.env['CLAUDE_PLUGIN_ROOT'] = saved;
   }
@@ -4383,9 +4385,9 @@ describe('schema upgrade — v31 -> v32 cheatcodes keyed by (name, kind), phanto
     const db = openWithoutPluginRoot(dbPath);
     assertV37Shape(db);
     assert.equal(
-      readdirSync(tmpDir).filter((f) => f.includes('.pre-v40.') && f.endsWith('.bak')).length,
+      readdirSync(tmpDir).filter((f) => f.includes('.pre-v76.') && f.endsWith('.bak')).length,
       1,
-      'exactly one pre-v40 backup must exist',
+      'exactly one pre-v76 backup must exist',
     );
     db.run(
       `INSERT INTO cheatcodes (name, kind, origin, source_url, status, installed_at)
@@ -4488,7 +4490,7 @@ describe('schema upgrade — v31 -> v32 cheatcodes keyed by (name, kind), phanto
     assertV37Shape(db);
     assert.deepEqual(snapshot(db), before, 'cheatcodes and audit rows are unchanged by a reopen');
     assert.equal(
-      readdirSync(tmpDir).filter((f) => f.includes('.pre-v40.') && f.endsWith('.bak')).length,
+      readdirSync(tmpDir).filter((f) => f.includes('.pre-v76.') && f.endsWith('.bak')).length,
       1,
       'reopening at the current version must not create another backup',
     );
@@ -4540,12 +4542,12 @@ describe('schema upgrade — v32 -> v33 agent_runs audit columns and closed-issu
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV32(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
     assertV37Shape(db);
     assert.equal(
-      readdirSync(tmpDir).filter((f) => f.includes('.pre-v40.') && f.endsWith('.bak')).length,
+      readdirSync(tmpDir).filter((f) => f.includes('.pre-v76.') && f.endsWith('.bak')).length,
       1,
-      'exactly one pre-v40 backup must exist',
+      'exactly one pre-v76 backup must exist',
     );
     assert.throws(() => db.run(`INSERT INTO agent_runs (agent_type, host) VALUES ('bro', 'cursor')`), /CHECK/);
     assert.throws(() => db.run(`INSERT INTO agent_runs (agent_type, exit_reason) VALUES ('bro', 'done')`), /CHECK/);
@@ -4565,7 +4567,7 @@ describe('schema upgrade — v32 -> v33 agent_runs audit columns and closed-issu
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV32(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
     const byId = new Map(runs(db).map((r) => [r.id, r]));
     assert.ok([...byId.values()].every((r) => r.host === 'claude'), 'host = claude on every existing row');
     assert.equal(byId.get(4)!.exit_reason, 'completed', 'closed row of a completed task');
@@ -4584,7 +4586,7 @@ describe('schema upgrade — v32 -> v33 agent_runs audit columns and closed-issu
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV32(dbPath);
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
     const statuses = db
       .all<{ id: number; status: string }>('SELECT id, status FROM tasks ORDER BY id')
       .map((r) => [r.id, r.status]);
@@ -4635,15 +4637,15 @@ describe('schema upgrade — v32 -> v33 agent_runs audit columns and closed-issu
       ...db.all('SELECT * FROM tasks ORDER BY id').map((r) => ({ ...(r as object) })),
       ...db.all('SELECT * FROM audit ORDER BY id').map((r) => ({ ...(r as object) })),
     ];
-    const first = new TrajectoryDB(dbPath);
+    const first = new TrajectoryDB(dbPath, undefined, MIGRATE);
     const before = snapshot(first);
     first.close();
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
     assertV37Shape(db);
     assert.deepEqual(snapshot(db), before, 'agent_runs, tasks and audit are unchanged by a reopen');
     assert.equal(
-      readdirSync(tmpDir).filter((f) => f.includes('.pre-v40.') && f.endsWith('.bak')).length,
+      readdirSync(tmpDir).filter((f) => f.includes('.pre-v76.') && f.endsWith('.bak')).length,
       1,
       'reopening at the current version must not create another backup',
     );
@@ -4658,7 +4660,7 @@ function seedV33(dbPath: string): void {
   const db = new DatabaseSync(dbPath);
   db.exec(SCHEMA_V33_SQL);
   db.exec(`
-    UPDATE agents SET file_path = 'plugin:agents/pr-reviewer.md' WHERE name = 'pr-reviewer';
+    UPDATE agents SET file_path = 'plugin:agents/code-reviewer.md' WHERE name = 'code-reviewer';
     INSERT INTO agents (name, kind, scope, file_path) VALUES
       ('legal-reviewer', 'consultant', 'project-local', '.claude/agents/legal-reviewer.md'),
       ('ops-advisor',    'consultant', 'project-local', 'project:.claude/agents/ops-advisor.md');
@@ -4680,12 +4682,12 @@ describe('schema upgrade — v33 -> v34 agents.file_path root marker replaces sc
     const seqBefore = (raw.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'agents'").get() as { seq: number }).seq;
     raw.close();
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
     assertV37Shape(db);
     assert.equal(
-      readdirSync(tmpDir).filter((f) => f.includes('.pre-v40.') && f.endsWith('.bak')).length,
+      readdirSync(tmpDir).filter((f) => f.includes('.pre-v76.') && f.endsWith('.bak')).length,
       1,
-      'exactly one pre-v40 backup must exist',
+      'exactly one pre-v76 backup must exist',
     );
 
     const after = rows(db);
@@ -4693,19 +4695,20 @@ describe('schema upgrade — v33 -> v34 agents.file_path root marker replaces sc
       after.map((r) => [r.name, r.file_path]),
       [
         ['swe', 'plugin:agents/swe.md'],
-        ['pr-reviewer', 'plugin:agents/pr-reviewer.md'],
-        ['architect', 'plugin:templates/agents/architect.md'],
-        ['cto', 'plugin:templates/agents/cto.md'],
-        ['ceo', 'plugin:templates/agents/ceo.md'],
-        ['pm', 'plugin:templates/agents/pm.md'],
+        ['code-reviewer', 'plugin:agents/code-reviewer.md'],
         ['legal-reviewer', 'project:.claude/agents/legal-reviewer.md'],
         ['ops-advisor', 'project:.claude/agents/ops-advisor.md'],
       ],
+      'v71 drops the architect, cto, ceo and pm rows seeded for the removed plugin templates',
     );
+    const renamedByV51 = (name: string) => name === 'pr-reviewer' || name === 'code-reviewer';
+    const droppedByV71 = new Set(['architect', 'cto', 'ceo', 'pm']);
     assert.deepEqual(
-      after.map(({ id, name, kind, created_at, updated_at }) => ({ id, name, kind, created_at, updated_at })),
-      before.map(({ id, name, kind, created_at, updated_at }) => ({ id, name, kind, created_at, updated_at })),
-      'ids, kinds and timestamps survive the rebuild',
+      after.map(({ id, name, kind, created_at, updated_at }) =>
+        ({ id, name, kind, created_at, updated_at: renamedByV51(name) ? 'v51' : updated_at })),
+      before.filter(({ name }) => !droppedByV71.has(name)).map(({ id, name, kind, created_at, updated_at }) =>
+        ({ id, name: name === 'pr-reviewer' ? 'code-reviewer' : name, kind, created_at, updated_at: renamedByV51(name) ? 'v51' : updated_at })),
+      'ids, kinds and timestamps survive the rebuild; v51 renames pr-reviewer and stamps its updated_at',
     );
     assert.equal(
       db.get<{ seq: number }>("SELECT seq FROM sqlite_sequence WHERE name = 'agents'")!.seq,
@@ -4728,15 +4731,15 @@ describe('schema upgrade — v33 -> v34 agents.file_path root marker replaces sc
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV33(dbPath);
 
-    const first = new TrajectoryDB(dbPath);
+    const first = new TrajectoryDB(dbPath, undefined, MIGRATE);
     const before = rows(first);
     first.close();
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
     assertV37Shape(db);
     assert.deepEqual(rows(db), before, 'agents is unchanged by a reopen');
     assert.equal(
-      readdirSync(tmpDir).filter((f) => f.includes('.pre-v40.') && f.endsWith('.bak')).length,
+      readdirSync(tmpDir).filter((f) => f.includes('.pre-v76.') && f.endsWith('.bak')).length,
       1,
       'reopening at the current version must not create another backup',
     );
@@ -4805,12 +4808,12 @@ describe('schema upgrade — v34 -> v35 repo_remotes replaces repos.remotes; aud
     const seqBefore = raw.prepare(SEQ_SQL).all().map((r) => ({ ...(r as object) }));
     raw.close();
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
     assertV37Shape(db);
     assert.equal(
-      readdirSync(tmpDir).filter((f) => f.includes('.pre-v40.') && f.endsWith('.bak')).length,
+      readdirSync(tmpDir).filter((f) => f.includes('.pre-v76.') && f.endsWith('.bak')).length,
       1,
-      'exactly one pre-v40 backup must exist',
+      'exactly one pre-v76 backup must exist',
     );
 
     assert.deepEqual(remoteRows(db), [
@@ -4825,8 +4828,8 @@ describe('schema upgrade — v34 -> v35 repo_remotes replaces repos.remotes; aud
       { repo: 'partial', name: 'origin', provider: 'github', url: 'https://github.com/x/p.git', is_primary: 1 },
     ]);
     assert.deepEqual(remotesView(repoRemotes(db, 'mapped')), [
-      { name: 'origin', provider: 'github', url: 'git@github.com:acme/mapped.git' },
-      { name: 'mirror', provider: 'gitlab', url: 'https://gitlab.com/acme/mapped.git' },
+      { name: 'origin', provider: 'github', url: 'git@github.com:acme/mapped.git', sync: true },
+      { name: 'mirror', provider: 'gitlab', url: 'https://gitlab.com/acme/mapped.git', sync: false },
     ]);
 
     const skipped = db
@@ -4866,7 +4869,7 @@ describe('schema upgrade — v34 -> v35 repo_remotes replaces repos.remotes; aud
     const tmpDir = makeTmpDir();
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV34(dbPath);
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
 
     db.run(`DELETE FROM repos WHERE name = 'noorigin'`);
     assert.equal(db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM repo_remotes WHERE repo = 'noorigin'`)!.n, 0);
@@ -4886,15 +4889,15 @@ describe('schema upgrade — v34 -> v35 repo_remotes replaces repos.remotes; aud
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV34(dbPath);
 
-    const first = new TrajectoryDB(dbPath);
+    const first = new TrajectoryDB(dbPath, undefined, MIGRATE);
     const before = [remoteRows(first), first.all('SELECT * FROM audit ORDER BY id').map((r) => ({ ...(r as object) }))];
     first.close();
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
     assertV37Shape(db);
     assert.deepEqual([remoteRows(db), db.all('SELECT * FROM audit ORDER BY id').map((r) => ({ ...(r as object) }))], before);
     assert.equal(
-      readdirSync(tmpDir).filter((f) => f.includes('.pre-v40.') && f.endsWith('.bak')).length,
+      readdirSync(tmpDir).filter((f) => f.includes('.pre-v76.') && f.endsWith('.bak')).length,
       1,
       'reopening at the current version must not create another backup',
     );
@@ -4925,16 +4928,28 @@ describe('schema upgrade — v35 -> v36 verification_runs + verification_run_com
     const tasksBefore = raw.prepare('SELECT * FROM tasks ORDER BY id').all().map((r) => ({ ...(r as object) }));
     raw.close();
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
     assertV37Shape(db);
     assert.equal(
-      readdirSync(tmpDir).filter((f) => f.includes('.pre-v40.') && f.endsWith('.bak')).length,
+      readdirSync(tmpDir).filter((f) => f.includes('.pre-v76.') && f.endsWith('.bak')).length,
       1,
-      'exactly one pre-v40 backup must exist',
+      'exactly one pre-v76 backup must exist',
     );
     assert.deepEqual(
       db.all('SELECT * FROM tasks ORDER BY id').map((r) => ({ ...(r as object) })),
-      tasksBefore.map((t) => ({ ...t, effort: 'medium' })),
+      tasksBefore.map((t) => ({
+        ...t,
+        effort: 'medium',
+        completion_report: null,
+        spawn_note: null,
+        checkpoint: null,
+        worktree_path: null,
+        worktree_adopted: 0,
+        workflow_mode: null,
+        base_sha: null,
+        wm_commit: null,
+        no_code_class: null,
+      })),
     );
 
     db.run(
@@ -4964,11 +4979,11 @@ describe('schema upgrade — v35 -> v36 verification_runs + verification_run_com
     const tmpDir = makeTmpDir();
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV35(dbPath);
-    new TrajectoryDB(dbPath).close();
-    const db = new TrajectoryDB(dbPath);
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
     assertV37Shape(db);
     assert.equal(
-      readdirSync(tmpDir).filter((f) => f.includes('.pre-v40.') && f.endsWith('.bak')).length,
+      readdirSync(tmpDir).filter((f) => f.includes('.pre-v76.') && f.endsWith('.bak')).length,
       1,
       'reopening at the current version must not create another backup',
     );
@@ -5002,21 +5017,33 @@ describe('schema upgrade — v36 -> v37 tasks.effort + agent_runs.effort', () =>
     const runsBefore = raw.prepare('SELECT * FROM agent_runs ORDER BY id').all().map((r) => ({ ...(r as object) }));
     raw.close();
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
     assertV37Shape(db);
     assert.equal(
-      readdirSync(tmpDir).filter((f) => f.includes('.pre-v40.') && f.endsWith('.bak')).length,
+      readdirSync(tmpDir).filter((f) => f.includes('.pre-v76.') && f.endsWith('.bak')).length,
       1,
-      'exactly one pre-v40 backup must exist',
+      'exactly one pre-v76 backup must exist',
     );
     assert.deepEqual(
       db.all('SELECT * FROM tasks ORDER BY id').map((r) => ({ ...(r as object) })),
-      tasksBefore.map((t) => ({ ...t, effort: 'medium' })),
+      tasksBefore.map((t) => ({
+        ...t,
+        effort: 'medium',
+        completion_report: null,
+        spawn_note: null,
+        checkpoint: null,
+        worktree_path: null,
+        worktree_adopted: 0,
+        workflow_mode: null,
+        base_sha: null,
+        wm_commit: null,
+        no_code_class: null,
+      })),
       'existing tasks keep every value and read effort medium',
     );
     assert.deepEqual(
       db.all('SELECT * FROM agent_runs ORDER BY id').map((r) => ({ ...(r as object) })),
-      runsBefore.map((r) => ({ ...r, effort: null })),
+      runsBefore.map((r) => ({ ...r, effort: null, resumed_from: null, plugin_version: null, stop_cause: null, stop_detail: null, hook_block_tokens: null })),
       'existing runs keep every value and carry no effort',
     );
 
@@ -5033,11 +5060,11 @@ describe('schema upgrade — v36 -> v37 tasks.effort + agent_runs.effort', () =>
     const tmpDir = makeTmpDir();
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV36(dbPath);
-    new TrajectoryDB(dbPath).close();
-    const db = new TrajectoryDB(dbPath);
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
     assertV37Shape(db);
     assert.equal(
-      readdirSync(tmpDir).filter((f) => f.includes('.pre-v40.') && f.endsWith('.bak')).length,
+      readdirSync(tmpDir).filter((f) => f.includes('.pre-v76.') && f.endsWith('.bak')).length,
       1,
       'reopening at the current version must not create another backup',
     );
@@ -5072,7 +5099,7 @@ describe('schema upgrade — v37 -> v38 legacy audit event types become legacy_e
     const before = raw.prepare('SELECT * FROM audit ORDER BY id').all().map((r) => ({ ...(r as object) })) as Array<Record<string, unknown>>;
     raw.close();
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
     const after = db.all<Record<string, unknown>>('SELECT * FROM audit WHERE id <= 104 ORDER BY id').map((r) => ({ ...r }));
     assert.equal(after.length, before.length, 'audit row count is unchanged');
     assert.equal(
@@ -5113,10 +5140,10 @@ describe('schema upgrade — v37 -> v38 legacy audit event types become legacy_e
     const tmpDir = makeTmpDir();
     const dbPath = join(tmpDir, 'trajectory.db');
     seedLegacyAudit(dbPath);
-    const first = new TrajectoryDB(dbPath);
+    const first = new TrajectoryDB(dbPath, undefined, MIGRATE);
     const afterFirst = first.all('SELECT * FROM audit ORDER BY id').map((r) => ({ ...(r as object) }));
     first.close();
-    const second = new TrajectoryDB(dbPath);
+    const second = new TrajectoryDB(dbPath, undefined, MIGRATE);
     assert.deepEqual(second.all('SELECT * FROM audit ORDER BY id').map((r) => ({ ...(r as object) })), afterFirst);
     second.close();
   });
@@ -5125,12 +5152,12 @@ describe('schema upgrade — v37 -> v38 legacy audit event types become legacy_e
     const tmpDir = makeTmpDir();
     const dbPath = join(tmpDir, 'trajectory.db');
     seedLegacyAudit(dbPath);
-    new TrajectoryDB(dbPath).close();
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
     const raw = new DatabaseSync(dbPath);
     raw.exec('UPDATE plugin_meta SET schema_version = 37 WHERE id = 1');
     const before = raw.prepare('SELECT * FROM audit ORDER BY id').all().map((r) => ({ ...(r as object) }));
     raw.close();
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
     assert.deepEqual(db.all('SELECT * FROM audit ORDER BY id').map((r) => ({ ...(r as object) })), before);
     db.close();
   });
@@ -5171,7 +5198,7 @@ describe('schema upgrade — v38 -> v39 legacy duplicate waivers become legacy_e
     const before = raw.prepare('SELECT * FROM audit WHERE id BETWEEN 201 AND 209 ORDER BY id').all().map((r) => ({ ...(r as object) })) as Array<Record<string, unknown>>;
     raw.close();
 
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
     const after = waiverRows(db);
     assert.equal(after.length, before.length, 'audit row count is unchanged');
     const byId = (rows: Array<Record<string, unknown>>, id: number) => rows.find((r) => r['id'] === id)!;
@@ -5204,12 +5231,12 @@ describe('schema upgrade — v38 -> v39 legacy duplicate waivers become legacy_e
     const tmpDir = makeTmpDir();
     const dbPath = join(tmpDir, 'trajectory.db');
     seedWaivers(dbPath);
-    new TrajectoryDB(dbPath).close();
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
     const raw = new DatabaseSync(dbPath);
     raw.exec('UPDATE plugin_meta SET schema_version = 38 WHERE id = 1');
     const before = raw.prepare('SELECT * FROM audit ORDER BY id').all().map((r) => ({ ...(r as object) }));
     raw.close();
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
     assert.deepEqual(db.all('SELECT * FROM audit ORDER BY id').map((r) => ({ ...(r as object) })), before);
     assert.equal(db.get<{ n: number }>("SELECT COUNT(*) AS n FROM audit WHERE event_type = 'legacy_event'")?.n, 3);
     db.close();
@@ -5218,7 +5245,7 @@ describe('schema upgrade — v38 -> v39 legacy duplicate waivers become legacy_e
 
 describe('schema upgrade — v39 -> v40 repos.onboard_scan (GH 1575)', () => {
   function seedV39(dbPath: string): void {
-    new TrajectoryDB(dbPath).close();
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
     const raw = new DatabaseSync(dbPath);
     raw.exec('ALTER TABLE repos DROP COLUMN onboard_scan');
     raw.exec(`
@@ -5239,8 +5266,8 @@ describe('schema upgrade — v39 -> v40 repos.onboard_scan (GH 1575)', () => {
     const before = raw.prepare('SELECT * FROM repos ORDER BY name').all().map((r) => ({ ...(r as object) }));
     raw.close();
 
-    const db = new TrajectoryDB(dbPath);
-    assert.equal(db.get<{ schema_version: number }>('SELECT schema_version FROM plugin_meta LIMIT 1')?.schema_version, 40);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    assert.equal(db.get<{ schema_version: number }>('SELECT schema_version FROM plugin_meta LIMIT 1')?.schema_version, 76);
     const cols = db.all<{ name: string; type: string; notnull: number }>('PRAGMA table_info(repos)');
     assert.deepEqual(
       cols.map((c) => [c.name, c.type, c.notnull]).at(-1),
@@ -5253,9 +5280,9 @@ describe('schema upgrade — v39 -> v40 repos.onboard_scan (GH 1575)', () => {
       'existing rows keep their policy columns and read onboard_scan NULL',
     );
     assert.equal(
-      readdirSync(tmpDir).filter((f) => f.includes('.pre-v40.') && f.endsWith('.bak')).length,
+      readdirSync(tmpDir).filter((f) => f.includes('.pre-v76.') && f.endsWith('.bak')).length,
       1,
-      'exactly one pre-v40 backup must exist',
+      'exactly one pre-v76 backup must exist',
     );
     db.close();
   });
@@ -5264,14 +5291,1872 @@ describe('schema upgrade — v39 -> v40 repos.onboard_scan (GH 1575)', () => {
     const tmpDir = makeTmpDir();
     const dbPath = join(tmpDir, 'trajectory.db');
     seedV39(dbPath);
-    new TrajectoryDB(dbPath).close();
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
     const raw = new DatabaseSync(dbPath);
     raw.exec(`UPDATE repos SET onboard_scan = '{"in_git":true}' WHERE name = 'plugin'`);
     raw.exec('UPDATE plugin_meta SET schema_version = 39 WHERE id = 1');
     const before = raw.prepare('SELECT * FROM repos ORDER BY name').all().map((r) => ({ ...(r as object) }));
     raw.close();
-    const db = new TrajectoryDB(dbPath);
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
     assert.deepEqual(db.all('SELECT * FROM repos ORDER BY name').map((r) => ({ ...(r as object) })), before);
+    db.close();
+  });
+});
+
+describe('schema upgrade — v40 -> v41 repo_remotes.sync (GH 1590)', () => {
+  function seedV40(dbPath: string): void {
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    const raw = new DatabaseSync(dbPath);
+    raw.exec('ALTER TABLE repo_remotes DROP COLUMN sync');
+    raw.exec(`
+      INSERT INTO repos (name, path) VALUES ('plugin', '/w/plugin'), ('market', '/w/market');
+      INSERT INTO repo_remotes (repo, name, provider, url, is_primary)
+        VALUES ('plugin', 'origin', 'github', 'https://github.com/x/plugin.git', 1),
+               ('plugin', 'mirror', 'gitlab', 'git@gitlab.com:x/plugin.git', 0),
+               ('market', 'upstream', 'gitlab', 'git@gitlab.com:x/market.git', 1),
+               ('market', 'fork', 'github', 'https://github.com/me/market.git', 0);
+      UPDATE plugin_meta SET schema_version = 40 WHERE id = 1;
+    `);
+    raw.close();
+  }
+
+  const syncRows = (db: TrajectoryDB): Array<Record<string, unknown>> =>
+    db
+      .all('SELECT repo, name, is_primary, sync FROM repo_remotes ORDER BY repo, name')
+      .map((r) => ({ ...(r as object) }));
+
+  it('adds sync last and marks only each primary remote as synced', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    seedV40(dbPath);
+
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    assert.equal(db.get<{ schema_version: number }>('SELECT schema_version FROM plugin_meta LIMIT 1')?.schema_version, 76);
+    const cols = db.all<{ name: string; type: string; notnull: number; dflt_value: string | null }>('PRAGMA table_info(repo_remotes)');
+    assert.deepEqual(
+      cols.map((c) => [c.name, c.type, c.notnull, c.dflt_value]).at(-1),
+      ['sync', 'INTEGER', 1, '0'],
+      'sync is the last, NOT NULL DEFAULT 0 column',
+    );
+    assert.deepEqual(syncRows(db), [
+      { repo: 'market', name: 'fork', is_primary: 0, sync: 0 },
+      { repo: 'market', name: 'upstream', is_primary: 1, sync: 1 },
+      { repo: 'plugin', name: 'mirror', is_primary: 0, sync: 0 },
+      { repo: 'plugin', name: 'origin', is_primary: 1, sync: 1 },
+    ]);
+    assert.throws(() => db.run(`UPDATE repo_remotes SET sync = 2 WHERE name = 'fork'`), /CHECK constraint failed/);
+    assert.equal(
+      readdirSync(tmpDir).filter((f) => f.includes('.pre-v76.') && f.endsWith('.bak')).length,
+      1,
+      'exactly one pre-v76 backup must exist',
+    );
+    db.close();
+  });
+
+  it('a re-open keeps an onboard choice that moved sync off the primary', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    seedV40(dbPath);
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`UPDATE repo_remotes SET sync = CASE name WHEN 'mirror' THEN 1 ELSE 0 END WHERE repo = 'plugin'`);
+    raw.exec('UPDATE plugin_meta SET schema_version = 40 WHERE id = 1');
+    raw.close();
+
+    const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    assert.deepEqual(syncRows(db).filter((r) => r['repo'] === 'plugin'), [
+      { repo: 'plugin', name: 'mirror', is_primary: 0, sync: 1 },
+      { repo: 'plugin', name: 'origin', is_primary: 1, sync: 0 },
+    ]);
+    db.close();
+  });
+});
+
+function seedV41(dbPath: string): void {
+  new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+  const raw = new DatabaseSync(dbPath);
+  raw.exec(`
+    DROP TABLE wm_directories_embeddings;
+    DROP TABLE wm_files_embeddings;
+    DROP TABLE wm_directories_fts;
+    DROP TABLE wm_files_fts;
+    DROP TABLE wm_directories;
+    DROP TABLE wm_files;
+    UPDATE plugin_meta SET schema_version = 41 WHERE id = 1;
+  `);
+  raw.close();
+}
+
+describe('schema upgrade — v41 -> v42 world model tables (GH 1632)', () => {
+  it('creates the wm_ tables, their FTS indexes and triggers, matching a fresh DB', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    seedV41(dbPath);
+
+    const migrated = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    const fresh = new TrajectoryDB(join(tmpDir, 'fresh.db'));
+    assert.equal(migrated.get<{ schema_version: number }>('SELECT schema_version FROM plugin_meta LIMIT 1')?.schema_version, 76);
+    assertSchemaParity(migrated, fresh);
+
+    migrated.run(
+      `INSERT INTO wm_directories (repo, path, parent_path, summary, summary_source) VALUES ('app', 'billing', '', 'Invoice rendering', 'readme')`,
+    );
+    const hit = migrated.get<{ path: string }>(
+      `SELECT d.path FROM wm_directories_fts JOIN wm_directories d ON d.id = wm_directories_fts.rowid WHERE wm_directories_fts MATCH 'invoice'`,
+    );
+    assert.equal(hit?.path, 'billing', 'the FTS insert trigger indexes new rows');
+    assert.equal(
+      readdirSync(tmpDir).filter((f) => f.includes('.pre-v76.') && f.endsWith('.bak')).length,
+      1,
+      'exactly one pre-v76 backup must exist',
+    );
+    migrated.close();
+    fresh.close();
+  });
+});
+
+describe('schema upgrade — v42 -> v43 README drift columns (GH 1680)', () => {
+  it('adds summary_sha, commits_behind and dead_refs in place and keeps every wm_directories row', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      INSERT INTO wm_directories (repo, path, parent_path, summary, summary_source, file_count)
+        VALUES ('app', '', NULL, 'App root', 'readme', 2), ('app', 'billing', '', 'Invoice rendering', 'structural', 1);
+      ALTER TABLE wm_directories DROP COLUMN readme_review_pending;
+      ALTER TABLE wm_directories DROP COLUMN dead_refs;
+      ALTER TABLE wm_directories DROP COLUMN commits_behind;
+      ALTER TABLE wm_directories DROP COLUMN summary_sha;
+      UPDATE plugin_meta SET schema_version = 42 WHERE id = 1;
+    `);
+    const before = raw.prepare('SELECT id, repo, path, summary FROM wm_directories ORDER BY id').all();
+    raw.close();
+
+    const migrated = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    const fresh = new TrajectoryDB(join(tmpDir, 'fresh.db'));
+    assert.equal(migrated.get<{ schema_version: number }>('SELECT schema_version FROM plugin_meta LIMIT 1')?.schema_version, 76);
+    assertSchemaParity(migrated, fresh);
+    assert.deepEqual(
+      migrated.all<Record<string, unknown>>('SELECT id, repo, path, summary FROM wm_directories ORDER BY id').map((r) => ({ ...r })),
+      before.map((r) => ({ ...r })),
+      'every wm_directories row survives',
+    );
+    assert.deepEqual(
+      migrated.all<Record<string, unknown>>('SELECT summary_sha, commits_behind, dead_refs FROM wm_directories').map((r) => ({ ...r })),
+      [
+        { summary_sha: null, commits_behind: null, dead_refs: null },
+        { summary_sha: null, commits_behind: null, dead_refs: null },
+      ],
+    );
+    const hit = migrated.get<{ path: string }>(
+      `SELECT d.path FROM wm_directories_fts JOIN wm_directories d ON d.id = wm_directories_fts.rowid WHERE wm_directories_fts MATCH 'invoice'`,
+    );
+    assert.equal(hit?.path, 'billing', 'the FTS index still serves the kept rows');
+    assert.equal(readdirSync(tmpDir).filter((f) => f.includes('.pre-v76.') && f.endsWith('.bak')).length, 1);
+    migrated.close();
+    fresh.close();
+  });
+});
+
+describe('schema upgrade — v43 -> v44 L1 symbol index (GH 1680)', () => {
+  it('adds wm_files.symbols_md5 and the wm_symbols, wm_edges and FTS tables, keeping every wm_files row', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      INSERT INTO wm_files (repo, path, dir, purpose, purpose_source, content_md5, size_bytes, updated_at)
+        VALUES ('app', 'src/a.ts', 'src', 'Parses webhooks.', 'comment', 'aaa', 10, '2026-01-01T00:00:00Z'),
+               ('app', 'run.sh', '', '', 'none', 'bbb', 5, '2026-01-01T00:00:00Z');
+      DROP TRIGGER wm_symbols_ai;
+      DROP TRIGGER wm_symbols_ad;
+      DROP TRIGGER wm_symbols_au;
+      DROP TABLE wm_symbols_fts;
+      DROP TABLE wm_edges;
+      DROP TABLE wm_symbols;
+      ALTER TABLE wm_files DROP COLUMN lane;
+      ALTER TABLE wm_files DROP COLUMN symbols_md5;
+      UPDATE plugin_meta SET schema_version = 43 WHERE id = 1;
+    `);
+    const before = raw.prepare('SELECT id, repo, path, content_md5 FROM wm_files ORDER BY id').all();
+    raw.close();
+
+    const migrated = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    const fresh = new TrajectoryDB(join(tmpDir, 'fresh.db'));
+    assert.equal(migrated.get<{ schema_version: number }>('SELECT schema_version FROM plugin_meta LIMIT 1')?.schema_version, 76);
+    assertSchemaParity(migrated, fresh);
+    assert.deepEqual(
+      migrated.all<Record<string, unknown>>('SELECT id, repo, path, content_md5 FROM wm_files ORDER BY id').map((r) => ({ ...r })),
+      before.map((r) => ({ ...r })),
+      'every wm_files row survives',
+    );
+    assert.deepEqual(
+      migrated.all<{ symbols_md5: string | null }>('SELECT symbols_md5 FROM wm_files').map((r) => r.symbols_md5),
+      [null, null],
+      'symbols_md5 stays NULL until the next scan parses the file',
+    );
+    migrated.run(
+      `INSERT INTO wm_symbols (repo, path, kind, qualified_name, body_hash, terms) VALUES ('app', 'src/a.ts', 'function', 'parseHook', 'h', 'parse hook function a ts')`,
+    );
+    const hit = migrated.get<{ qualified_name: string }>(
+      `SELECT s.qualified_name FROM wm_symbols_fts JOIN wm_symbols s ON s.id = wm_symbols_fts.rowid WHERE wm_symbols_fts MATCH 'hook'`,
+    );
+    assert.equal(hit?.qualified_name, 'parseHook', 'the FTS insert trigger indexes new symbols');
+    assert.equal(readdirSync(tmpDir).filter((f) => f.includes('.pre-v76.') && f.endsWith('.bak')).length, 1);
+    migrated.close();
+    fresh.close();
+  });
+});
+
+describe('schema upgrade — v44 -> v45 L2 concept layer (GH 1680)', () => {
+  it('adds the concept tables, wm_symbols.run_order and wm_edges.hint, keeping symbol ids and edges', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      DROP TRIGGER wm_concepts_ai;
+      DROP TRIGGER wm_concepts_ad;
+      DROP TRIGGER wm_concepts_au;
+      DROP TABLE wm_concepts_fts;
+      DROP TABLE wm_concept_claims;
+      DROP TABLE wm_concept_steps;
+      DROP TABLE wm_concepts;
+      DROP TRIGGER wm_symbols_ai;
+      DROP TRIGGER wm_symbols_ad;
+      DROP TRIGGER wm_symbols_au;
+      PRAGMA foreign_keys = OFF;
+      CREATE TABLE wm_symbols_v44 (
+          id              INTEGER PRIMARY KEY,
+          repo            TEXT    NOT NULL,
+          path            TEXT    NOT NULL,
+          kind            TEXT    NOT NULL CHECK (kind IN ('function','method','class','interface','type','const','sh_function','sql_table','sql_index','sql_trigger','module')),
+          qualified_name  TEXT    NOT NULL,
+          signature       TEXT    NOT NULL DEFAULT '',
+          doc             TEXT    NOT NULL DEFAULT '',
+          start_line      INTEGER,
+          end_line        INTEGER,
+          body_hash       TEXT    NOT NULL,
+          exported        INTEGER NOT NULL DEFAULT 0,
+          terms           TEXT    NOT NULL DEFAULT '',
+          UNIQUE (repo, path, kind, qualified_name)
+      );
+      DROP TABLE wm_symbols;
+      ALTER TABLE wm_symbols_v44 RENAME TO wm_symbols;
+      ALTER TABLE wm_edges DROP COLUMN hint;
+      INSERT INTO wm_files (repo, path, dir, purpose, purpose_source, content_md5, symbols_md5, size_bytes, updated_at)
+        VALUES ('app', 'src/a.ts', 'src', '', 'none', 'aaa', 'aaa', 10, '2026-01-01T00:00:00Z');
+      INSERT INTO wm_symbols (id, repo, path, kind, qualified_name, body_hash, terms)
+        VALUES (7, 'app', 'src/a.ts', 'function', 'main', 'h1', 'main'), (9, 'app', 'src/a.ts', 'function', 'helper', 'h2', 'helper');
+      INSERT INTO wm_edges (src_id, dst_id, dst_name, kind, resolution, line) VALUES (7, 9, 'helper', 'calls', 'exact', 3);
+      UPDATE plugin_meta SET schema_version = 44 WHERE id = 1;
+    `);
+    raw.close();
+
+    const migrated = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    const fresh = new TrajectoryDB(join(tmpDir, 'fresh.db'));
+    assert.equal(migrated.get<{ schema_version: number }>('SELECT schema_version FROM plugin_meta LIMIT 1')?.schema_version, 76);
+    assertSchemaParity(migrated, fresh);
+    assert.deepEqual(
+      migrated.all<Record<string, unknown>>('SELECT id, qualified_name, run_order FROM wm_symbols ORDER BY id').map((r) => ({ ...r })),
+      [
+        { id: 7, qualified_name: 'main', run_order: null },
+        { id: 9, qualified_name: 'helper', run_order: null },
+      ],
+      'symbol ids survive the rebuild',
+    );
+    assert.deepEqual(
+      { ...migrated.get<Record<string, unknown>>('SELECT src_id, dst_id, resolution, hint FROM wm_edges') },
+      { src_id: 7, dst_id: 9, resolution: 'exact', hint: null },
+    );
+    assert.equal(
+      migrated.get<{ symbols_md5: string | null }>('SELECT symbols_md5 FROM wm_files')?.symbols_md5,
+      null,
+      'every file re-parses on the next scan',
+    );
+    migrated.run(
+      `INSERT INTO wm_symbols (repo, path, kind, qualified_name, body_hash, run_order) VALUES ('app', 'hooks/hooks.json', 'hook', 'SessionStart#1:gate', 'h3', 101)`,
+    );
+    const id = migrated.run(
+      `INSERT INTO wm_concepts (repo, kind, name, body, created_at, updated_at, steps_text) VALUES ('app', 'flow', 'boot', '', 'now', 'now', 'wakes the lighthouse')`,
+    ).lastInsertRowid;
+    const hit = migrated.get<{ id: number }>(
+      `SELECT c.id FROM wm_concepts_fts JOIN wm_concepts c ON c.id = wm_concepts_fts.rowid WHERE wm_concepts_fts MATCH 'lighthouse'`,
+    );
+    assert.equal(hit?.id, Number(id), 'the FTS insert trigger indexes step text');
+    assert.equal(readdirSync(tmpDir).filter((f) => f.includes('.pre-v76.') && f.endsWith('.bak')).length, 1);
+    migrated.close();
+    fresh.close();
+  });
+});
+
+describe('schema upgrade — v45 -> v46 task-scoped discussions (GH 1741)', () => {
+  it('adds discussions.task_id and discussions.supersedes as NULL on existing rows, no backfill', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      DROP INDEX idx_discussions_task;
+      DROP INDEX idx_discussions_supersedes;
+      DROP TRIGGER discussions_ai;
+      DROP TRIGGER discussions_ad;
+      DROP TRIGGER discussions_au;
+      PRAGMA foreign_keys = OFF;
+      CREATE TABLE discussions_v45 (
+          id             INTEGER PRIMARY KEY AUTOINCREMENT,
+          issue_id       INTEGER NOT NULL REFERENCES issues(id),
+          author         TEXT    NOT NULL,
+          kind           TEXT    NOT NULL DEFAULT 'note'
+                           CHECK (kind IN ('intent','question','answer','decision','note','analysis')),
+          body           TEXT    NOT NULL,
+          repo           TEXT    REFERENCES repos(name) ON DELETE RESTRICT,
+          created_at     TEXT    NOT NULL,
+          remote_comment_id TEXT
+      );
+      DROP TABLE discussions;
+      ALTER TABLE discussions_v45 RENAME TO discussions;
+      CREATE INDEX idx_discussions_issue_created ON discussions(issue_id, created_at);
+      CREATE UNIQUE INDEX idx_discussions_remote_comment ON discussions(remote_comment_id) WHERE remote_comment_id IS NOT NULL;
+      INSERT INTO issues (id, objective, description, status, created_at, updated_at)
+        VALUES (5, 'old issue', 'd', 'open', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+      INSERT INTO discussions (id, issue_id, author, kind, body, created_at)
+        VALUES (12, 5, 'bro', 'decision', 'old decision', '2026-01-01T00:00:00.000Z');
+      UPDATE plugin_meta SET schema_version = 45 WHERE id = 1;
+    `);
+    raw.close();
+
+    const migrated = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    const fresh = new TrajectoryDB(join(tmpDir, 'fresh.db'));
+    assertSchemaParity(migrated, fresh);
+    assert.deepEqual(
+      { ...migrated.get<Record<string, unknown>>('SELECT id, body, task_id, supersedes FROM discussions WHERE id = 12') },
+      { id: 12, body: 'old decision', task_id: null, supersedes: null },
+    );
+    assert.equal(migrated.get<{ schema_version: number }>('SELECT schema_version FROM plugin_meta')?.schema_version, 76);
+    assert.equal(readdirSync(tmpDir).filter((f) => f.includes('.pre-v76.') && f.endsWith('.bak')).length, 1);
+    migrated.close();
+    fresh.close();
+  });
+});
+
+describe('schema upgrade — v46 -> v47 review findings ledger (GH 1737)', () => {
+  it('creates an empty review_findings table and its index, matching a fresh DB', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      DROP INDEX idx_review_findings_task_status;
+      DROP TABLE review_findings;
+      UPDATE plugin_meta SET schema_version = 46 WHERE id = 1;
+    `);
+    raw.close();
+
+    const migrated = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    const fresh = new TrajectoryDB(join(tmpDir, 'fresh.db'));
+    assertSchemaParity(migrated, fresh);
+    assert.equal(migrated.get<{ n: number }>('SELECT COUNT(*) AS n FROM review_findings')?.n, 0);
+    assert.equal(migrated.get<{ schema_version: number }>('SELECT schema_version FROM plugin_meta')?.schema_version, 76);
+    assert.equal(readdirSync(tmpDir).filter((f) => f.includes('.pre-v76.') && f.endsWith('.bak')).length, 1);
+    migrated.close();
+    fresh.close();
+  });
+});
+
+describe('schema upgrade — v47 -> v48 completion report and spawn note (GH 1744)', () => {
+  it('adds nullable tasks.completion_report and tasks.spawn_note, keeping rows and matching a fresh DB', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      INSERT INTO issues (id, objective, status, created_at, updated_at) VALUES (5, 'o', 'open', '2026-10-25T09:00:00.000Z', '2026-10-25T09:00:00.000Z');
+      INSERT INTO tasks (id, issue_id, branch_id, description, status, created_at, updated_at)
+        VALUES (7, 5, 'feat/7-x', 'd', 'running', '2026-10-25T09:00:00.000Z', '2026-10-25T09:00:00.000Z');
+      ALTER TABLE tasks DROP COLUMN no_code_class;
+      ALTER TABLE tasks DROP COLUMN wm_commit;
+      ALTER TABLE tasks DROP COLUMN base_sha;
+      ALTER TABLE tasks DROP COLUMN workflow_mode;
+      ALTER TABLE tasks DROP COLUMN worktree_adopted;
+      ALTER TABLE tasks DROP COLUMN worktree_path;
+      ALTER TABLE tasks DROP COLUMN checkpoint;
+      ALTER TABLE tasks DROP COLUMN completion_report;
+      ALTER TABLE tasks DROP COLUMN spawn_note;
+      UPDATE plugin_meta SET schema_version = 47 WHERE id = 1;
+    `);
+    raw.close();
+
+    const migrated = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    const fresh = new TrajectoryDB(join(tmpDir, 'fresh.db'));
+    assertSchemaParity(migrated, fresh);
+    assert.deepEqual(
+      { ...migrated.get<Record<string, unknown>>('SELECT id, branch_id, completion_report, spawn_note FROM tasks WHERE id = 7') },
+      { id: 7, branch_id: 'feat/7-x', completion_report: null, spawn_note: null },
+    );
+    assert.equal(migrated.get<{ schema_version: number }>('SELECT schema_version FROM plugin_meta')?.schema_version, 76);
+    assert.equal(readdirSync(tmpDir).filter((f) => f.includes('.pre-v76.') && f.endsWith('.bak')).length, 1);
+    migrated.close();
+    fresh.close();
+  });
+});
+
+describe('schema upgrade — v48 -> v49 agent_runs.resumed_from (GH 1742)', () => {
+  it('adds nullable agent_runs.resumed_from and narrows the spawn index to fresh rows, keeping rows and matching a fresh DB', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      INSERT INTO issues (id, objective, status, created_at, updated_at) VALUES (5, 'o', 'open', '2026-10-25T09:00:00.000Z', '2026-10-25T09:00:00.000Z');
+      INSERT INTO tasks (id, issue_id, branch_id, description, status, created_at, updated_at)
+        VALUES (7, 5, 'feat/7-x', 'd', 'running', '2026-10-25T09:00:00.000Z', '2026-10-25T09:00:00.000Z');
+      DROP INDEX idx_agent_runs_resumed;
+      DROP INDEX idx_agent_runs_spawn;
+      ALTER TABLE agent_runs DROP COLUMN hook_block_tokens;
+      ALTER TABLE agent_runs DROP COLUMN stop_detail;
+      ALTER TABLE agent_runs DROP COLUMN stop_cause;
+      ALTER TABLE agent_runs DROP COLUMN plugin_version;
+      ALTER TABLE agent_runs DROP COLUMN resumed_from;
+      CREATE UNIQUE INDEX idx_agent_runs_spawn ON agent_runs(task_id, spawn_id) WHERE spawn_id IS NOT NULL;
+      INSERT INTO agent_runs (id, task_id, issue_id, agent_type, started_at, spawn_id)
+        VALUES (11, 7, 5, 'swe', '2026-10-25T09:01:00.000Z', 'agent-a');
+      UPDATE plugin_meta SET schema_version = 48 WHERE id = 1;
+    `);
+    raw.close();
+
+    const migrated = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    const fresh = new TrajectoryDB(join(tmpDir, 'fresh.db'));
+    assertSchemaParity(migrated, fresh);
+    assert.deepEqual(
+      { ...migrated.get<Record<string, unknown>>('SELECT id, spawn_id, resumed_from FROM agent_runs WHERE id = 11') },
+      { id: 11, spawn_id: 'agent-a', resumed_from: null },
+    );
+    migrated.run(
+      `INSERT INTO agent_runs (task_id, issue_id, agent_type, started_at, spawn_id, resumed_from)
+       VALUES (7, 5, 'swe', '2026-10-25T09:30:00.000Z', 'agent-a', 11)`,
+    );
+    assert.throws(() =>
+      migrated.run(
+        `INSERT INTO agent_runs (task_id, issue_id, agent_type, started_at, spawn_id)
+         VALUES (7, 5, 'swe', '2026-10-25T09:40:00.000Z', 'agent-a')`,
+      ),
+    );
+    assert.equal(migrated.get<{ schema_version: number }>('SELECT schema_version FROM plugin_meta')?.schema_version, 76);
+    assert.equal(readdirSync(tmpDir).filter((f) => f.includes('.pre-v76.') && f.endsWith('.bak')).length, 1);
+    migrated.close();
+    fresh.close();
+  });
+});
+
+describe('schema upgrade — v49 -> v50 agent_runs.plugin_version (GH 1884)', () => {
+  it('adds nullable agent_runs.plugin_version, keeping existing rows NULL and matching a fresh DB', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      INSERT INTO issues (id, objective, status, created_at, updated_at) VALUES (5, 'o', 'open', '2026-10-25T09:00:00.000Z', '2026-10-25T09:00:00.000Z');
+      INSERT INTO tasks (id, issue_id, branch_id, description, status, created_at, updated_at)
+        VALUES (7, 5, 'feat/7-x', 'd', 'running', '2026-10-25T09:00:00.000Z', '2026-10-25T09:00:00.000Z');
+      ALTER TABLE agent_runs DROP COLUMN hook_block_tokens;
+      ALTER TABLE agent_runs DROP COLUMN stop_detail;
+      ALTER TABLE agent_runs DROP COLUMN stop_cause;
+      ALTER TABLE agent_runs DROP COLUMN plugin_version;
+      INSERT INTO agent_runs (id, task_id, issue_id, agent_type, started_at, spawn_id)
+        VALUES (11, 7, 5, 'swe', '2026-10-25T09:01:00.000Z', 'agent-a');
+      UPDATE plugin_meta SET schema_version = 49 WHERE id = 1;
+    `);
+    raw.close();
+
+    const migrated = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    const fresh = new TrajectoryDB(join(tmpDir, 'fresh.db'));
+    assertSchemaParity(migrated, fresh);
+    const column = migrated
+      .all<{ name: string; type: string; notnull: number; dflt_value: unknown }>('PRAGMA table_info(agent_runs)')
+      .find((c) => c.name === 'plugin_version');
+    assert.deepEqual(
+      column && { type: column.type, notnull: column.notnull, dflt_value: column.dflt_value },
+      { type: 'TEXT', notnull: 0, dflt_value: null },
+    );
+    assert.deepEqual(
+      { ...migrated.get<Record<string, unknown>>('SELECT id, plugin_version FROM agent_runs WHERE id = 11') },
+      { id: 11, plugin_version: null },
+    );
+    assert.equal(migrated.get<{ schema_version: number }>('SELECT schema_version FROM plugin_meta')?.schema_version, 76);
+    assert.equal(readdirSync(tmpDir).filter((f) => f.includes('.pre-v76.') && f.endsWith('.bak')).length, 1);
+    migrated.close();
+    fresh.close();
+  });
+});
+
+describe('schema upgrade — v50 -> v51 pr-reviewer renamed to code-reviewer (GH 1641)', () => {
+  const LEGACY_JSON = JSON.stringify({
+    agent_type: 'pr-reviewer',
+    detail: { subagent_type: 'tmb:pr-reviewer', seen: ['swe', 'pr-reviewer'] },
+    note: 'spawned pr-reviewer twice',
+  });
+  const SEEDED_DESCRIPTIONS: Array<[name: string, before: string, after: string]> = [
+    ['tmb_review', "PR-reviewer's diff-level push-gate protocol", "Code-reviewer's diff-level push-gate protocol"],
+    ['tmb_push-gate', "Bro's push-gate orchestration — spawning pr-reviewer per task", "Bro's push-gate orchestration — spawning code-reviewer per task"],
+    ['tmb', 'TMB plugin — bro orchestrates swe + pr-reviewer', 'TMB plugin — bro orchestrates swe + code-reviewer'],
+  ];
+  const EXTERNAL_DESC = 'A third-party plugin that mentions pr-reviewer';
+
+  const seedV50WithLegacyReviewer = (dbPath: string, keepCodeReviewerRow: boolean): void => {
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      INSERT INTO issues (id, objective, status, created_at, updated_at) VALUES (5, 'o', 'open', '2026-10-25T09:00:00.000Z', '2026-10-25T09:00:00.000Z');
+      INSERT INTO tasks (id, issue_id, branch_id, description, status, created_at, updated_at)
+        VALUES (7, 5, 'feat/7-x', 'd', 'closed', '2026-10-25T09:00:00.000Z', '2026-10-25T09:00:00.000Z');
+      INSERT INTO agent_runs (id, task_id, issue_id, agent_type, started_at)
+        VALUES (11, 7, 5, 'pr-reviewer', '2026-10-25T09:01:00.000Z'),
+               (12, 7, 5, 'swe', '2026-10-25T09:02:00.000Z');
+      INSERT INTO validation_attempts (id, task_id, attempt_n, agent, verdict, mcp_available, created_at)
+        VALUES (21, 7, 1, 'pr-reviewer', 'pass', 1, '2026-10-25T09:03:00.000Z'),
+               (22, 7, 2, 'swe', 'fail', 1, '2026-10-25T09:04:00.000Z');
+      INSERT INTO cheatcodes (name, kind, origin, source_url, scope, status, installed_at)
+        VALUES ('tmb', 'plugin', 'marketplace', 'trustmybot/tmb', 'global', 'installed', '2026-10-25T09:00:00.000Z'),
+               ('other-plugin', 'plugin', 'external', 'https://example.com/other-plugin', 'project-local', 'installed', '2026-10-25T09:00:00.000Z');
+      UPDATE plugin_meta SET schema_version = 50 WHERE id = 1;
+    `);
+    const setDescription = raw.prepare('UPDATE cheatcodes SET description = ? WHERE name = ?');
+    for (const [name, before] of SEEDED_DESCRIPTIONS) setDescription.run(before, name);
+    setDescription.run(EXTERNAL_DESC, 'other-plugin');
+    raw
+      .prepare(
+        `INSERT INTO audit (id, issue_id, from_node, event_type, summary, content_json, created_at)
+         VALUES (31, 5, 'hook', 'hook_denied', 'pr-reviewer spawn denied', ?, '2026-10-25T09:05:00.000Z'),
+                (32, 5, 'hook', 'hook_denied', 'swe spawn denied', '{"agent_type":"swe"}', '2026-10-25T09:06:00.000Z'),
+                (33, 5, 'hook', 'legacy_event', 'not json', 'pr-reviewer', '2026-10-25T09:07:00.000Z')`,
+      )
+      .run(LEGACY_JSON);
+    if (!keepCodeReviewerRow) raw.exec(`DELETE FROM agents WHERE name = 'code-reviewer'`);
+    raw.exec(`INSERT INTO agents (name, kind, file_path) VALUES ('pr-reviewer', 'backbone', 'plugin:agents/pr-reviewer.md')`);
+    raw.close();
+  };
+
+  const snapshot = (db: TrajectoryDB) => ({
+    agentRuns: db.all<Record<string, unknown>>('SELECT id, agent_type FROM agent_runs ORDER BY id').map((r) => ({ ...r })),
+    attempts: db.all<Record<string, unknown>>('SELECT id, agent FROM validation_attempts ORDER BY id').map((r) => ({ ...r })),
+    reviewers: db
+      .all<Record<string, unknown>>("SELECT name, kind, file_path FROM agents WHERE name IN ('pr-reviewer', 'code-reviewer') ORDER BY name")
+      .map((r) => ({ ...r })),
+    audit: db
+      .all<Record<string, unknown>>('SELECT id, summary, content_json FROM audit WHERE id IN (31, 32, 33) ORDER BY id')
+      .map((r) => ({ ...r })),
+    cheatcodes: Object.fromEntries(
+      db
+        .all<{ name: string; description: string }>(
+          "SELECT name, description FROM cheatcodes WHERE name IN ('tmb_review', 'tmb_push-gate', 'tmb', 'other-plugin')",
+        )
+        .map((r) => [r.name, r.description]),
+    ),
+  });
+
+  const ftsHits = (db: TrajectoryDB, phrase: string): number[] =>
+    db
+      .all<{ rowid: number }>('SELECT rowid FROM audit_fts WHERE audit_fts MATCH ? ORDER BY rowid', [`content_json : "${phrase}"`])
+      .map((r) => r.rowid);
+
+  for (const keepCodeReviewerRow of [false, true]) {
+    it(`renames the reviewer in agent_runs, validation_attempts, agents (code-reviewer row ${keepCodeReviewerRow ? 'already present' : 'absent'}), audit.content_json and the seeded cheatcodes`, () => {
+      const tmpDir = makeTmpDir();
+      const dbPath = join(tmpDir, 'trajectory.db');
+      seedV50WithLegacyReviewer(dbPath, keepCodeReviewerRow);
+
+      const migrated = new TrajectoryDB(dbPath, undefined, MIGRATE);
+      const after = snapshot(migrated);
+      assert.deepEqual(after.agentRuns, [
+        { id: 11, agent_type: 'code-reviewer' },
+        { id: 12, agent_type: 'swe' },
+      ]);
+      assert.deepEqual(after.attempts, [
+        { id: 21, agent: 'code-reviewer' },
+        { id: 22, agent: 'swe' },
+      ]);
+      assert.deepEqual(after.reviewers, [
+        { name: 'code-reviewer', kind: 'backbone', file_path: 'plugin:agents/code-reviewer.md' },
+      ]);
+      assert.equal(after.audit[0]!.summary, 'pr-reviewer spawn denied', 'audit.summary is prose and stays as written');
+      assert.deepEqual(
+        JSON.parse(after.audit[0]!.content_json as string),
+        {
+          agent_type: 'code-reviewer',
+          detail: { subagent_type: 'tmb:code-reviewer', seen: ['swe', 'code-reviewer'] },
+          note: 'spawned pr-reviewer twice',
+        },
+        'every string value equal to the old name is rewritten at any key path; a longer string is prose',
+      );
+      assert.deepEqual(
+        after.audit.slice(1),
+        [
+          { id: 32, summary: 'swe spawn denied', content_json: '{"agent_type":"swe"}' },
+          { id: 33, summary: 'not json', content_json: 'pr-reviewer' },
+        ],
+        'rows with no matching JSON value are untouched',
+      );
+      // The migration renames the reviewer in every plugin-seeded description;
+      // the builtin skill rows then take the current seed text on the same open
+      // (GH 3124), while the marketplace `tmb` row keeps the migration's rename.
+      const fresh = new TrajectoryDB(':memory:');
+      const seedText = (name: string): string | undefined =>
+        fresh.get<{ description: string }>(`SELECT description FROM cheatcodes WHERE name = ? AND origin = 'builtin'`, [name])?.description;
+      const expectedCheatcodes: Record<string, string> = {
+        ...Object.fromEntries(SEEDED_DESCRIPTIONS.map(([name, , renamed]) => [name, seedText(name) ?? renamed])),
+        'other-plugin': EXTERNAL_DESC,
+      };
+      fresh.close();
+      assert.deepEqual(
+        after.cheatcodes,
+        expectedCheatcodes,
+        'plugin-seeded descriptions say code-reviewer; a third-party row stays as written',
+      );
+      for (const name of ['tmb_review', 'tmb_push-gate', 'tmb']) {
+        assert.match(after.cheatcodes[name] ?? '', /code-reviewer/, `${name} names code-reviewer`);
+        assert.doesNotMatch(after.cheatcodes[name] ?? '', /pr-reviewer/i, `${name} no longer names pr-reviewer`);
+      }
+
+      assert.doesNotThrow(() => migrated.run("INSERT INTO audit_fts(audit_fts, rank) VALUES ('integrity-check', 1)"));
+      assert.deepEqual(ftsHits(migrated, 'tmb code reviewer'), [31], 'audit_fts indexes the rewritten content_json');
+      assert.deepEqual(ftsHits(migrated, 'tmb pr reviewer'), [], 'audit_fts no longer indexes the old value');
+
+      assert.equal(migrated.get<{ schema_version: number }>('SELECT schema_version FROM plugin_meta')?.schema_version, 76);
+      assert.equal(readdirSync(tmpDir).filter((f) => f.includes('.pre-v76.') && f.endsWith('.bak')).length, 1);
+      migrated.close();
+
+      const raw = new DatabaseSync(dbPath);
+      raw.exec('UPDATE plugin_meta SET schema_version = 50 WHERE id = 1');
+      raw.close();
+      const rerun = new TrajectoryDB(dbPath, undefined, MIGRATE);
+      assert.deepEqual(snapshot(rerun), after, 'a second run of the migration changes nothing');
+      rerun.close();
+    });
+  }
+
+  const legacyDescriptions = (db: TrajectoryDB): Array<{ name: string; description: string }> =>
+    db.all<{ name: string; description: string }>(
+      "SELECT name, description FROM cheatcodes WHERE instr(description, 'pr-reviewer') > 0 OR instr(description, 'PR-reviewer') > 0 ORDER BY name",
+    );
+
+  it('a fresh DB seeds no pr-reviewer in the cheatcodes descriptions', () => {
+    const db = new TrajectoryDB(join(makeTmpDir(), 'trajectory.db'));
+    assert.deepEqual(legacyDescriptions(db), []);
+    db.close();
+  });
+
+  for (const [label, seed] of [
+    ['v2', seedV2Db],
+    ['v24', seedV24PushTriage],
+  ] as const) {
+    it(`a ${label} DB migrated through every step to v54 holds no pr-reviewer in the cheatcodes descriptions`, () => {
+      const dbPath = join(makeTmpDir(), 'trajectory.db');
+      seed(dbPath);
+      const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
+      assert.equal(db.get<{ schema_version: number }>('SELECT schema_version FROM plugin_meta')?.schema_version, 76);
+      assert.deepEqual(legacyDescriptions(db), []);
+      if (label === 'v24') {
+        assert.match(
+          db.get<{ description: string }>("SELECT description FROM cheatcodes WHERE name = 'tmb_push-gate'")!.description,
+          /spawning code-reviewer per task/,
+          'the v24→v25 seed row is rewritten by v51',
+        );
+      }
+      db.close();
+    });
+  }
+});
+
+describe('schema upgrade — v50 / v51 -> v52 agent_runs.stop_cause, stop_detail and tasks.checkpoint (GH 1905)', () => {
+  const seedPreV52 = (dbPath: string, fromVersion: 50 | 51): void => {
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      INSERT INTO issues (id, objective, status, created_at, updated_at) VALUES (5, 'o', 'open', '2026-10-25T09:00:00.000Z', '2026-10-25T09:00:00.000Z');
+      INSERT INTO tasks (id, issue_id, branch_id, description, status, created_at, updated_at)
+        VALUES (7, 5, 'feat/7-x', 'd', 'running', '2026-10-25T09:00:00.000Z', '2026-10-25T09:00:00.000Z');
+      ALTER TABLE agent_runs DROP COLUMN hook_block_tokens;
+      ALTER TABLE agent_runs DROP COLUMN stop_detail;
+      ALTER TABLE agent_runs DROP COLUMN stop_cause;
+      ALTER TABLE tasks DROP COLUMN no_code_class;
+      ALTER TABLE tasks DROP COLUMN wm_commit;
+      ALTER TABLE tasks DROP COLUMN base_sha;
+      ALTER TABLE tasks DROP COLUMN workflow_mode;
+      ALTER TABLE tasks DROP COLUMN worktree_adopted;
+      ALTER TABLE tasks DROP COLUMN worktree_path;
+      ALTER TABLE tasks DROP COLUMN checkpoint;
+      INSERT INTO agent_runs (id, task_id, issue_id, agent_type, started_at, spawn_id, plugin_version)
+        VALUES (11, 7, 5, 'swe', '2026-10-25T09:01:00.000Z', 'agent-a', '1.2.0');
+      UPDATE plugin_meta SET schema_version = ${fromVersion} WHERE id = 1;
+    `);
+    raw.close();
+  };
+
+  for (const fromVersion of [50, 51] as const) {
+    it(`a v${fromVersion} DB gains nullable stop_cause, stop_detail and checkpoint as trailing columns, keeping rows NULL and matching a fresh DB`, () => {
+      const tmpDir = makeTmpDir();
+      const dbPath = join(tmpDir, 'trajectory.db');
+      seedPreV52(dbPath, fromVersion);
+
+      const migrated = new TrajectoryDB(dbPath, undefined, MIGRATE);
+      const fresh = new TrajectoryDB(join(tmpDir, 'fresh.db'));
+      assertSchemaParity(migrated, fresh);
+      const tail = (table: string, n: number) =>
+        migrated
+          .all<{ name: string; type: string; notnull: number; dflt_value: unknown }>(`PRAGMA table_info(${table})`)
+          .slice(-n)
+          .map((c) => ({ name: c.name, type: c.type, notnull: c.notnull, dflt_value: c.dflt_value }));
+      assert.deepEqual(tail('agent_runs', 3), [
+        { name: 'stop_cause', type: 'TEXT', notnull: 0, dflt_value: null },
+        { name: 'stop_detail', type: 'TEXT', notnull: 0, dflt_value: null },
+        { name: 'hook_block_tokens', type: 'INTEGER', notnull: 0, dflt_value: null },
+      ]);
+      assert.deepEqual(tail('tasks', 7), [
+        { name: 'checkpoint', type: 'TEXT', notnull: 0, dflt_value: null },
+        { name: 'worktree_path', type: 'TEXT', notnull: 0, dflt_value: null },
+        { name: 'worktree_adopted', type: 'INTEGER', notnull: 1, dflt_value: '0' },
+        { name: 'workflow_mode', type: 'TEXT', notnull: 0, dflt_value: null },
+        { name: 'base_sha', type: 'TEXT', notnull: 0, dflt_value: null },
+        { name: 'wm_commit', type: 'TEXT', notnull: 0, dflt_value: null },
+        { name: 'no_code_class', type: 'TEXT', notnull: 0, dflt_value: null },
+      ]);
+      assert.deepEqual(
+        { ...migrated.get<Record<string, unknown>>('SELECT id, plugin_version, stop_cause, stop_detail FROM agent_runs WHERE id = 11') },
+        { id: 11, plugin_version: '1.2.0', stop_cause: null, stop_detail: null },
+      );
+      assert.equal(migrated.get<{ checkpoint: unknown }>('SELECT checkpoint FROM tasks WHERE id = 7')?.checkpoint, null);
+      assert.throws(() => migrated.run(`UPDATE agent_runs SET stop_cause = 'timeout' WHERE id = 11`), /CHECK/);
+      assert.equal(migrated.get<{ schema_version: number }>('SELECT schema_version FROM plugin_meta')?.schema_version, 76);
+      assert.equal(readdirSync(tmpDir).filter((f) => f.includes('.pre-v76.') && f.endsWith('.bak')).length, 1);
+      migrated.close();
+      fresh.close();
+    });
+
+    it(`re-opening a migrated v${fromVersion} DB is a no-op: no second backup and the columns stay`, () => {
+      const tmpDir = makeTmpDir();
+      const dbPath = join(tmpDir, 'trajectory.db');
+      seedPreV52(dbPath, fromVersion);
+      new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+      const again = new TrajectoryDB(dbPath, undefined, MIGRATE);
+      assert.equal(again.get<{ schema_version: number }>('SELECT schema_version FROM plugin_meta')?.schema_version, 76);
+      const names = (table: string) =>
+        again.all<{ name: string }>(`PRAGMA table_info(${table})`).map((c) => c.name);
+      assert.equal(names('agent_runs').filter((n) => n === 'stop_cause' || n === 'stop_detail').length, 2);
+      assert.equal(names('tasks').filter((n) => n === 'checkpoint').length, 1);
+      assert.equal(readdirSync(tmpDir).filter((f) => f.includes('.pre-v76.') && f.endsWith('.bak')).length, 1);
+      again.close();
+    });
+  }
+});
+
+describe('schema upgrade — v52 -> v53 agent_run_tool_output (GH 1957)', () => {
+  const seedV52 = (dbPath: string): void => {
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      DROP INDEX idx_agent_run_tool_output_run;
+      DROP TABLE agent_run_tool_output;
+      INSERT INTO agent_runs (id, agent_type, started_at, session_id) VALUES (21, 'bro', '2026-10-26T09:00:00.000Z', 'sess-1');
+      UPDATE plugin_meta SET schema_version = 52 WHERE id = 1;
+    `);
+    raw.close();
+  };
+
+  it('a v52 DB gains agent_run_tool_output and its run index, matching a fresh DB, with a .pre-v76. backup', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    seedV52(dbPath);
+
+    const migrated = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    const fresh = new TrajectoryDB(join(tmpDir, 'fresh.db'));
+    assertSchemaParity(migrated, fresh);
+    assert.equal(migrated.get<{ schema_version: number }>('SELECT schema_version FROM plugin_meta WHERE id = 1')?.schema_version, 76);
+    assert.deepEqual(
+      migrated.all<{ name: string }>('PRAGMA table_info(agent_run_tool_output)').map((c) => c.name),
+      ['id', 'run_id', 'tool_name', 'calls', 'result_chars', 'est_tokens'],
+    );
+    assert.ok(indexNames(migrated).includes('idx_agent_run_tool_output_run'));
+    assert.equal(migrated.get<{ n: number }>('SELECT count(*) AS n FROM agent_run_tool_output')?.n, 0);
+    migrated.run(`INSERT INTO agent_run_tool_output (run_id, tool_name, calls, result_chars, est_tokens) VALUES (21, 'Read', 2, 9, 3)`);
+    assert.throws(
+      () => migrated.run(`INSERT INTO agent_run_tool_output (run_id, tool_name, calls, result_chars, est_tokens) VALUES (21, 'Read', 1, 1, 1)`),
+      /UNIQUE/,
+    );
+    assert.equal(readdirSync(tmpDir).filter((f) => f.startsWith('trajectory.db.pre-v76.') && f.endsWith('.bak')).length, 1);
+    migrated.close();
+    fresh.close();
+  });
+
+  it('re-opening a migrated v52 DB is a no-op: no second backup and the rows stay', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    seedV52(dbPath);
+    const first = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    first.run(`INSERT INTO agent_run_tool_output (run_id, tool_name, calls, result_chars, est_tokens) VALUES (21, 'Bash', 1, 4, 1)`);
+    first.close();
+    const again = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    assert.deepEqual(
+      again.all<{ tool_name: string }>('SELECT tool_name FROM agent_run_tool_output').map((r) => r.tool_name),
+      ['Bash'],
+    );
+    assert.equal(readdirSync(tmpDir).filter((f) => f.includes('.pre-v76.') && f.endsWith('.bak')).length, 1);
+    again.close();
+  });
+});
+
+describe('schema upgrade — v57 -> v58 repo_env (GH 2066)', () => {
+  const seedV57 = (dbPath: string): void => {
+    const db = new TrajectoryDB(dbPath);
+    db.run('DROP TABLE repo_env');
+    db.run('ALTER TABLE agent_runs DROP COLUMN hook_block_tokens');
+    db.run('UPDATE plugin_meta SET schema_version = 57');
+    db.close();
+  };
+
+  it('GH 2066: creates repo_env keyed by (repo, package_path, ecosystem), matching a fresh DB, and backs up once', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    seedV57(dbPath);
+
+    const migrated = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    const fresh = new TrajectoryDB(join(tmpDir, 'fresh.db'));
+    assertSchemaParity(migrated, fresh);
+    assert.equal(migrated.get<{ schema_version: number }>('SELECT schema_version FROM plugin_meta WHERE id = 1')?.schema_version, 76);
+    assert.deepEqual(
+      migrated.all<{ name: string }>('PRAGMA table_info(repo_env)').map((c) => c.name),
+      [
+        'id', 'repo', 'package_path', 'ecosystem', 'package_manager', 'runner_prefix', 'commands_json', 'globs_json', 'status',
+        'confirmed_by', 'detected_at', 'evidence_hash', 'overrides_json', 'waivers_json', 'declined_json', 'updated_at',
+      ],
+    );
+    migrated.run("INSERT INTO repos (name, path) VALUES ('r', '/work/r')");
+    const insert = `INSERT INTO repo_env (repo, package_path, ecosystem, package_manager, commands_json, globs_json, status, detected_at, evidence_hash, updated_at)
+                    VALUES ('r', '.', 'node', 'npm', '{}', '[]', 'detected', 't', 'h', 't')`;
+    migrated.run(insert);
+    assert.throws(() => migrated.run(insert), /UNIQUE/);
+    assert.throws(() => migrated.run(insert.replace("'detected'", "'confirmed'").replace("'node'", "'py'")), /CHECK/);
+    assert.equal(readdirSync(tmpDir).filter((f) => f.startsWith('trajectory.db.pre-v76.') && f.endsWith('.bak')).length, 1);
+    migrated.close();
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    assert.equal(readdirSync(tmpDir).filter((f) => f.startsWith('trajectory.db.pre-v76.') && f.endsWith('.bak')).length, 1, 're-opening is a no-op');
+    fresh.close();
+  });
+});
+
+describe('schema upgrade — v59 -> v60 wm_edges admits reads_config and covers, wm_symbols admits runner (GH 2325)', () => {
+  const seedV59 = (dbPath: string): void => {
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    const raw = new DatabaseSync(dbPath);
+    const tableSql = (name: string): string =>
+      (raw.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) as { sql: string }).sql;
+    const symbolsV59 = tableSql('wm_symbols').replace(",'runner'", '');
+    const edgesV59 = tableSql('wm_edges').replace(",'reads_config','covers'", '');
+    assert.ok(!symbolsV59.includes('runner') && !edgesV59.includes('reads_config') && !edgesV59.includes('covers'));
+    raw.exec('PRAGMA foreign_keys = OFF');
+    raw.exec('DROP TABLE wm_edges');
+    raw.exec('DROP TABLE wm_symbols');
+    raw.exec(symbolsV59);
+    raw.exec(edgesV59);
+    raw.exec(`
+      INSERT INTO wm_symbols (id, repo, path, kind, qualified_name, body_hash, exported, run_order) VALUES (1, 'r', 'a.ts', 'module', 'a.ts', 'h', 0, NULL);
+      INSERT INTO wm_symbols (id, repo, path, kind, qualified_name, body_hash, exported, run_order) VALUES (2, 'r', 'a.ts', 'function', 'readIt', 'h2', 1, NULL);
+      INSERT INTO wm_edges (src_id, dst_id, dst_name, kind, resolution, line, hint) VALUES (2, 1, 'a.ts', 'calls', 'exact', 3, './a.js');
+      UPDATE plugin_meta SET schema_version = 59 WHERE id = 1;
+    `);
+    raw.close();
+  };
+
+  it('rebuilds wm_symbols and wm_edges keeping every row, matching a fresh DB, and then accepts reads_config, covers and runner', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    seedV59(dbPath);
+
+    const migrated = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    const fresh = new TrajectoryDB(join(tmpDir, 'fresh.db'));
+    assertSchemaParity(migrated, fresh);
+    assert.equal(migrated.get<{ schema_version: number }>('SELECT schema_version FROM plugin_meta WHERE id = 1')?.schema_version, 76);
+    assert.deepEqual(
+      migrated.all<Record<string, unknown>>('SELECT id, repo, path, kind, qualified_name, body_hash, exported FROM wm_symbols ORDER BY id').map((r) => ({ ...r })),
+      [
+        { id: 1, repo: 'r', path: 'a.ts', kind: 'module', qualified_name: 'a.ts', body_hash: 'h', exported: 0 },
+        { id: 2, repo: 'r', path: 'a.ts', kind: 'function', qualified_name: 'readIt', body_hash: 'h2', exported: 1 },
+      ],
+    );
+    assert.deepEqual(
+      migrated.all<Record<string, unknown>>('SELECT src_id, dst_id, dst_name, kind, resolution, line, hint FROM wm_edges').map((r) => ({ ...r })),
+      [{ src_id: 2, dst_id: 1, dst_name: 'a.ts', kind: 'calls', resolution: 'exact', line: 3, hint: './a.js' }],
+    );
+    migrated.run("INSERT INTO wm_edges (src_id, dst_id, dst_name, kind, resolution, line) VALUES (2, NULL, 'review_mode', 'reads_config', 'name', 4)");
+    migrated.run("INSERT INTO wm_edges (src_id, dst_id, dst_name, kind, resolution, line) VALUES (2, 1, 'a.ts', 'covers', 'exact', 5)");
+    migrated.run("INSERT INTO wm_symbols (repo, path, kind, qualified_name, body_hash) VALUES ('r', 'package.json', 'runner', 'npm test', 'h3')");
+    assert.throws(() => migrated.run("INSERT INTO wm_edges (src_id, dst_name, kind) VALUES (2, 'x', 'reads_env')"), /CHECK/);
+    assert.throws(() => migrated.run("INSERT INTO wm_symbols (repo, path, kind, qualified_name, body_hash) VALUES ('r', 'b', 'script', 'b', 'h')"), /CHECK/);
+    assert.equal(readdirSync(tmpDir).filter((f) => f.startsWith('trajectory.db.pre-v76.') && f.endsWith('.bak')).length, 1);
+    migrated.close();
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    assert.equal(readdirSync(tmpDir).filter((f) => f.startsWith('trajectory.db.pre-v76.') && f.endsWith('.bak')).length, 1, 're-opening is a no-op');
+    fresh.close();
+  });
+});
+
+describe('schema upgrade — v62 -> v63 wm_freshness (GH 2584)', () => {
+  it('a v62 DB gains wm_freshness with the decision-2487 columns, matching a fresh DB, with one .pre-v76. backup', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      DROP TABLE wm_freshness;
+      UPDATE plugin_meta SET schema_version = 62 WHERE id = 1;
+    `);
+    raw.close();
+
+    const migrated = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    const fresh = new TrajectoryDB(join(tmpDir, 'fresh.db'));
+    assertSchemaParity(migrated, fresh);
+    assert.equal(migrated.get<{ schema_version: number }>('SELECT schema_version FROM plugin_meta WHERE id = 1')?.schema_version, 76);
+    assert.deepEqual(
+      migrated.all<{ name: string }>('PRAGMA table_info(wm_freshness)').map((c) => c.name),
+      [
+        'repo', 'target_ref', 'target_commit', 'target_fetched_at', 'reindex_state', 'reindex_mode', 'reindex_trigger',
+        'reindex_started_at', 'reindex_finished_at', 'reindex_elapsed_ms', 'reindex_outcome', 'updated_at',
+      ],
+    );
+    migrated.run(`INSERT INTO repos (name, path) VALUES ('r', '/tmp/r')`);
+    migrated.run(`INSERT INTO wm_freshness (repo, updated_at) VALUES ('r', 't')`);
+    assert.equal(migrated.get<{ s: string }>(`SELECT reindex_state AS s FROM wm_freshness WHERE repo = 'r'`)!.s, 'idle');
+    assert.throws(() => migrated.run(`UPDATE wm_freshness SET reindex_trigger = 'startup_catchup' WHERE repo = 'r'`), /CHECK/);
+    assert.throws(() => migrated.run(`UPDATE wm_freshness SET reindex_state = 'done' WHERE repo = 'r'`), /CHECK/);
+    migrated.run(`DELETE FROM repos WHERE name = 'r'`);
+    assert.equal(migrated.get<{ n: number }>('SELECT COUNT(*) AS n FROM wm_freshness')!.n, 0, 'wm_freshness cascades with its repo');
+    assert.equal(readdirSync(tmpDir).filter((f) => f.startsWith('trajectory.db.pre-v76.') && f.endsWith('.bak')).length, 1);
+    migrated.close();
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    assert.equal(readdirSync(tmpDir).filter((f) => f.startsWith('trajectory.db.pre-v76.') && f.endsWith('.bak')).length, 1, 're-opening is a no-op');
+    fresh.close();
+  });
+});
+
+describe('schema upgrade — v63 -> v64 wm_directories.readme_review_pending (GH 2584)', () => {
+  it('a v63 DB gains readme_review_pending at 0 on every existing row, matching a fresh DB, with one .pre-v76. backup', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      ALTER TABLE wm_directories DROP COLUMN readme_review_pending;
+      INSERT INTO wm_directories (repo, path, parent_path, summary, summary_source, file_count) VALUES ('r', 'docs', '', 'Docs.', 'readme', 1);
+      UPDATE plugin_meta SET schema_version = 63 WHERE id = 1;
+    `);
+    raw.close();
+
+    const migrated = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    const fresh = new TrajectoryDB(join(tmpDir, 'fresh.db'));
+    assertSchemaParity(migrated, fresh);
+    assert.equal(migrated.get<{ schema_version: number }>('SELECT schema_version FROM plugin_meta WHERE id = 1')?.schema_version, 76);
+    assert.equal(migrated.get<{ p: number }>(`SELECT readme_review_pending AS p FROM wm_directories WHERE repo = 'r' AND path = 'docs'`)!.p, 0);
+    assert.equal(readdirSync(tmpDir).filter((f) => f.startsWith('trajectory.db.pre-v76.') && f.endsWith('.bak')).length, 1);
+    migrated.close();
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    assert.equal(readdirSync(tmpDir).filter((f) => f.startsWith('trajectory.db.pre-v76.') && f.endsWith('.bak')).length, 1, 're-opening is a no-op');
+    fresh.close();
+  });
+});
+
+describe('schema upgrade — v60 -> v61 prs and pr_closes (GH 2513)', () => {
+  it('a v60 DB gains prs and pr_closes, matching a fresh DB, with one .pre-v76. backup', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      DROP TABLE pr_closes;
+      DROP TABLE prs;
+      UPDATE plugin_meta SET schema_version = 60 WHERE id = 1;
+    `);
+    raw.close();
+
+    const migrated = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    const fresh = new TrajectoryDB(join(tmpDir, 'fresh.db'));
+    assertSchemaParity(migrated, fresh);
+    assert.equal(migrated.get<{ schema_version: number }>('SELECT schema_version FROM plugin_meta WHERE id = 1')?.schema_version, 76);
+    assert.deepEqual(
+      migrated.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type IN ('table','index') AND name IN ('prs','pr_closes','idx_pr_closes_issue') ORDER BY name").map((r) => r.name),
+      ['idx_pr_closes_issue', 'pr_closes', 'prs'],
+    );
+    assert.deepEqual(
+      migrated.all<{ name: string }>('PRAGMA table_info(prs)').map((c) => c.name),
+      ['id', 'repo', 'number', 'state', 'created_at', 'merged_at', 'updated_at', 'synced_at'],
+    );
+    const insert = `INSERT INTO prs (repo, number, state, created_at, updated_at, synced_at) VALUES ('r', 7, 'open', 't', 't', 't')`;
+    migrated.run(insert);
+    assert.throws(() => migrated.run(insert), /UNIQUE/);
+    assert.throws(() => migrated.run(insert.replace("'open'", "'draft'").replace(' 7,', ' 8,')), /CHECK/);
+    const prId = migrated.get<{ id: number }>('SELECT id FROM prs WHERE number = 7')!.id;
+    migrated.run('INSERT INTO pr_closes (pr_id, issue_number) VALUES (?, 3)', [prId]);
+    assert.throws(() => migrated.run('INSERT INTO pr_closes (pr_id, issue_number) VALUES (?, 0)', [prId]), /CHECK/);
+    migrated.run('DELETE FROM prs WHERE id = ?', [prId]);
+    assert.equal(migrated.get<{ n: number }>('SELECT COUNT(*) AS n FROM pr_closes')!.n, 0, 'pr_closes cascades with its PR');
+    assert.equal(readdirSync(tmpDir).filter((f) => f.startsWith('trajectory.db.pre-v76.') && f.endsWith('.bak')).length, 1);
+    migrated.close();
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    assert.equal(readdirSync(tmpDir).filter((f) => f.startsWith('trajectory.db.pre-v76.') && f.endsWith('.bak')).length, 1, 're-opening is a no-op');
+    fresh.close();
+  });
+});
+
+describe('schema upgrade — v58 -> v59 agent_runs.hook_block_tokens (GH 1915)', () => {
+  it('a v58 DB gains a nullable hook_block_tokens with existing rows NULL, matching a fresh DB, with a .pre-v76. backup', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      PRAGMA foreign_keys = OFF;
+      ALTER TABLE agent_runs DROP COLUMN hook_block_tokens;
+      INSERT INTO agent_runs (id, agent_type, started_at) VALUES (31, 'swe', '2026-01-01T00:00:00.000Z');
+      UPDATE plugin_meta SET schema_version = 58 WHERE id = 1;
+    `);
+    raw.close();
+
+    const migrated = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    const fresh = new TrajectoryDB(join(tmpDir, 'fresh.db'));
+    assertSchemaParity(migrated, fresh);
+    assert.equal(migrated.get<{ schema_version: number }>('SELECT schema_version FROM plugin_meta WHERE id = 1')?.schema_version, 76);
+    assert.deepEqual({ ...migrated.get<Record<string, unknown>>('SELECT hook_block_tokens FROM agent_runs WHERE id = 31') }, { hook_block_tokens: null });
+    for (const db of [migrated, fresh]) {
+      const col = db.all<{ name: string; type: string; notnull: number }>("SELECT name, type, \"notnull\" FROM pragma_table_info('agent_runs') WHERE name = 'hook_block_tokens'");
+      assert.deepEqual(col.map((c) => ({ ...c })), [{ name: 'hook_block_tokens', type: 'INTEGER', notnull: 0 }]);
+    }
+    assert.equal(readdirSync(tmpDir).filter((f) => f.startsWith('trajectory.db.pre-v76.') && f.endsWith('.bak')).length, 1);
+    migrated.close();
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    assert.equal(readdirSync(tmpDir).filter((f) => f.startsWith('trajectory.db.pre-v76.') && f.endsWith('.bak')).length, 1, 're-opening is a no-op');
+    fresh.close();
+  });
+});
+
+describe('schema upgrade — v56 -> v57 review_findings severity and class (GH 1955)', () => {
+  const seedV56 = (dbPath: string): void => {
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      PRAGMA foreign_keys = OFF;
+      ALTER TABLE review_findings DROP COLUMN class;
+      ALTER TABLE review_findings DROP COLUMN severity;
+      INSERT INTO review_findings (id, task_id, attempt_n, probe_cmd, expected, observed, status, created_at)
+        VALUES ('F1-1', 1, 1, 'exit 1', 'exit 0', 'exit 1', 'open', '2026-01-01T00:00:00.000Z');
+      UPDATE plugin_meta SET schema_version = 56 WHERE id = 1;
+    `);
+    raw.close();
+  };
+
+  it('GH 1955: a v56 DB gains severity (existing rows blocking) and class (NULL), matching a fresh DB, with a .pre-v76. backup', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    seedV56(dbPath);
+
+    const migrated = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    const fresh = new TrajectoryDB(join(tmpDir, 'fresh.db'));
+    assertSchemaParity(migrated, fresh);
+    assert.equal(migrated.get<{ schema_version: number }>('SELECT schema_version FROM plugin_meta WHERE id = 1')?.schema_version, 76);
+    assert.deepEqual(
+      { ...migrated.get<Record<string, unknown>>("SELECT severity, class FROM review_findings WHERE id = 'F1-1'") },
+      { severity: 'blocking', class: null },
+    );
+    assert.throws(
+      () => migrated.run("UPDATE review_findings SET severity = 'minor' WHERE id = 'F1-1'"),
+      /CHECK/,
+    );
+    assert.equal(readdirSync(tmpDir).filter((f) => f.startsWith('trajectory.db.pre-v76.') && f.endsWith('.bak')).length, 1);
+    migrated.close();
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    assert.equal(readdirSync(tmpDir).filter((f) => f.startsWith('trajectory.db.pre-v76.') && f.endsWith('.bak')).length, 1, 're-opening is a no-op');
+    fresh.close();
+  });
+});
+
+describe('schema upgrade — v55 -> v56 wm_edges admits bundles (GH 2284)', () => {
+  const seedV55 = (dbPath: string): void => {
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      DROP TABLE wm_edges;
+      CREATE TABLE wm_edges (
+        src_id      INTEGER NOT NULL REFERENCES wm_symbols(id) ON DELETE CASCADE,
+        dst_id      INTEGER REFERENCES wm_symbols(id) ON DELETE SET NULL,
+        dst_name    TEXT    NOT NULL,
+        kind        TEXT    NOT NULL CHECK (kind IN ('calls','imports','instantiates','sources','runs','reads_table','writes_table','indexes','triggers_on')),
+        resolution  TEXT    NOT NULL DEFAULT 'unresolved' CHECK (resolution IN ('exact','name','unresolved')),
+        line        INTEGER,
+        hint        TEXT
+      );
+      INSERT INTO wm_symbols (id, repo, path, kind, qualified_name, body_hash) VALUES (1, 'r', 'a.ts', 'module', 'a.ts', 'h');
+      INSERT INTO wm_edges (src_id, dst_id, dst_name, kind, resolution, line) VALUES (1, 1, 'a.ts', 'imports', 'exact', 3);
+      UPDATE plugin_meta SET schema_version = 55 WHERE id = 1;
+    `);
+    raw.close();
+  };
+
+  it('rebuilds wm_edges keeping its rows and indexes, matching a fresh DB, and then accepts a bundles edge', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    seedV55(dbPath);
+
+    const migrated = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    const fresh = new TrajectoryDB(join(tmpDir, 'fresh.db'));
+    assertSchemaParity(migrated, fresh);
+    assert.equal(migrated.get<{ schema_version: number }>('SELECT schema_version FROM plugin_meta WHERE id = 1')?.schema_version, 76);
+    assert.deepEqual(
+      migrated.all<Record<string, unknown>>('SELECT src_id, dst_id, dst_name, kind, resolution, line FROM wm_edges').map((r) => ({ ...r })),
+      [{ src_id: 1, dst_id: 1, dst_name: 'a.ts', kind: 'imports', resolution: 'exact', line: 3 }],
+    );
+    migrated.run("INSERT INTO wm_edges (src_id, dst_id, dst_name, kind, resolution, line) VALUES (1, 1, 'a.ts', 'bundles', 'exact', 1)");
+    assert.throws(() => migrated.run("INSERT INTO wm_edges (src_id, dst_name, kind) VALUES (1, 'x', 'inlines')"), /CHECK/);
+    assert.equal(readdirSync(tmpDir).filter((f) => f.startsWith('trajectory.db.pre-v76.') && f.endsWith('.bak')).length, 1);
+    migrated.close();
+    fresh.close();
+  });
+});
+
+describe('schema upgrade — v73 -> v74 wm_symbols.params_json and reserved edge kinds (GH 3176)', () => {
+  const RESERVED_KINDS = ['references_value', 'mentions_path', 'doc_link', 'generated_from'];
+  const seedV73 = (dbPath: string): void => {
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      DROP TABLE wm_edges;
+      CREATE TABLE wm_edges (
+        src_id      INTEGER NOT NULL REFERENCES wm_symbols(id) ON DELETE CASCADE,
+        dst_id      INTEGER REFERENCES wm_symbols(id) ON DELETE SET NULL,
+        dst_name    TEXT    NOT NULL,
+        kind        TEXT    NOT NULL CHECK (kind IN ('calls','imports','instantiates','sources','runs','reads_table','writes_table','indexes','triggers_on','bundles','reads_config','covers')),
+        resolution  TEXT    NOT NULL DEFAULT 'unresolved' CHECK (resolution IN ('exact','name','unresolved')),
+        line        INTEGER,
+        hint        TEXT
+      );
+      ALTER TABLE wm_symbols DROP COLUMN params_json;
+      INSERT INTO wm_files (repo, path, dir, symbols_md5, updated_at) VALUES ('r', 'a.ts', '', 'md5:16', 't');
+      INSERT INTO wm_symbols (id, repo, path, kind, qualified_name, body_hash) VALUES (1, 'r', 'a.ts', 'module', 'a.ts', 'h');
+      INSERT INTO wm_symbols (id, repo, path, kind, qualified_name, body_hash) VALUES (2, 'r', 'a.ts', 'function', 'f', 'h');
+      INSERT INTO wm_edges (src_id, dst_id, dst_name, kind, resolution, line, hint) VALUES (1, 2, 'f', 'imports', 'exact', 3, './a.js');
+      INSERT INTO wm_edges (src_id, dst_id, dst_name, kind, resolution, line) VALUES (2, NULL, 'src', 'covers', 'name', 9);
+      UPDATE plugin_meta SET schema_version = 73 WHERE id = 1;
+    `);
+    raw.close();
+  };
+
+  it('a v73 DB keeps every wm_edges row, gains a NULL params_json, re-parses every file and matches a fresh DB', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    seedV73(dbPath);
+
+    const migrated = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    const fresh = new TrajectoryDB(join(tmpDir, 'fresh.db'));
+    assertSchemaParity(migrated, fresh);
+    assert.equal(migrated.get<{ schema_version: number }>('SELECT schema_version FROM plugin_meta WHERE id = 1')?.schema_version, 76);
+    assert.deepEqual(
+      migrated.all<Record<string, unknown>>('SELECT src_id, dst_id, dst_name, kind, resolution, line, hint FROM wm_edges ORDER BY rowid').map((r) => ({ ...r })),
+      [
+        { src_id: 1, dst_id: 2, dst_name: 'f', kind: 'imports', resolution: 'exact', line: 3, hint: './a.js' },
+        { src_id: 2, dst_id: null, dst_name: 'src', kind: 'covers', resolution: 'name', line: 9, hint: null },
+      ],
+    );
+    assert.deepEqual(migrated.all<{ params_json: string | null }>('SELECT params_json FROM wm_symbols ORDER BY id').map((r) => r.params_json), [null, null]);
+    assert.equal(migrated.get<{ symbols_md5: string | null }>("SELECT symbols_md5 FROM wm_files WHERE path = 'a.ts'")?.symbols_md5, null);
+    assert.equal(readdirSync(tmpDir).filter((f) => f.startsWith('trajectory.db.pre-v76.') && f.endsWith('.bak')).length, 1);
+    migrated.close();
+    fresh.close();
+  });
+
+  for (const label of ['migrated v73', 'fresh']) {
+    it(`a ${label} DB accepts each reserved edge kind and still rejects an unknown kind`, () => {
+      const tmpDir = makeTmpDir();
+      const dbPath = join(tmpDir, 'trajectory.db');
+      if (label === 'fresh') new TrajectoryDB(dbPath).close();
+      else seedV73(dbPath);
+      const db = new TrajectoryDB(dbPath, undefined, MIGRATE);
+      if (label === 'fresh') db.run("INSERT INTO wm_symbols (id, repo, path, kind, qualified_name, body_hash) VALUES (1, 'r', 'a.ts', 'module', 'a.ts', 'h')");
+      for (const kind of RESERVED_KINDS) {
+        db.run('INSERT INTO wm_edges (src_id, dst_name, kind) VALUES (1, ?, ?)', [`dst-${kind}`, kind]);
+      }
+      assert.deepEqual(
+        db.all<{ kind: string }>(`SELECT kind FROM wm_edges WHERE dst_name LIKE 'dst-%' ORDER BY rowid`).map((r) => r.kind),
+        RESERVED_KINDS,
+      );
+      assert.throws(() => db.run("INSERT INTO wm_edges (src_id, dst_name, kind) VALUES (1, 'x', 'mentions_symbol')"), /CHECK/);
+      assert.ok(
+        db.all<{ name: string }>('PRAGMA table_info(wm_symbols)').some((c) => c.name === 'params_json'),
+        'wm_symbols has params_json',
+      );
+      db.close();
+    });
+  }
+});
+
+describe('schema upgrade — v74 -> v75 per-task world-model overlay tables (GH 2957)', () => {
+  const OVERLAY_TABLES = ['wm_overlays', 'wm_overlay_files', 'wm_overlay_symbols', 'wm_overlay_edges'];
+  const seedV74 = (dbPath: string): void => {
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      DROP TABLE wm_overlay_edges;
+      DROP TABLE wm_overlay_symbols;
+      DROP TABLE wm_overlay_files;
+      DROP TABLE wm_overlays;
+      INSERT INTO wm_symbols (id, repo, path, kind, qualified_name, body_hash) VALUES (1, 'r', 'a.ts', 'function', 'f', 'h');
+      UPDATE plugin_meta SET schema_version = 74 WHERE id = 1;
+    `);
+    raw.close();
+  };
+
+  it('a v74 DB gains the four overlay tables, keeps its shared rows, matches a fresh DB and backs up once', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    seedV74(dbPath);
+
+    const migrated = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    const fresh = new TrajectoryDB(join(tmpDir, 'fresh.db'));
+    assertSchemaParity(migrated, fresh);
+    assert.equal(migrated.get<{ schema_version: number }>('SELECT schema_version FROM plugin_meta WHERE id = 1')?.schema_version, 76);
+    for (const table of OVERLAY_TABLES) {
+      assert.ok(migrated.get(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`, [table]), `${table} exists`);
+      assert.equal(migrated.get<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table}`)?.n, 0, `${table} starts empty`);
+    }
+    assert.equal(migrated.get<{ qualified_name: string }>('SELECT qualified_name FROM wm_symbols WHERE id = 1')?.qualified_name, 'f');
+    assert.equal(readdirSync(tmpDir).filter((f) => f.startsWith('trajectory.db.pre-v76.') && f.endsWith('.bak')).length, 1);
+    migrated.close();
+    fresh.close();
+  });
+});
+
+describe('schema upgrade — v54 -> v55 session_handoffs (GH 2193)', () => {
+  const seedV54 = (dbPath: string): void => {
+    const db = new TrajectoryDB(dbPath);
+    db.run('DROP TABLE session_handoffs');
+    db.run('UPDATE plugin_meta SET schema_version = 54');
+    db.close();
+  };
+
+  it('creates the table with session_id unique, matching a fresh DB, and backs up once', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    seedV54(dbPath);
+
+    const migrated = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    const fresh = new TrajectoryDB(join(tmpDir, 'fresh.db'));
+    assertSchemaParity(migrated, fresh);
+    assert.equal(migrated.get<{ schema_version: number }>('SELECT schema_version FROM plugin_meta WHERE id = 1')?.schema_version, 76);
+    assert.deepEqual(
+      migrated.all<{ name: string }>('PRAGMA table_info(session_handoffs)').map((c) => c.name),
+      ['session_id', 'cwd', 'issue_id', 'summary', 'created_at', 'updated_at', 'consumed_at', 'consumed_by_session'],
+    );
+    const insert = "INSERT INTO session_handoffs (session_id, cwd, created_at, updated_at) VALUES ('s1', '/p', '2026-11-01T00:00:00.000Z', '2026-11-01T00:00:00.000Z')";
+    migrated.run(insert);
+    assert.throws(() => migrated.run(insert), /UNIQUE/);
+    assert.equal(readdirSync(tmpDir).filter((f) => f.startsWith('trajectory.db.pre-v76.') && f.endsWith('.bak')).length, 1);
+    migrated.close();
+    fresh.close();
+  });
+
+  it('re-opening a migrated v54 DB is a no-op: no second backup', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    seedV54(dbPath);
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    assert.equal(readdirSync(tmpDir).filter((f) => f.startsWith('trajectory.db.pre-v76.') && f.endsWith('.bak')).length, 1);
+  });
+});
+
+describe('schema upgrade — v53 -> v54 tasks.worktree_path and worktree_adopted (GH 2032)', () => {
+  const seedV53 = (dbPath: string): void => {
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      INSERT INTO issues (id, objective, status, created_at, updated_at) VALUES (5, 'o', 'open', '2026-10-27T09:00:00.000Z', '2026-10-27T09:00:00.000Z');
+      INSERT INTO tasks (id, issue_id, branch_id, description, status, created_at, updated_at)
+        VALUES (7, 5, 'feat/7-x', 'd', 'running', '2026-10-27T09:00:00.000Z', '2026-10-27T09:00:00.000Z'),
+               (8, 5, 'feat/8-y', 'd', 'closed', '2026-10-27T09:00:00.000Z', '2026-10-27T09:00:00.000Z');
+      ALTER TABLE tasks DROP COLUMN no_code_class;
+      ALTER TABLE tasks DROP COLUMN wm_commit;
+      ALTER TABLE tasks DROP COLUMN base_sha;
+      ALTER TABLE tasks DROP COLUMN workflow_mode;
+      ALTER TABLE tasks DROP COLUMN worktree_adopted;
+      ALTER TABLE tasks DROP COLUMN worktree_path;
+      UPDATE plugin_meta SET schema_version = 53 WHERE id = 1;
+    `);
+    raw.close();
+  };
+
+  it('a v53 DB gains worktree_path (NULL) and worktree_adopted (0) as trailing tasks columns, matching a fresh DB, with a .pre-v76. backup', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    seedV53(dbPath);
+
+    const migrated = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    const fresh = new TrajectoryDB(join(tmpDir, 'fresh.db'));
+    assertSchemaParity(migrated, fresh);
+    assert.equal(migrated.get<{ schema_version: number }>('SELECT schema_version FROM plugin_meta WHERE id = 1')?.schema_version, 76);
+    assert.deepEqual(
+      migrated
+        .all<{ name: string; type: string; notnull: number; dflt_value: unknown }>('PRAGMA table_info(tasks)')
+        .slice(-6)
+        .map((c) => ({ name: c.name, type: c.type, notnull: c.notnull, dflt_value: c.dflt_value })),
+      [
+        { name: 'worktree_path', type: 'TEXT', notnull: 0, dflt_value: null },
+        { name: 'worktree_adopted', type: 'INTEGER', notnull: 1, dflt_value: '0' },
+        { name: 'workflow_mode', type: 'TEXT', notnull: 0, dflt_value: null },
+        { name: 'base_sha', type: 'TEXT', notnull: 0, dflt_value: null },
+        { name: 'wm_commit', type: 'TEXT', notnull: 0, dflt_value: null },
+        { name: 'no_code_class', type: 'TEXT', notnull: 0, dflt_value: null },
+      ],
+    );
+    assert.deepEqual(
+      migrated
+        .all<{ id: number; worktree_path: unknown; worktree_adopted: number }>('SELECT id, worktree_path, worktree_adopted FROM tasks ORDER BY id')
+        .map((r) => ({ ...r })),
+      [
+        { id: 7, worktree_path: null, worktree_adopted: 0 },
+        { id: 8, worktree_path: null, worktree_adopted: 0 },
+      ],
+    );
+    assert.throws(() => migrated.run('UPDATE tasks SET worktree_adopted = 2 WHERE id = 7'), /CHECK/);
+    assert.equal(readdirSync(tmpDir).filter((f) => f.startsWith('trajectory.db.pre-v76.') && f.endsWith('.bak')).length, 1);
+    migrated.close();
+    fresh.close();
+  });
+
+  it('a fresh DB has worktree_path NULL and worktree_adopted 0 on a new task row', () => {
+    const tmpDir = makeTmpDir();
+    const fresh = new TrajectoryDB(join(tmpDir, 'fresh.db'));
+    fresh.run(`INSERT INTO issues (id, objective, status, created_at, updated_at) VALUES (5, 'o', 'open', '2026-10-27T09:00:00.000Z', '2026-10-27T09:00:00.000Z')`);
+    fresh.run(`INSERT INTO tasks (id, issue_id, branch_id, description, status, created_at, updated_at)
+      VALUES (7, 5, 'feat/7-x', 'd', 'pending', '2026-10-27T09:00:00.000Z', '2026-10-27T09:00:00.000Z')`);
+    assert.deepEqual(
+      { ...fresh.get<Record<string, unknown>>('SELECT worktree_path, worktree_adopted FROM tasks WHERE id = 7') },
+      { worktree_path: null, worktree_adopted: 0 },
+    );
+    fresh.close();
+  });
+
+  it('re-opening a migrated v53 DB is a no-op: no second backup and one copy of each column', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    seedV53(dbPath);
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    const again = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    const names = again.all<{ name: string }>('PRAGMA table_info(tasks)').map((c) => c.name);
+    assert.equal(names.filter((n) => n === 'worktree_path' || n === 'worktree_adopted').length, 2);
+    assert.equal(readdirSync(tmpDir).filter((f) => f.includes('.pre-v76.') && f.endsWith('.bak')).length, 1);
+    again.close();
+  });
+});
+
+describe('schema upgrade — v66 -> v67 tasks.base_sha and wm_commit (GH 2866)', () => {
+  const seedV66 = (dbPath: string): void => {
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      INSERT INTO issues (id, objective, status, created_at, updated_at) VALUES (5, 'o', 'open', '2026-11-10T09:00:00.000Z', '2026-11-10T09:00:00.000Z');
+      INSERT INTO tasks (id, issue_id, branch_id, description, status, workflow_mode, created_at, updated_at)
+        VALUES (7, 5, 'feat/7-x', 'd', 'running', NULL, '2026-11-10T09:00:00.000Z', '2026-11-10T09:00:00.000Z'),
+               (8, 5, 'feat/8-y', 'd', 'closed', 'agile', '2026-11-10T09:00:00.000Z', '2026-11-10T09:00:00.000Z');
+      ALTER TABLE tasks DROP COLUMN no_code_class;
+      ALTER TABLE tasks DROP COLUMN wm_commit;
+      ALTER TABLE tasks DROP COLUMN base_sha;
+      ALTER TABLE validation_attempts DROP COLUMN probes_json;
+      UPDATE plugin_meta SET schema_version = 66 WHERE id = 1;
+    `);
+    raw.close();
+  };
+  const tasksColumns = (db: TrajectoryDB) =>
+    db
+      .all<{ name: string; type: string; notnull: number; dflt_value: unknown }>('PRAGMA table_info(tasks)')
+      .map((c) => ({ name: c.name, type: c.type, notnull: c.notnull, dflt_value: c.dflt_value }));
+
+  it('a v66 DB gains base_sha and wm_commit as trailing nullable tasks columns, matching a fresh DB, with old rows NULL', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    seedV66(dbPath);
+    const raw = new DatabaseSync(dbPath);
+    const tasksBefore = raw.prepare('SELECT * FROM tasks ORDER BY id').all().map((r) => ({ ...(r as object) }));
+    raw.close();
+
+    const migrated = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    const fresh = new TrajectoryDB(join(tmpDir, 'fresh.db'));
+    assertSchemaParity(migrated, fresh);
+    assert.deepEqual(tasksColumns(migrated), tasksColumns(fresh), 'PRAGMA table_info(tasks) matches a fresh DB in names, order, types, notnull and defaults');
+    assert.deepEqual(tasksColumns(migrated).slice(-3, -1), [
+      { name: 'base_sha', type: 'TEXT', notnull: 0, dflt_value: null },
+      { name: 'wm_commit', type: 'TEXT', notnull: 0, dflt_value: null },
+    ]);
+    assert.deepEqual(
+      migrated.all('SELECT * FROM tasks ORDER BY id').map((r) => ({ ...(r as object) })),
+      tasksBefore.map((t) => ({ ...t, base_sha: null, wm_commit: null, no_code_class: null })),
+      'tasks provisioned before v67 keep every value and carry no recorded base or world-model commit',
+    );
+    assert.equal(migrated.get<{ schema_version: number }>('SELECT schema_version FROM plugin_meta WHERE id = 1')?.schema_version, 76);
+    assert.equal(readdirSync(tmpDir).filter((f) => f.startsWith('trajectory.db.pre-v76.') && f.endsWith('.bak')).length, 1);
+    migrated.close();
+    fresh.close();
+  });
+
+  it('re-opening a migrated v66 DB is a no-op: no second backup and one copy of each column', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    seedV66(dbPath);
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    const again = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    const names = tasksColumns(again).map((c) => c.name);
+    assert.equal(names.filter((n) => n === 'base_sha' || n === 'wm_commit').length, 2);
+    assert.equal(readdirSync(tmpDir).filter((f) => f.startsWith('trajectory.db.pre-v76.') && f.endsWith('.bak')).length, 1);
+    again.close();
+  });
+});
+
+describe('schema upgrade — v67 -> v68 validation_attempts.probes_json (GH 2866)', () => {
+  const seedV67 = (dbPath: string): void => {
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      INSERT INTO issues (id, objective, status, created_at, updated_at) VALUES (5, 'o', 'open', '2026-11-10T09:00:00.000Z', '2026-11-10T09:00:00.000Z');
+      INSERT INTO tasks (id, issue_id, branch_id, description, status, created_at, updated_at)
+        VALUES (7, 5, 'feat/7-x', 'd', 'closed', '2026-11-10T09:00:00.000Z', '2026-11-10T09:00:00.000Z');
+      INSERT INTO validation_attempts (task_id, attempt_n, agent, verdict, feedback, mcp_available, reviewed_sha, created_at)
+        VALUES (7, 1, 'code-reviewer', 'fail', 'broken', 1, 'abc1234', '2026-11-10T09:00:00.000Z'),
+               (7, 2, 'code-reviewer', 'pass', 'fixed', 0, NULL, '2026-11-10T10:00:00.000Z');
+      ALTER TABLE validation_attempts DROP COLUMN probes_json;
+      UPDATE plugin_meta SET schema_version = 67 WHERE id = 1;
+    `);
+    raw.close();
+  };
+  const attemptColumns = (db: TrajectoryDB) =>
+    db
+      .all<{ name: string; type: string; notnull: number; dflt_value: unknown }>('PRAGMA table_info(validation_attempts)')
+      .map((c) => ({ name: c.name, type: c.type, notnull: c.notnull, dflt_value: c.dflt_value }));
+
+  it('a v67 DB gains probes_json as the trailing nullable validation_attempts column, matching a fresh DB, with old rows NULL', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    seedV67(dbPath);
+    const raw = new DatabaseSync(dbPath);
+    const attemptsBefore = raw.prepare('SELECT * FROM validation_attempts ORDER BY id').all().map((r) => ({ ...(r as object) }));
+    assert.ok(!(raw.prepare('PRAGMA table_info(validation_attempts)').all() as Array<{ name: string }>).some((c) => c.name === 'probes_json'));
+    raw.close();
+
+    const migrated = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    const fresh = new TrajectoryDB(join(tmpDir, 'fresh.db'));
+    assertSchemaParity(migrated, fresh);
+    assert.deepEqual(attemptColumns(migrated), attemptColumns(fresh), 'PRAGMA table_info(validation_attempts) matches a fresh DB');
+    assert.deepEqual(attemptColumns(migrated).slice(-1), [{ name: 'probes_json', type: 'TEXT', notnull: 0, dflt_value: null }]);
+    assert.deepEqual(
+      migrated.all('SELECT * FROM validation_attempts ORDER BY id').map((r) => ({ ...(r as object) })),
+      attemptsBefore.map((a) => ({ ...a, probes_json: null })),
+      'attempts recorded before v68 keep every value and carry no probes',
+    );
+    assert.equal(migrated.get<{ schema_version: number }>('SELECT schema_version FROM plugin_meta WHERE id = 1')?.schema_version, 76);
+    assert.equal(readdirSync(tmpDir).filter((f) => f.startsWith('trajectory.db.pre-v76.') && f.endsWith('.bak')).length, 1);
+    migrated.close();
+    fresh.close();
+  });
+
+  it('re-opening a migrated v67 DB is a no-op: no second backup and one probes_json column', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    seedV67(dbPath);
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    const again = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    assert.equal(attemptColumns(again).filter((c) => c.name === 'probes_json').length, 1);
+    assert.equal(readdirSync(tmpDir).filter((f) => f.startsWith('trajectory.db.pre-v76.') && f.endsWith('.bak')).length, 1);
+    again.close();
+  });
+});
+
+describe('schema upgrade — v68 -> v69 lint_runs and lint_run_results (GH 2570)', () => {
+  const LINT_OBJECTS = "SELECT name FROM sqlite_master WHERE type IN ('table','index') AND name IN ('lint_runs','lint_run_results','idx_lint_runs_task_commit') ORDER BY name";
+
+  it('a v68 DB gains lint_runs and lint_run_results, matching a fresh DB, with one .pre-v76. backup; a re-run is a no-op', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      DROP TABLE lint_run_results;
+      DROP TABLE lint_runs;
+      UPDATE plugin_meta SET schema_version = 68 WHERE id = 1;
+    `);
+    raw.close();
+
+    const migrated = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    const fresh = new TrajectoryDB(join(tmpDir, 'fresh.db'));
+    assertSchemaParity(migrated, fresh);
+    assert.equal(migrated.get<{ schema_version: number }>('SELECT schema_version FROM plugin_meta WHERE id = 1')?.schema_version, 76);
+    for (const db of [migrated, fresh]) {
+      assert.deepEqual(
+        db.all<{ name: string }>(LINT_OBJECTS).map((r) => r.name),
+        ['idx_lint_runs_task_commit', 'lint_run_results', 'lint_runs'],
+      );
+    }
+    assert.deepEqual(
+      migrated.all<{ name: string }>('PRAGMA table_info(lint_runs)').map((c) => c.name),
+      ['id', 'task_id', 'commit_sha', 'base_sha', 'fingerprint', 'source', 'started_at', 'finished_at', 'exit_code', 'created_at'],
+    );
+    assert.deepEqual(
+      migrated.all<{ name: string }>('PRAGMA table_info(lint_run_results)').map((c) => c.name),
+      ['run_id', 'ordinal', 'name', 'exit_code', 'elapsed_s', 'output_tail'],
+    );
+
+    const now = new Date().toISOString();
+    migrated.run(`INSERT INTO issues (objective, created_at, updated_at) VALUES ('lint', ?, ?)`, [now, now]);
+    const issueId = migrated.get<{ id: number }>('SELECT MAX(id) AS id FROM issues')!.id;
+    migrated.run(`INSERT INTO tasks (issue_id, branch_id, description, created_at, updated_at) VALUES (?, 'ci/lint', 'd', ?, ?)`, [issueId, now, now]);
+    const taskId = migrated.get<{ id: number }>('SELECT MAX(id) AS id FROM tasks')!.id;
+    const insertRun = `INSERT INTO lint_runs (task_id, commit_sha, base_sha, fingerprint, source, started_at) VALUES (?, 'c', 'b', 'v1:f', ?, ?)`;
+    migrated.run(insertRun, [taskId, 'gate', now]);
+    assert.throws(() => migrated.run(insertRun, [taskId, 'manual', now]), /CHECK/);
+    const runId = migrated.get<{ id: number }>('SELECT id FROM lint_runs')!.id;
+    migrated.run(`INSERT INTO lint_run_results (run_id, ordinal, name, exit_code, elapsed_s, output_tail) VALUES (?, 1, 'l1', 0, 1.5, 'ok')`, [runId]);
+    assert.throws(() => migrated.run(`INSERT INTO lint_run_results (run_id, ordinal, name) VALUES (?, 1, 'dup')`, [runId]), /UNIQUE|PRIMARY KEY/);
+    assert.equal(readdirSync(tmpDir).filter((f) => f.startsWith('trajectory.db.pre-v76.') && f.endsWith('.bak')).length, 1);
+    migrated.close();
+
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    assert.equal(readdirSync(tmpDir).filter((f) => f.startsWith('trajectory.db.pre-v76.') && f.endsWith('.bak')).length, 1, 're-opening is a no-op');
+
+    const rerun = new DatabaseSync(dbPath);
+    rerun.exec('UPDATE plugin_meta SET schema_version = 68 WHERE id = 1');
+    rerun.close();
+    const again = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    assertSchemaParity(again, fresh);
+    assert.equal(again.get<{ schema_version: number }>('SELECT schema_version FROM plugin_meta WHERE id = 1')?.schema_version, 76);
+    assert.equal(again.get<{ n: number }>('SELECT COUNT(*) AS n FROM lint_runs')!.n, 1, 're-running the migration over existing tables keeps their rows');
+    assert.equal(again.get<{ n: number }>('SELECT COUNT(*) AS n FROM lint_run_results')!.n, 1);
+    again.run('DELETE FROM tasks WHERE id = ?', [taskId]);
+    assert.equal(again.get<{ n: number }>('SELECT COUNT(*) AS n FROM lint_runs')!.n, 0, 'lint_runs cascades with its task');
+    assert.equal(again.get<{ n: number }>('SELECT COUNT(*) AS n FROM lint_run_results')!.n, 0, 'lint_run_results cascades with its run');
+    again.close();
+    fresh.close();
+  });
+});
+
+describe('schema upgrade — v70 -> v71 drops the removed consultant template rows (GH 3068)', () => {
+  type AgentRow = { id: number; name: string; kind: string; file_path: string; created_at: string; updated_at: string };
+  const AGENTS = 'SELECT * FROM agents ORDER BY id';
+  const TEMPLATE_ROWS = `
+    INSERT INTO agents (name, kind, file_path) VALUES
+      ('architect', 'consultant', 'plugin:templates/agents/architect.md'),
+      ('cto',       'consultant', 'plugin:templates/agents/cto.md'),
+      ('ceo',       'consultant', 'plugin:templates/agents/ceo.md')`;
+
+  function seedV70(dbPath: string, pmFilePath: string): AgentRow[] {
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      ${TEMPLATE_ROWS};
+      INSERT INTO agents (name, kind, file_path) VALUES ('pm', 'consultant', '${pmFilePath}');
+      INSERT INTO agents (name, kind, file_path) VALUES ('legal-reviewer', 'consultant', 'project:.claude/agents/legal-reviewer.md');
+      INSERT INTO agent_runs (issue_id, agent_type, started_at) VALUES (-1, 'cto', '2026-11-01T00:00:00.000Z');
+      INSERT INTO discussions (issue_id, author, kind, body, created_at) VALUES (-1, 'architect', 'analysis', 'Keep SQLite.', '2026-11-01T00:00:00.000Z');
+      UPDATE plugin_meta SET schema_version = 70 WHERE id = 1;
+    `);
+    const rows = (raw.prepare(AGENTS).all() as AgentRow[]).map((r) => ({ ...r }));
+    raw.close();
+    return rows;
+  }
+
+  it('a v70 DB loses the four plugin-template rows, keeps every other row and its history, and lands at v76', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    const before = seedV70(dbPath, 'plugin:templates/agents/pm.md');
+    assert.deepEqual(
+      before.map((r) => r.name),
+      ['swe', 'code-reviewer', 'architect', 'cto', 'ceo', 'pm', 'legal-reviewer'],
+    );
+
+    const migrated = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    const fresh = new TrajectoryDB(join(tmpDir, 'fresh.db'));
+    assertSchemaParity(migrated, fresh);
+    assert.equal(migrated.get<{ schema_version: number }>('SELECT schema_version FROM plugin_meta WHERE id = 1')?.schema_version, 76);
+    assert.deepEqual(
+      migrated.all<AgentRow>(AGENTS).map((r) => ({ ...r })),
+      before.filter((r) => ['swe', 'code-reviewer', 'legal-reviewer'].includes(r.name)),
+      'only the plugin-template rows go; the rest stay byte for byte',
+    );
+    assert.equal(migrated.get<{ n: number }>(`SELECT COUNT(*) AS n FROM agent_runs WHERE agent_type = 'cto'`)!.n, 1, 'agent_runs history stays');
+    assert.equal(migrated.get<{ n: number }>(`SELECT COUNT(*) AS n FROM discussions WHERE author = 'architect'`)!.n, 1, 'discussions history stays');
+    assert.equal(migrated.all('PRAGMA foreign_key_check').length, 0, 'foreign_key_check must be clean');
+    assert.equal(readdirSync(tmpDir).filter((f) => f.startsWith('trajectory.db.pre-v76.') && f.endsWith('.bak')).length, 1);
+    migrated.close();
+    fresh.close();
+  });
+
+  it('a pm row promoted to a project: copy survives the migration unchanged', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    const before = seedV70(dbPath, 'project:.claude/agents/pm.md');
+
+    const migrated = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    assert.equal(migrated.get<{ schema_version: number }>('SELECT schema_version FROM plugin_meta WHERE id = 1')?.schema_version, 76);
+    assert.deepEqual(
+      migrated.all<AgentRow>(`SELECT * FROM agents WHERE name = 'pm'`).map((r) => ({ ...r })),
+      before.filter((r) => r.name === 'pm'),
+    );
+    assert.deepEqual(
+      migrated.all<{ name: string }>(AGENTS).map((r) => r.name),
+      ['swe', 'code-reviewer', 'pm', 'legal-reviewer'],
+    );
+    migrated.close();
+  });
+
+  it('a plugin: row for a template name at another path survives', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    seedV70(dbPath, 'plugin:templates/agents/template.md');
+
+    const migrated = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    assert.deepEqual(
+      migrated.all<{ name: string; file_path: string }>(`SELECT name, file_path FROM agents WHERE name = 'pm'`).map((r) => ({ ...r })),
+      [{ name: 'pm', file_path: 'plugin:templates/agents/template.md' }],
+    );
+    migrated.close();
+  });
+});
+
+describe('schema upgrade — v71 -> v72 adds tasks.no_code_class (GH 3075)', () => {
+  it('a v71 DB gains a trailing NULL no_code_class with its CHECK, keeps rows, matches a fresh DB, and a re-run is a no-op', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      INSERT INTO issues (id, objective, status, created_at, updated_at) VALUES (5, 'o', 'open', '2026-11-12T09:00:00.000Z', '2026-11-12T09:00:00.000Z');
+      INSERT INTO tasks (id, issue_id, branch_id, description, status, created_at, updated_at)
+        VALUES (7, 5, 'docs/7-x', 'd', 'running', '2026-11-12T09:00:00.000Z', '2026-11-12T09:00:00.000Z');
+      ALTER TABLE tasks DROP COLUMN no_code_class;
+      UPDATE plugin_meta SET schema_version = 71 WHERE id = 1;
+    `);
+    const before = raw.prepare('SELECT * FROM tasks ORDER BY id').all().map((r) => ({ ...r }));
+    raw.close();
+
+    const migrated = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    const fresh = new TrajectoryDB(join(tmpDir, 'fresh.db'));
+    assertSchemaParity(migrated, fresh);
+    assert.equal(migrated.get<{ schema_version: number }>('SELECT schema_version FROM plugin_meta WHERE id = 1')?.schema_version, 76);
+    assert.deepEqual(
+      migrated.all<Record<string, unknown>>('SELECT * FROM tasks ORDER BY id').map((r) => ({ ...r })),
+      before.map((r) => ({ ...r, no_code_class: null })),
+    );
+    migrated.run(`UPDATE tasks SET no_code_class = 'docs' WHERE id = 7`);
+    assert.throws(() => migrated.run(`UPDATE tasks SET no_code_class = 'code' WHERE id = 7`), /CHECK/);
+    assert.equal(readdirSync(tmpDir).filter((f) => f.startsWith('trajectory.db.pre-v76.') && f.endsWith('.bak')).length, 1);
+    migrated.close();
+    fresh.close();
+
+    const again = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    assert.equal(again.get<{ no_code_class: string }>('SELECT no_code_class FROM tasks WHERE id = 7')?.no_code_class, 'docs');
+    assert.equal(readdirSync(tmpDir).filter((f) => f.startsWith('trajectory.db.pre-v76.') && f.endsWith('.bak')).length, 1);
+    again.close();
+  });
+});
+
+describe('schema upgrade — v75 -> v76 adds repos.mode (GH 3279)', () => {
+  it('keeps a repo with a confirmed policy at NULL, makes one without exempt, matches a fresh DB, and a re-run is a no-op', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      INSERT INTO repos (name, path, file_count, last_scanned_at, target_branch, branching_model, protected_branches)
+        VALUES ('onboarded', '/w/onboarded', 3, '2026-11-17T09:00:00.000Z', 'dev', 'gitflow', '["main","dev"]');
+      INSERT INTO repos (name, path, file_count, last_scanned_at) VALUES ('scanned', '/w/scanned', 1, '2026-11-17T09:00:00.000Z');
+      ALTER TABLE repos DROP COLUMN mode;
+      UPDATE plugin_meta SET schema_version = 75 WHERE id = 1;
+    `);
+    raw.close();
+
+    const migrated = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    const fresh = new TrajectoryDB(join(tmpDir, 'fresh.db'));
+    assertSchemaParity(migrated, fresh);
+    assert.equal(migrated.get<{ schema_version: number }>('SELECT schema_version FROM plugin_meta WHERE id = 1')?.schema_version, 76);
+    assert.deepEqual(
+      migrated.all<{ name: string; mode: string | null }>('SELECT name, mode FROM repos ORDER BY name').map((r) => ({ ...r })),
+      [
+        { name: 'onboarded', mode: null },
+        { name: 'scanned', mode: 'exempt' },
+      ],
+    );
+    for (const mode of ['truest', 'agile']) migrated.run(`UPDATE repos SET mode = ? WHERE name = 'onboarded'`, [mode]);
+    assert.throws(() => migrated.run(`UPDATE repos SET mode = 'loose' WHERE name = 'onboarded'`), /CHECK/);
+    assert.equal(readdirSync(tmpDir).filter((f) => f.startsWith('trajectory.db.pre-v76.') && f.endsWith('.bak')).length, 1);
+    migrated.close();
+    fresh.close();
+
+    const again = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    assert.deepEqual(
+      again.all<{ name: string; mode: string | null }>('SELECT name, mode FROM repos ORDER BY name').map((r) => ({ ...r })),
+      [
+        { name: 'onboarded', mode: 'agile' },
+        { name: 'scanned', mode: 'exempt' },
+      ],
+    );
+    assert.equal(readdirSync(tmpDir).filter((f) => f.startsWith('trajectory.db.pre-v76.') && f.endsWith('.bak')).length, 1);
+    again.close();
+  });
+});
+
+describe('schema upgrade — v75 -> v76 widens tasks.workflow_mode to admit exempt (GH 3281)', () => {
+  it('rebuilds tasks keeping every row, child row, index and FK, leaves NULL, truest and agile unchanged, and a re-run is a no-op', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    new TrajectoryDB(dbPath, undefined, MIGRATE).close();
+    const raw = new DatabaseSync(dbPath);
+    raw.exec('PRAGMA foreign_keys = OFF');
+    const tasksSql = (raw.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tasks'").get() as { sql: string }).sql;
+    const v75TasksSql = tasksSql
+      .replace(/^CREATE TABLE (?:IF NOT EXISTS )?"?tasks"?/, 'CREATE TABLE tasks_v75')
+      .replace("workflow_mode IN ('truest','agile','exempt')", "workflow_mode IN ('truest','agile')");
+    assert.ok(v75TasksSql.startsWith('CREATE TABLE tasks_v75') && !v75TasksSql.includes("'exempt'"), v75TasksSql);
+    raw.exec(`
+      ${v75TasksSql};
+      DROP TABLE tasks;
+      ALTER TABLE tasks_v75 RENAME TO tasks;
+      CREATE UNIQUE INDEX idx_tasks_issue_branch ON tasks(issue_id, branch_id);
+      CREATE INDEX idx_tasks_status ON tasks(status);
+      CREATE INDEX idx_tasks_commit_sha ON tasks(commit_sha);
+      INSERT INTO issues (id, objective, status, created_at, updated_at) VALUES (5, 'o', 'open', '2026-11-17T09:00:00.000Z', '2026-11-17T09:00:00.000Z');
+      INSERT INTO tasks (id, issue_id, branch_id, description, status, commit_sha, workflow_mode, created_at, updated_at) VALUES
+        (7, 5, 'feat/7-open', 'd', 'running', NULL, NULL, '2026-11-17T09:00:00.000Z', '2026-11-17T09:00:00.000Z'),
+        (8, 5, 'feat/8-truest', 'd', 'closed', 'abc1234', 'truest', '2026-11-17T09:00:00.000Z', '2026-11-17T10:00:00.000Z'),
+        (9, 5, 'feat/9-agile', 'd', 'closed', 'def5678', 'agile', '2026-11-17T09:00:00.000Z', '2026-11-17T11:00:00.000Z'),
+        (12, 5, 'feat/12-gone', 'd', 'pending', NULL, NULL, '2026-11-17T09:00:00.000Z', '2026-11-17T09:00:00.000Z');
+      DELETE FROM tasks WHERE id = 12;
+      INSERT INTO verification_runs (task_id, commit_sha, source, started_at, finished_at, exit_code, budget_s)
+        VALUES (8, 'abc1234', 'gate', '2026-11-17T09:30:00.000Z', '2026-11-17T09:31:00.000Z', 0, 60);
+      INSERT INTO validation_attempts (task_id, attempt_n, agent, verdict, mcp_available, created_at)
+        VALUES (8, 1, 'code-reviewer', 'pass', 1, '2026-11-17T09:45:00.000Z');
+      UPDATE plugin_meta SET schema_version = 75 WHERE id = 1;
+    `);
+    assert.throws(() => raw.exec(`UPDATE tasks SET workflow_mode = 'exempt' WHERE id = 7`), /CHECK/, 'the seeded v75 tasks table refuses exempt');
+    const before = raw.prepare('SELECT * FROM tasks ORDER BY id').all().map((r) => ({ ...r }));
+    raw.close();
+
+    const migrated = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    const fresh = new TrajectoryDB(join(tmpDir, 'fresh.db'));
+    assertSchemaParity(migrated, fresh);
+    assert.equal(migrated.get<{ schema_version: number }>('SELECT schema_version FROM plugin_meta WHERE id = 1')?.schema_version, 76);
+    assert.deepEqual(migrated.all<Record<string, unknown>>('SELECT * FROM tasks ORDER BY id').map((r) => ({ ...r })), before);
+    assert.deepEqual(
+      migrated.all<{ id: number; workflow_mode: string | null }>('SELECT id, workflow_mode FROM tasks ORDER BY id').map((r) => ({ ...r })),
+      [
+        { id: 7, workflow_mode: null },
+        { id: 8, workflow_mode: 'truest' },
+        { id: 9, workflow_mode: 'agile' },
+      ],
+    );
+    assert.equal(migrated.get<{ n: number }>('SELECT COUNT(*) AS n FROM verification_runs WHERE task_id = 8')?.n, 1, 'the drop cascaded nothing');
+    assert.equal(migrated.get<{ n: number }>('SELECT COUNT(*) AS n FROM validation_attempts WHERE task_id = 8')?.n, 1);
+    assert.deepEqual(migrated.all('PRAGMA foreign_key_check'), []);
+    migrated.run(`INSERT INTO tasks (issue_id, branch_id, description, workflow_mode, created_at, updated_at)
+                    VALUES (5, 'feat/x-exempt', 'd', 'exempt', '2026-11-17T12:00:00.000Z', '2026-11-17T12:00:00.000Z')`);
+    assert.equal(
+      migrated.get<{ id: number }>(`SELECT id FROM tasks WHERE branch_id = 'feat/x-exempt'`)?.id,
+      13,
+      'the AUTOINCREMENT mark survives the rebuild, so a deleted id is not reused',
+    );
+    assert.throws(
+      () => migrated.run(`INSERT INTO tasks (issue_id, branch_id, description, workflow_mode, created_at, updated_at)
+                            VALUES (5, 'feat/x-other', 'd', 'other', '2026-11-17T12:00:00.000Z', '2026-11-17T12:00:00.000Z')`),
+      /CHECK/,
+    );
+    assert.equal(readdirSync(tmpDir).filter((f) => f.startsWith('trajectory.db.pre-v76.') && f.endsWith('.bak')).length, 1);
+    migrated.close();
+    fresh.close();
+
+    const again = new TrajectoryDB(dbPath, undefined, MIGRATE);
+    assert.deepEqual(
+      again.all<{ id: number; workflow_mode: string | null }>('SELECT id, workflow_mode FROM tasks ORDER BY id').map((r) => ({ ...r })),
+      [
+        { id: 7, workflow_mode: null },
+        { id: 8, workflow_mode: 'truest' },
+        { id: 9, workflow_mode: 'agile' },
+        { id: 13, workflow_mode: 'exempt' },
+      ],
+    );
+    assert.equal(readdirSync(tmpDir).filter((f) => f.startsWith('trajectory.db.pre-v76.') && f.endsWith('.bak')).length, 1);
+    again.close();
+  });
+});
+
+describe('schema upgrade — only a migrating opener upgrades the DB (GH 1639)', () => {
+  const storedVersion = (dbPath: string): number => {
+    const raw = new DatabaseSync(dbPath);
+    try {
+      return (raw.prepare('SELECT schema_version FROM plugin_meta WHERE id = 1').get() as { schema_version: number })
+        .schema_version;
+    } finally {
+      raw.close();
+    }
+  };
+
+  it('a non-migrating open of a v41 DB throws and changes nothing', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    seedV41(dbPath);
+
+    for (const open of [() => new TrajectoryDB(dbPath), () => new TrajectoryDB(dbPath, undefined, { migrate: false })]) {
+      assert.throws(
+        open,
+        /TrajectoryDB: schema v41 is older than this code's v76; only the trajectory-server migrates the DB\. Open a Claude Code session to upgrade it, or point TRAJECTORY_DB_PATH at a copy\./,
+      );
+    }
+
+    assert.equal(storedVersion(dbPath), 41, 'plugin_meta.schema_version must stay 41');
+    assert.deepEqual(readdirSync(tmpDir).filter((f) => f.endsWith('.bak')), [], 'no backup is taken');
+    const raw = new DatabaseSync(dbPath);
+    const wm = raw.prepare("SELECT name FROM sqlite_master WHERE name = 'wm_directories'").get();
+    raw.close();
+    assert.equal(wm, undefined, 'no migration DDL ran');
+  });
+
+  for (const journalMode of ['wal', 'delete'] as const) {
+    it(`a non-migrating open of a ${journalMode}-mode v41 DB leaves the file byte-identical (GH 1679)`, () => {
+      const tmpDir = makeTmpDir();
+      const dbPath = join(tmpDir, 'trajectory.db');
+      seedV41(dbPath);
+      const raw = new DatabaseSync(dbPath);
+      raw.exec(`PRAGMA journal_mode = ${journalMode.toUpperCase()}`);
+      raw.close();
+      const before = readFileSync(dbPath);
+      const sidecarsBefore = readdirSync(tmpDir).sort();
+
+      assert.throws(() => new TrajectoryDB(dbPath), /only the trajectory-server migrates the DB/);
+
+      assert.ok(readFileSync(dbPath).equals(before), 'the DB file must be byte-identical');
+      assert.deepEqual(readdirSync(tmpDir).sort(), sidecarsBefore, 'no -wal, -shm or .bak file is created');
+    });
+  }
+
+  it('a migrating open of the same v41 DB upgrades it to v54', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    seedV41(dbPath);
+    assert.throws(() => new TrajectoryDB(dbPath), /only the trajectory-server migrates the DB/);
+
+    const db = new TrajectoryDB(dbPath, undefined, { migrate: true });
+    assert.equal(db.get<{ schema_version: number }>('SELECT schema_version FROM plugin_meta LIMIT 1')?.schema_version, 76);
+    db.close();
+    assert.equal(readdirSync(tmpDir).filter((f) => f.includes('.pre-v76.') && f.endsWith('.bak')).length, 1);
+  });
+
+  it('a non-migrating open of a fresh or current-version DB still works', () => {
+    const tmpDir = makeTmpDir();
+    const dbPath = join(tmpDir, 'trajectory.db');
+    new TrajectoryDB(dbPath).close();
+    const db = new TrajectoryDB(dbPath);
+    assert.equal(db.get<{ schema_version: number }>('SELECT schema_version FROM plugin_meta LIMIT 1')?.schema_version, 76);
     db.close();
   });
 });
@@ -5313,7 +7198,7 @@ function assertSchemaParity(migrated: TrajectoryDB, fresh: TrajectoryDB): void {
   assert.deepEqual(indexSql(migrated), indexSql(fresh), 'index definitions must match');
 }
 
-describe('schema parity — a migrated DB matches a fresh v40 DB', () => {
+describe('schema parity — a migrated DB matches a fresh v54 DB', () => {
   for (const [label, seed] of [
     ['v28', seedV28],
     ['v29', seedV29],
@@ -5329,7 +7214,7 @@ describe('schema parity — a migrated DB matches a fresh v40 DB', () => {
       const tmpDir = makeTmpDir();
       const migratedPath = join(tmpDir, 'migrated.db');
       seed(migratedPath);
-      const migrated = new TrajectoryDB(migratedPath);
+      const migrated = new TrajectoryDB(migratedPath, undefined, MIGRATE);
       const fresh = new TrajectoryDB(join(tmpDir, 'fresh.db'));
 
       assertSchemaParity(migrated, fresh);

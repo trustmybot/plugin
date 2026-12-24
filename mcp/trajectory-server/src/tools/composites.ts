@@ -1,15 +1,26 @@
 import type { Tool, CallToolResult } from '@modelcontextprotocol/sdk/types.js';
-import { execFileSync } from 'node:child_process';
-import { existsSync, realpathSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { constants as osConstants } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
 import type { TrajectoryDB } from '../db.js';
 import { nowISO } from '../db.js';
 import { normalizeAgent, requireRoles } from '../middleware/agent-scope.js';
-import { BRANCH_ID_RE, SPEC_BODY_MAX_BYTES, insertSpecShapeWaiver } from './tasks.js';
+import {
+  BRANCH_ID_RE,
+  SPEC_BODY_MAX_BYTES,
+  insertSpecShapeWaiver,
+  promptBearingDerivedField,
+  resolvePromptBearing,
+  resolveTaskCommitSha,
+  type PromptBearingResolution,
+} from './tasks.js';
 import { insertDiscussion } from './discussions.js';
 import { insertAudit } from './audit.js';
 import {
   claudeRunContext,
   closeOpenRunsForTask,
+  markLegacyUnmeteredRuns,
   openSweRun,
   parseRunSessionId,
   RUN_SESSION_ID_SCHEMA,
@@ -17,25 +28,171 @@ import {
   type RunContext,
 } from './agent-runs.js';
 import { outsideProject } from './containment.js';
-import { closedTasksWithoutReview, liveTasksOfIssue, recordReviewBypassIfUnreviewed, sweepStaleTasks } from './lifecycle.js';
 import {
-  syncIssueCloseRemotes,
+  closedTasksWithoutReview,
+  liveTasksOfIssue,
+  recordReviewBypassIfUnreviewed,
+  recordReviewQueuedIfUnreviewed,
+  sweepStaleTasks,
+  taskHasPassingReview,
+} from './lifecycle.js';
+import {
   resolveDefaultMilestone,
   milestoneDefaultFields,
   validateIssueLabels,
   defaultSyncLabels,
+  inferIssueArea,
 } from './issues.js';
 import { defaultSpawnFn, type SpawnFn } from '../sync/issue_sync.js';
 import { resolveMilestoneTargets } from './milestones.js';
-import type { GraphHolder } from '../graph-db.js';
-import { SUBPROCESS_TIMEOUT_MS } from '../utils/timeouts.js';
-import { resolveBaseRef, resolveRepoDefaultBranch } from '../utils/git-refs.js';
-import { repoRowPath, resolveSoleRepo } from '../utils/repo-paths.js';
-import { latestVerificationRun } from './verification-runs.js';
+import type { GraphHolder } from '../graph.js';
+import { SUBPROCESS_TIMEOUT_MS, WORKTREE_TIMEOUT_MS } from '../utils/timeouts.js';
+import { AGILE_PENDING_REVIEW_SQL } from '../review-sql.js';
+import { normalizeBase, resolveBaseRef, resolveCutBase, resolveRepoDefaultBranch, type CutBase } from '../utils/git-refs.js';
+import { revParseCommit } from '../utils/git-objects.js';
+import { serverLog } from '../logger.js';
+import { dropTaskOverlay } from '../world-model/overlay.js';
+import { ensureFresh, fetchTargetNow, freshnessBlock, type TargetFetchAttempt } from '../world-model/freshness.js';
+import { closeIssuesReachedTarget } from '../issue-merge-close.js';
+import { readRepoTargetBranch, repoRowPath, repoTargetBase, resolveSoleRepo } from '../utils/repo-paths.js';
+import { prepareWorktreeDeps } from '../utils/worktree-deps.js';
+import { describeSetupFailure, runWorktreeSetup, type WorktreeSetupResult } from '../utils/worktree-setup.js';
+import { parseBudget } from '../hooks/swe-verification-gate.js';
+import {
+  envGateFailedResult,
+  envGateField,
+  fetchBaseStage,
+  runEnvGate,
+  setupEnv,
+  type BranchStageOutcome,
+  type EnvGatePass,
+  type EnvStageReport,
+} from './env-gate.js';
+import {
+  FINDING_ORDER_SQL,
+  activeFindingProbes,
+  carryOpenFindings,
+  clipOutputTail,
+  gateCommands,
+  latestVerificationRun,
+  passingRunForCommit,
+  verificationWaivedForCommit,
+} from './verification-runs.js';
+import {
+  appendVerificationDefaults,
+  defaultsForClass,
+  noCodeVerificationRefusal,
+  readVerificationDefaults,
+  verificationDefaultsMissingField,
+  verificationDefaultsResult,
+} from './verification-defaults.js';
+import {
+  checkVerificationPaths,
+  checkVerificationProse,
+  suggestVerification,
+  verificationPathResult,
+} from './verification-paths.js';
 import type { TaskProvisionInput } from '../types.js';
-import { EFFORT_LEVELS, computeEffort, effortRank, isEffort, type Effort } from './config.js';
+import { parseStoredCheckpoint } from '../checkpoint.js';
+import {
+  parseSpawnNote,
+  parseStoredReport,
+  reportMissingIds,
+  specCommitProblem,
+  specCriteriaProblem,
+  specCriterionIds,
+  SPAWN_NOTE_MAX_CHARS,
+} from '../success-criteria.js';
+import { EFFORT_LEVELS, computeEffort, effortRank, isEffort, resolveWorkflowMode, type Effort } from './config.js';
+import {
+  applyReopenInTx,
+  hasFailSinceLastPass,
+  insertEffortRaised,
+  RE_REVIEW_CHANGE,
+  reReviewAdmission,
+  reopenClosedIssueInTx,
+  restoreForReReviewInTx,
+} from './reopen.js';
+import { REWORK_FLOOR_EFFORT } from '../task-rework.js';
+import { enrollEffortAb } from '../effort-ab.js';
+import { assignReviewerEffort, reviewerSpawn } from '../reviewer-effort.js';
+import { recordEffortInputs } from '../effort-inputs.js';
+import { briefConcepts, briefLocations } from '../brief-locations.js';
+import { checkoutLag } from './world_model.js';
+import { sqlText, taskStatusUpdate } from '../task-status.js';
 
-const WORKTREE_TIMEOUT_MS = 60_000;
+const STDOUT_KEEP = 4096;
+const STDERR_KEEP = 2048;
+
+const NO_CODE_CLASSES = ['docs', 'prompts'] as const;
+
+function isNoCodeClass(value: unknown): value is (typeof NO_CODE_CLASSES)[number] {
+  return typeof value === 'string' && (NO_CODE_CLASSES as readonly string[]).includes(value);
+}
+
+interface BudgetedRun {
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+  timedOut: boolean;
+}
+
+/** `bash -c command` in cwd, async; past timeoutMs its whole process group is SIGKILLed. */
+function runBudgeted(command: string, cwd: string, timeoutMs: number): Promise<BudgetedRun> {
+  return new Promise((done) => {
+    const out: Buffer[] = [];
+    const errOut: Buffer[] = [];
+    let outBytes = 0;
+    let errBytes = 0;
+    let timedOut = false;
+    let settled = false;
+    const finish = (exitCode: number, spawnError?: string): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const stderr = Buffer.concat(errOut).toString('utf8');
+      done({
+        stdout: Buffer.concat(out).toString('utf8'),
+        stderr: spawnError !== undefined && stderr === '' ? spawnError : stderr,
+        exitCode,
+        timedOut,
+      });
+    };
+    const child = spawn('bash', ['-c', command], { cwd, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (outBytes < STDOUT_KEEP) out.push(chunk);
+      outBytes += chunk.length;
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      if (errBytes < STDERR_KEEP) errOut.push(chunk);
+      errBytes += chunk.length;
+    });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        if (child.pid !== undefined) process.kill(-child.pid, 'SIGKILL');
+      } catch {
+        // The group already exited.
+      }
+      child.stdout.destroy();
+      child.stderr.destroy();
+    }, timeoutMs);
+    child.on('error', (e) => finish(127, e.message));
+    child.on('close', (code, signal) => finish(code ?? (signal !== null ? 128 + (osConstants.signals[signal] ?? 0) : 1)));
+  });
+}
+
+/** The verification budget in seconds: TMB_VERIFICATION_TIMEOUT_S, else plugin_config.verification_timeout_s. */
+function commandBudgetS(db: TrajectoryDB): number {
+  let raw = process.env['TMB_VERIFICATION_TIMEOUT_S'] ?? '';
+  if (raw === '') {
+    const row = db.get<{ v: unknown }>(
+      `SELECT json_extract(value_json, '$') AS v FROM plugin_config WHERE key = 'verification_timeout_s'`,
+    );
+    raw = row?.v == null ? '' : String(row.v);
+  }
+  return parseBudget(raw).timeoutS;
+}
 
 type Fn = (args: Record<string, unknown>) => Promise<CallToolResult>;
 
@@ -51,33 +208,6 @@ export function filesToDirs(files: readonly string[]): string[] {
   return [...dirs];
 }
 
-// One task_effort_raised row: a rework (task_reopen) or retry (task_retry)
-// raised the effort swe runs the task at.
-function insertEffortRaised(
-  db: TrajectoryDB,
-  task: { issue_id: number; branch_id: string; task_id: number },
-  from: Effort,
-  to: Effort,
-  agent: string,
-  now: string,
-  failedTaskId?: number,
-): void {
-  insertAudit(db, {
-    issue_id: task.issue_id,
-    branch_id: task.branch_id,
-    from_node: agent,
-    event_type: 'task_effort_raised',
-    summary: `Task ${task.task_id} effort raised: ${from} → ${to}`,
-    content_json: JSON.stringify({
-      task_id: task.task_id,
-      from,
-      to,
-      ...(failedTaskId !== undefined ? { failed_task_id: failedTaskId } : {}),
-    }),
-    created_at: now,
-  });
-}
-
 // Parse the tasks.files JSON column into a string[] (empty on null/malformed).
 export function parseTaskFiles(filesJson: string | null | undefined): string[] {
   if (!filesJson) return [];
@@ -89,20 +219,14 @@ export function parseTaskFiles(filesJson: string | null | undefined): string[] {
   }
 }
 
-// The directory a files[] entry covers — the same rule as the edit-time
-// classifier (scripts/hooks/lib/scope-fence.sh): a trailing slash names the
-// directory itself, a nested path contributes its containing directory, a
-// root-level path covers itself. Any tests/ entry also covers all of tests/.
-function fileEntryDir(entry: string): string {
-  if (entry.endsWith('/')) return entry.replace(/\/+$/, '');
-  const slash = entry.lastIndexOf('/');
-  return slash >= 0 ? entry.slice(0, slash) : entry;
-}
-
+// A files[] entry covers the path itself and everything beneath it (the
+// CODEOWNERS / git-pathspec rule), never its siblings: `src/a/b.ts` covers
+// only that file, `src/a/` or `src/a` the whole directory. Any tests/ entry
+// also covers all of tests/. Same rule as src/hooks/lib/scope-fence.ts.
 export function pathInFiles(path: string, files: readonly string[]): boolean {
-  const dirs = files.map(fileEntryDir).filter((d) => d.length > 0);
-  if (dirs.some((d) => d === 'tests' || d.startsWith('tests/'))) dirs.push('tests');
-  return dirs.some((d) => path === d || path.startsWith(`${d}/`));
+  const entries = files.map((e) => e.replace(/\/+$/, '')).filter((e) => e.length > 0);
+  if (entries.some((e) => e === 'tests' || e.startsWith('tests/'))) entries.push('tests');
+  return entries.some((e) => path === e || path.startsWith(`${e}/`));
 }
 
 export function scopeSurface(path: string): string {
@@ -123,6 +247,7 @@ export function groupBySurface(paths: readonly string[]): Record<string, { count
 
 export interface ScopeCheck {
   outOfScope: string[];
+  changed: string[];
   checked: boolean;
   reason?: string;
   mergeBase?: string;
@@ -139,14 +264,19 @@ function gitOut(repoPath: string, args: string[]): string {
     .trim();
 }
 
-// Close-time files[] scope gate: the task's own changes are
-// `git diff --name-only $(git merge-base <commit> <targetRef>) <commit>`, so
-// commits the PR target gained after the task branched never count. Returns
-// the changed paths files[] does not cover. `recordedBaseRef` (the task's
-// parent branch) gives `recordedBase` = merge-base(commit, recordedBaseRef);
-// `baseMoved` is true when it differs from the merge-base with the target.
-// `checked:false` + a reason when git can't resolve the repo or commit (the
-// caller fails CLOSED).
+// Close-time files[] scope gate: the task's own changes are the diff from
+// its base to <commit>, returning the changed paths files[] does not cover.
+// `mergeBase` = merge-base(commit, targetRef), so commits the PR target
+// gained after the task branched never count. `recordedBaseRef` (the task's
+// cut base) gives `recordedBase` = merge-base(commit, recordedBaseRef). The
+// diff starts at recordedBase only when it strictly descends from mergeBase
+// (a live stacked or local-ahead base); in every other case it starts at
+// mergeBase, so a target merged into the task branch never counts (GH 3105).
+// `baseMoved` is true when recordedBase is null, or differs
+// from mergeBase without descending from it (the target merge-base is
+// strictly newer, or the two diverged); a recordedBase strictly descending
+// from mergeBase is a live stacked base, not a move. `checked:false` + a
+// reason when git can't resolve the repo or commit (the caller fails CLOSED).
 export function scopeCheckCommit(
   repoPath: string,
   targetRef: string,
@@ -155,16 +285,10 @@ export function scopeCheckCommit(
   recordedBaseRef: string | null = null,
 ): ScopeCheck {
   let mergeBase: string;
-  let diffOut: string;
   try {
     mergeBase = gitOut(repoPath, ['merge-base', commitSha, targetRef]);
-    diffOut = gitOut(repoPath, ['diff', '--name-only', mergeBase, commitSha]);
   } catch (e) {
-    return {
-      outOfScope: [],
-      checked: false,
-      reason: (e as Error).message.split('\n')[0] || 'git diff failed',
-    };
+    return scopeUnchecked(e);
   }
 
   let recordedBase: string | null = mergeBase;
@@ -176,12 +300,42 @@ export function scopeCheckCommit(
     }
   }
 
-  const outOfScope = diffOut
+  const diffBase =
+    recordedBase !== null && recordedBase !== mergeBase && isAncestor(repoPath, mergeBase, recordedBase) ? recordedBase : mergeBase;
+  let diffOut: string;
+  try {
+    diffOut = gitOut(repoPath, ['diff', '--name-only', diffBase, commitSha]);
+  } catch (e) {
+    return scopeUnchecked(e);
+  }
+
+  const changed = diffOut
     .split('\n')
     .map((l) => l.trim())
-    .filter((l) => l.length > 0 && !pathInFiles(l, files));
+    .filter((l) => l.length > 0);
+  const outOfScope = changed.filter((l) => !pathInFiles(l, files));
 
-  return { outOfScope, checked: true, mergeBase, recordedBase, baseMoved: recordedBase !== mergeBase };
+  const baseMoved = recordedBase === null || (recordedBase !== mergeBase && !isAncestor(repoPath, mergeBase, recordedBase));
+  return { outOfScope, changed, checked: true, mergeBase, recordedBase, baseMoved };
+}
+
+function scopeUnchecked(e: unknown): ScopeCheck {
+  return {
+    outOfScope: [],
+    changed: [],
+    checked: false,
+    reason: (e as Error).message.split('\n')[0] || 'git diff failed',
+  };
+}
+
+// The guard briefLocations opens with: an indexed repo gets non-null locations and concepts.
+function repoIndexed(db: TrajectoryDB, repo: string): boolean {
+  if (!repo) return false;
+  const row = db.get<{ n: number }>(
+    `SELECT EXISTS (SELECT 1 FROM wm_files WHERE repo = ?) OR EXISTS (SELECT 1 FROM wm_symbols WHERE repo = ?) AS n`,
+    [repo, repo],
+  );
+  return Number(row?.n ?? 0) !== 0;
 }
 
 // Resolve a task's repo to its on-disk path (repos.path; relative → resolved
@@ -193,20 +347,6 @@ export function resolveRepoPath(db: TrajectoryDB, repoValue: string | null): str
   const reposRow = db.get<{ path: string }>(`SELECT path FROM repos WHERE name = ?`, [name]);
   if (!reposRow) return name;
   return repoRowPath(db, reposRow.path);
-}
-
-// Read a repo's target_branch (pr_target) from the repos table — the sole
-// source of truth (#980). Falls back to the sole registered repo when repoValue
-// is empty. Returns null when no row or a NULL/empty column.
-function readRepoTargetBranch(db: TrajectoryDB, repoValue: string | null): string | null {
-  const name = repoValue && repoValue.length > 0 ? repoValue : resolveSoleRepo(db)?.name ?? null;
-  if (!name) return null;
-  const row = db.get<{ target_branch: string | null }>(
-    `SELECT target_branch FROM repos WHERE name = ?`,
-    [name],
-  );
-  const v = row?.target_branch;
-  return typeof v === 'string' && v.length > 0 ? v : null;
 }
 
 function ok(data: unknown): CallToolResult {
@@ -306,6 +446,26 @@ type IssueLeftOpen =
   | { reason: 'issue_has_open_tasks'; tasks: Array<{ task_id: number; status: string }> }
   | { reason: 'tasks_without_review'; tasks: Array<{ task_id: number; commit_sha: string | null }>; review_pending: true };
 
+// task_brief sections (GH 1743): a swe gets 'core' by default and loads the
+// rest on demand; every other caller gets 'all'.
+export const BRIEF_SECTIONS = ['core', 'verification', 'scope', 'history', 'all'] as const;
+export type BriefSection = (typeof BRIEF_SECTIONS)[number];
+const isBriefSection = (v: unknown): v is BriefSection => (BRIEF_SECTIONS as readonly unknown[]).includes(v);
+export const BRIEF_RESPONSE_FORMATS = ['concise', 'detailed'] as const;
+export type BriefResponseFormat = (typeof BRIEF_RESPONSE_FORMATS)[number];
+const isBriefResponseFormat = (v: unknown): v is BriefResponseFormat =>
+  (BRIEF_RESPONSE_FORMATS as readonly unknown[]).includes(v);
+const BRIEF_RESPONSE_FORMAT_HINT =
+  "Trimmed output: call task_brief again with response_format: 'detailed' for world-model summaries, full discussion rows and full check output tails.";
+/** How much of each stored verification_run_commands.output_tail a concise brief carries. */
+const BRIEF_OUTPUT_TAIL_CHARS = 1000;
+const BRIEF_SECTION_HINTS = {
+  core: 'locations {files, symbols, truncated}: the files and symbols spec_body names in backticks, with line ranges, file purpose and up to 3 callers/callees from the world model (caller_count is the full caller total, callers_truncated flags a cut list): read by range from it; concepts {items, truncated}: the L2 flows, subsystems and invariants whose steps anchor to files[] or locations, verified first, suspect/broken flagged: read before re-deriving a flow from code',
+  verification: 'verification[] the close gate runs and verification_run, its latest recorded run with each command\'s output_tail: load before closing or after a gate failure',
+  scope: "scope {files, extras, extras_accepted, base_moved} and scope_world_model, the world model of files[]' dirs: load to orient in unfamiliar directories",
+  history: 'task_discussions, the decisions and notes behind the spec: load when the spec leaves a choice open',
+};
+
 // The close-time scope record bro_atomic_close writes into its
 // bro_verification_pass row: the paths outside files[] bro accepted and
 // whether the task's recorded base moved off the merge-base with the target.
@@ -317,24 +477,35 @@ export interface CloseScope {
 }
 
 // Shared close path for bro_atomic_close + task_recover: in the caller's
-// transaction, advance a task to closed (writing bro_verification_pass +
-// closing the task's open agent_runs rows) and optionally close the parent issue
-// under the issue_close rules. `bypassClosedBy` names a closer that is not
+// transaction, advance a task to closed (writing bro_verification_pass,
+// stamping tasks.workflow_mode with the task's resolveWorkflowMode and closing the task's
+// open agent_runs rows) and optionally report whether the parent issue is
+// ready to close at merge under the issue_close rules. `bypassClosedBy` names a closer that is not
 // bro_atomic_close: once this close's bro_verification_pass row is written,
 // a task with no passing review for the commit gets one review_gate_bypassed
-// row. Returns whether the issue was closed (so the caller can mirror the
-// close to the remote after the transaction commits) and, when it was left
-// open, why.
+// row. Under the task's mode 'agile' any closer instead queues an unreviewed
+// task for the grouped review with one review_queued row: a bypass row would
+// take it out of the review queue. Under 'exempt' no review is owed, so
+// neither row is written. Returns issue_closed (always false: the
+// issue closes at merge), issue_close_deferred 'merge' when nothing holds the
+// issue, else issue_left_open with why, and whether the task was queued.
 function closeTaskInTx(
   db: TrajectoryDB,
-  task: { id: number; issue_id: number; branch_id: string; status: string; commit_sha: string | null },
+  task: { id: number; issue_id: number; branch_id: string; status: string; commit_sha: string | null; repo: string | null },
   commitSha: string,
   verificationSummary: string,
   now: string,
   closeIssueIfLast: boolean,
   bypassClosedBy: string | null = null,
   scope: CloseScope | null = null,
-): { issue_closed: boolean; issue_left_open: IssueLeftOpen | null; review_gate_bypassed: boolean } {
+): {
+  issue_closed: false;
+  issue_left_open: IssueLeftOpen | null;
+  issue_close_deferred: 'merge' | null;
+  review_gate_bypassed: boolean;
+  review_queued: boolean;
+} {
+  const workflowMode = resolveWorkflowMode(db, task.repo);
   // 1. bro_verification_pass audit row — the review anchor of this commit;
   // bro_atomic_close adds the close-time scope record task_brief reads.
   insertAudit(db, {
@@ -347,9 +518,13 @@ function closeTaskInTx(
     created_at: now,
   });
 
-  // 2. review bypass for a non-atomic closer, judged against that anchor.
+  // 2. the agile queue entry for any closer, else the review bypass for a
+  // non-atomic closer, judged against that anchor.
   let reviewGateBypassed = false;
-  if (bypassClosedBy !== null) {
+  let reviewQueued = false;
+  if (workflowMode === 'agile') {
+    reviewQueued = recordReviewQueuedIfUnreviewed(db, { ...task, commit_sha: commitSha }, now);
+  } else if (workflowMode === 'truest' && bypassClosedBy !== null) {
     reviewGateBypassed = recordReviewBypassIfUnreviewed(
       db,
       { ...task, commit_sha: commitSha },
@@ -359,21 +534,28 @@ function closeTaskInTx(
     );
   }
 
-  // 3. flip task to closed.
-  db.run(
-    `UPDATE tasks
-        SET status='closed', commit_sha=?, completed_at=COALESCE(completed_at, ?), updated_at=?
-      WHERE id=?`,
-    [commitSha, now, now, task.id],
-  );
+  // 3. flip task to closed, stamping the workflow mode it closed under.
+  const closeWrite = taskStatusUpdate({
+    status: 'closed',
+    set: {
+      commit_sha: commitSha,
+      completed_at: sqlText('COALESCE(completed_at, ?)', now),
+      updated_at: now,
+      workflow_mode: workflowMode,
+    },
+    where: sqlText('id = ?', task.id),
+  });
+  db.run(closeWrite.sql, closeWrite.params);
 
   // 4. close every open agent_runs row of the task (bro and swe).
   closeOpenRunsForTask(db, task.id, now, 'completed');
 
-  // 5. optional issue close — the issue_close rules: never over a live task,
-  // never over a closed task without a review.
-  let issueClosed = false;
+  // 5. optional issue readiness under the issue_close rules (never over a live
+  // task, never over a closed task without a review). The issue itself stays
+  // open: it closes once its task commits reach the target branch (GH 3234),
+  // so an integrate that fails after this close still finds it open.
   let leftOpen: IssueLeftOpen | null = null;
+  let closeDeferred: 'merge' | null = null;
   if (closeIssueIfLast) {
     const live = liveTasksOfIssue(db, task.issue_id);
     const unreviewed = live.length === 0 ? closedTasksWithoutReview(db, task.issue_id) : [];
@@ -386,15 +568,168 @@ function closeTaskInTx(
         review_pending: true,
       };
     } else {
-      db.run(
-        `UPDATE issues SET status='closed', closed_at=COALESCE(closed_at,?), updated_at=? WHERE id=? AND status != 'closed'`,
-        [now, now, task.issue_id],
-      );
-      issueClosed = true;
+      closeDeferred = 'merge';
     }
   }
 
-  return { issue_closed: issueClosed, issue_left_open: leftOpen, review_gate_bypassed: reviewGateBypassed };
+  return {
+    issue_closed: false,
+    issue_left_open: leftOpen,
+    issue_close_deferred: closeDeferred,
+    review_gate_bypassed: reviewGateBypassed,
+    review_queued: reviewQueued,
+  };
+}
+
+interface ScopedTask {
+  repo: string | null;
+  parent_branch_id: string | null;
+  files: string | null;
+}
+
+// The task's own changes (merge-base with origin/<pr_target> .. commit)
+// against its typed files[], with the repo path it resolved. An agile task
+// stacked on a feature branch lands there, not on the PR target, so its
+// parent branch is tried first. Unchecked, with a reason, when the repo or
+// the PR target does not resolve.
+function taskScopeCheck(db: TrajectoryDB, task: ScopedTask, commitSha: string): { scope: ScopeCheck; repoPath: string | null } {
+  const repoPath = resolveRepoPath(db, task.repo);
+  const repoTarget = readRepoTargetBranch(db, task.repo);
+  const parentFirst = resolveWorkflowMode(db, task.repo) === 'agile' && !!task.parent_branch_id && task.parent_branch_id !== repoTarget;
+  const ordered = parentFirst ? [task.parent_branch_id, repoTarget] : [repoTarget, task.parent_branch_id];
+  const targetCandidates = [...ordered, repoPath ? resolveRepoDefaultBranch(repoPath) : null].filter(
+    (b): b is string => typeof b === 'string' && b.length > 0,
+  );
+  let targetRef: string | null = null;
+  if (repoPath) {
+    for (const candidate of targetCandidates) {
+      targetRef = resolveBaseRef(repoPath, candidate);
+      if (targetRef) break;
+    }
+  }
+  const recordedBaseRef = repoPath && task.parent_branch_id ? (resolveCutBase(repoPath, task.parent_branch_id)?.ref ?? task.parent_branch_id) : null;
+  const scope: ScopeCheck =
+    repoPath && targetRef
+      ? scopeCheckCommit(repoPath, targetRef, commitSha, parseTaskFiles(task.files), recordedBaseRef)
+      : {
+          outOfScope: [],
+          changed: [],
+          checked: false,
+          reason: repoPath
+            ? `no PR target resolves (tried ${targetCandidates.map((b) => `'origin/${b}'`).join(', ')} and their local branches)`
+            : `cannot resolve a path for repo '${task.repo ?? ''}'`,
+        };
+  return { scope, repoPath };
+}
+
+// The scope report review_handoff records for code-reviewer: each changed
+// path outside files[] with the reason swe's completion report gave for it
+// (null when it gave none). Nothing here is accepted; bro_atomic_close's
+// scope gate still judges the extras.
+export interface HandoffScope {
+  extras: Array<{ path: string; reason: string | null }>;
+  checked: boolean;
+  base_moved: boolean;
+  recorded_base: string | null;
+  merge_base: string | null;
+}
+
+function handoffScope(scope: ScopeCheck, completionReport: string | null): HandoffScope {
+  const reasons = new Map((parseStoredReport(completionReport)?.extras ?? []).map((e) => [e.path, e.reason]));
+  return {
+    extras: scope.outOfScope.map((path) => ({ path, reason: reasons.get(path) ?? null })),
+    checked: scope.checked,
+    base_moved: scope.baseMoved === true,
+    recorded_base: scope.recordedBase ?? null,
+    merge_base: scope.mergeBase ?? null,
+  };
+}
+
+// The completion-report and verification gates a commit clears before it is
+// handed to code-reviewer: an error message naming the fix, else null.
+function handoffGateError(
+  db: TrajectoryDB,
+  task: { id: number; verification: string | null; spec_body: string | null; completion_report: string | null },
+  commitSha: string,
+): string | null {
+  const unreported = reportMissingIds(task.completion_report, specCriterionIds(task.spec_body));
+  if (unreported.length > 0) {
+    return (
+      `completion_report_missing: task ${task.id}'s spec carries Success Criteria ids the stored completion report ` +
+      `${task.completion_report ? 'does not cover' : 'is missing for'}: ${unreported.join(', ')}. Resume the swe on ` +
+      `task_id=${task.id} to call task_update_status(status='completed', commit_sha='${commitSha}', report={criteria: ` +
+      `[{id, status}, ...]}) with one entry per id, then retry review_handoff.`
+    );
+  }
+
+  // A task with verification[] (or a non-wontfix review finding, GH 1737)
+  // hands off only on a passing recorded run of its current verification[]
+  // plus finding probes for this commit, or a verification_gate_waived row
+  // for it (GH 1672). The SubagentStop auto-complete and a later
+  // task_update_spec both reach here without the swe gate having run that
+  // verification[] on this commit.
+  const verificationCommands = gateCommands(parseTaskFiles(task.verification), activeFindingProbes(db, task.id));
+  if (
+    verificationCommands.length > 0 &&
+    passingRunForCommit(db, task.id, commitSha, verificationCommands) === null &&
+    !verificationWaivedForCommit(db, task.id, commitSha)
+  ) {
+    return (
+      `verification_run_missing: task ${task.id} has ${verificationCommands.length} gate command(s) (verification[] lines plus review finding probes) and no ` +
+      `passing verification run of its current verification[] and findings recorded for commit ${commitSha} (a run made before ` +
+      `verification[] was amended or a finding was recorded does not count), and no verification_gate_waived row for that commit. Get a run: ` +
+      `resume the swe on task_id=${task.id} to call task_update_status(status='completed', commit_sha='${commitSha}') — ` +
+      `swe-verification-gate runs verification[] in the task worktree and records the run — then retry review_handoff. ` +
+      `Or waive: that call with waive_verification_gate_reason (at least 10 characters) records verification_gate_waived for the commit.`
+    );
+  }
+  return null;
+}
+
+// cli.js integrate moves commit_sha onto a rebased SHA without re-recording
+// scope, so a commit with no scope row inherits it from the commit integrate
+// rebased, hop by hop, bounded like review-sql's legacy anchor chain.
+const INTEGRATE_CHAIN_HOPS = 10;
+
+function scopeRowFor<T>(db: TrajectoryDB, eventType: string, taskId: number, commitSha: string): Partial<T> | null {
+  const row = db.get<{ content_json: string }>(
+    `SELECT content_json FROM audit
+      WHERE event_type = ? AND json_valid(content_json)
+        AND json_extract(content_json, '$.task_id') = ? AND json_extract(content_json, '$.commit_sha') = ?
+      ORDER BY created_at DESC, id DESC LIMIT 1`,
+    [eventType, taskId, commitSha],
+  );
+  return row ? ((JSON.parse(row.content_json) as { scope?: Partial<T> }).scope ?? null) : null;
+}
+
+// A carried row names the reviewed commit reviewed_sha; an uncarried one
+// (exit 5, GH 3163) names it rebased_from.
+function integratedFrom(db: TrajectoryDB, taskId: number, commitSha: string): string | null {
+  const row = db.get<{ reviewed_sha: string }>(
+    `SELECT reviewed_sha FROM (SELECT created_at, id,
+          COALESCE(json_extract(content_json, '$.reviewed_sha'), json_extract(content_json, '$.rebased_from')) AS reviewed_sha
+        FROM audit
+        WHERE event_type = 'task_integrated' AND from_node = 'hook:integrate' AND json_valid(content_json)
+          AND json_extract(content_json, '$.task_id') = ? AND json_extract(content_json, '$.commit_sha') = ?)
+      WHERE typeof(reviewed_sha) = 'text'
+      ORDER BY created_at DESC, id DESC LIMIT 1`,
+    [taskId, commitSha],
+  );
+  return row?.reviewed_sha ?? null;
+}
+
+// The scope record of the newest `eventType` audit row naming this task and
+// its commit, else the nearest commit cli.js integrate rebased onto it.
+function scopeRecordFor<T>(db: TrajectoryDB, eventType: string, taskId: number, commitSha: string | null): Partial<T> | null {
+  const visited = new Set<string>();
+  let sha = commitSha;
+  for (let hops = 0; sha && !visited.has(sha) && hops <= INTEGRATE_CHAIN_HOPS; hops++) {
+    const scope = scopeRowFor<T>(db, eventType, taskId, sha);
+    if (scope) return scope;
+    visited.add(sha);
+    sha = integratedFrom(db, taskId, sha);
+  }
+  return null;
 }
 
 function outsideProjectResult(refusal: NonNullable<ReturnType<typeof outsideProject>>): CallToolResult {
@@ -405,6 +740,15 @@ function outsideProjectResult(refusal: NonNullable<ReturnType<typeof outsideProj
 // the branch_id after its type prefix (task_provision's layout).
 export function taskWorktreePath(repoPath: string, branchId: string): string {
   return `${repoPath}/.claude/worktrees/${branchId.replace(/^[^/]+\//, '')}`;
+}
+
+// The worktree a task's swe works in: its recorded tasks.worktree_path (an
+// adopted session worktree, GH 2032), else the task_provision slug path.
+export function taskWorktreeDir(
+  repoPath: string,
+  task: { branch_id: string; worktree_path?: string | null },
+): string {
+  return task.worktree_path ? task.worktree_path : taskWorktreePath(repoPath, task.branch_id);
 }
 
 function git(repoPath: string, args: string[], timeout = SUBPROCESS_TIMEOUT_MS): string {
@@ -460,26 +804,562 @@ function worktreeOfBranch(repoPath: string, branchId: string): string | null {
   return null;
 }
 
-// Adds the task's worktree unless git already tracks one at that path (matched
-// by realpath: `git worktree list --porcelain` emits canonicalized paths, e.g.
-// /private/var/… for a /var/… symlink). Throws when `git worktree add` fails.
-function ensureTaskWorktree(repoPath: string, branchId: string): { worktreePath: string; reused: boolean } {
-  const worktreePath = taskWorktreePath(repoPath, branchId);
-  let reused = false;
-  if (existsSync(worktreePath)) {
-    const canonicalWt = realpathSync(worktreePath);
-    try {
-      reused = git(repoPath, ['worktree', 'list', '--porcelain'])
-        .split('\n')
-        .some((l) => l.startsWith('worktree ') && l.slice('worktree '.length) === canonicalWt);
-    } catch {
-      reused = false;
+// The tool-result field for a setup, absent when the repo has no setup file.
+function setupField(setup: WorktreeSetupResult | undefined): { worktree_setup?: WorktreeSetupResult } {
+  return setup && (setup.ran || setup.error !== undefined) ? { worktree_setup: setup } : {};
+}
+
+const PR_REVIEW_DIR_RE = /^pr-review-[0-9a-f]{7,40}-[A-Za-z0-9]{6}$/;
+
+// <repo>/.claude/worktrees, checked both lexically and through realpath so a
+// symlinked parent cannot redirect a checkout or a delete outside the repo.
+function worktreesDirContained(repoPath: string, dir: string): boolean {
+  if (resolve(dir) !== resolve(repoPath, '.claude', 'worktrees')) return false;
+  try {
+    return realpathSync(dir) === join(realpathSync(repoPath), '.claude', 'worktrees');
+  } catch {
+    return false;
+  }
+}
+
+// Checked before mkdir: each existing component of <repo>/.claude/worktrees
+// must be a directory whose realpath is its own in-repo path, so mkdir cannot
+// follow a symlink out of the repo. A missing component is fine (mkdir creates
+// it in the repo); a dangling symlink, a non-directory or any redirect refuses.
+function worktreesAncestorsContained(repoPath: string): boolean {
+  try {
+    const realRepo = realpathSync(repoPath);
+    for (const rel of [['.claude'], ['.claude', 'worktrees']]) {
+      const lexical = join(repoPath, ...rel);
+      try {
+        lstatSync(lexical);
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code === 'ENOENT') return true;
+        throw e;
+      }
+      if (realpathSync(lexical) !== join(realRepo, ...rel) || !statSync(lexical).isDirectory()) return false;
     }
+    return true;
+  } catch {
+    return false;
   }
-  if (!reused) {
-    git(repoPath, ['worktree', 'add', worktreePath, branchId], WORKTREE_TIMEOUT_MS);
+}
+
+// True only for a per-call pr-review-<sha>-<suffix> entry directly inside
+// <repo>/.claude/worktrees.
+export function prReviewDirRemovable(repoPath: string, wtPath: string): boolean {
+  return PR_REVIEW_DIR_RE.test(basename(wtPath)) && worktreesDirContained(repoPath, dirname(resolve(wtPath)));
+}
+
+function clearPrReviewWorktree(repoPath: string, wtPath: string): void {
+  const quiet = { stdio: 'ignore' as const, timeout: WORKTREE_TIMEOUT_MS };
+  try {
+    execFileSync('git', ['-C', repoPath, 'worktree', 'remove', '--force', wtPath], quiet);
+  } catch {
+    // Best-effort: the path may not be a registered worktree.
   }
-  return { worktreePath, reused };
+  try {
+    execFileSync('git', ['-C', repoPath, 'worktree', 'prune'], quiet);
+  } catch {
+    // Best-effort.
+  }
+  if (!existsSync(wtPath) || !prReviewDirRemovable(repoPath, wtPath)) return;
+  try {
+    rmSync(wtPath, { recursive: true, force: true });
+    execFileSync('git', ['-C', repoPath, 'worktree', 'prune'], quiet);
+  } catch {
+    // Best-effort.
+  }
+}
+
+// Session-worktree adoption (GH 2032): task_provision, task_reopen and
+// task_retry take adopt_worktree, and the worktree-adopt-guard hook admits it
+// only from that linked worktree's session.
+export const ADOPT_WORKTREE_ENABLED = true;
+
+const ADOPT_HOLDING_STATUSES = ['pending', 'running', 'needs_validation'] as const;
+
+export type AdoptTaskWorktreeError =
+  | 'adopt_worktree_unavailable'
+  | 'adopt_worktree_task_not_found'
+  | 'adopt_worktree_repo_mismatch'
+  | 'adopt_worktree_main_checkout'
+  | 'adopt_worktree_dirty'
+  | 'worktree_in_use';
+
+export type AdoptTaskWorktreeResult =
+  | {
+      ok: true;
+      task_id: number;
+      branch_id: string;
+      worktree_path: string;
+      git_setup: 'switched' | 'error';
+      diagnostic?: string;
+    }
+  | { ok: false; error: AdoptTaskWorktreeError; message: string; task_id?: number };
+
+function absoluteGitPath(dir: string, flag: '--git-dir' | '--git-common-dir'): string | null {
+  try {
+    return realpathSync(git(dir, ['rev-parse', '--path-format=absolute', flag]));
+  } catch {
+    return null;
+  }
+}
+
+function isRegisteredWorktree(repoPath: string, worktreePath: string): boolean {
+  try {
+    return git(repoPath, ['worktree', 'list', '--porcelain'])
+      .split('\n')
+      .some((l) => l.startsWith('worktree ') && l.slice('worktree '.length) === worktreePath);
+  } catch {
+    return false;
+  }
+}
+
+function canonicalPath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+// The live task whose effective worktree (taskWorktreeDir: its recorded path,
+// else its slug path) is `realWorktree`, compared by realpath.
+function worktreeHolder(
+  db: TrajectoryDB,
+  taskId: number,
+  repoPath: string,
+  realWorktree: string,
+): { id: number; status: string } | null {
+  const live = db.all<{ id: number; status: string; branch_id: string; worktree_path: string | null; repo: string | null }>(
+    'SELECT id, status, branch_id, worktree_path, repo FROM tasks WHERE id <> ? AND status IN (SELECT value FROM json_each(?)) ORDER BY id',
+    [taskId, JSON.stringify(ADOPT_HOLDING_STATUSES)],
+  );
+  for (const t of live) {
+    const ownRepo = resolveRepoPath(db, t.repo);
+    const dir = taskWorktreeDir(ownRepo?.startsWith('/') ? ownRepo : repoPath, t);
+    if (canonicalPath(dir) === realWorktree) return { id: t.id, status: t.status };
+  }
+  return null;
+}
+
+// Records the linked worktree at `worktreePath` as the task's worktree, then
+// checks the task branch out in it. Each refused check writes nothing; a
+// failed `git switch` keeps the record and reports git_setup 'error' with the
+// diagnostic, as task_provision does for a failed worktree add.
+export function adoptTaskWorktree(
+  db: TrajectoryDB,
+  input: { taskId: number; repoPath: string; worktreePath: string },
+  options: { enabled?: boolean } = {},
+): AdoptTaskWorktreeResult {
+  if (!(options.enabled ?? ADOPT_WORKTREE_ENABLED)) {
+    return {
+      ok: false,
+      error: 'adopt_worktree_unavailable',
+      message:
+        'Adopting a session worktree is turned off (GH 2032, ADOPT_WORKTREE_ENABLED). ' +
+        'Provision the task with task_provision, which creates <repo>/.claude/worktrees/<slug>.',
+    };
+  }
+  const { taskId, repoPath, worktreePath } = input;
+  const task = db.get<{ id: number; branch_id: string }>('SELECT id, branch_id FROM tasks WHERE id = ?', [taskId]);
+  if (!task) {
+    return {
+      ok: false,
+      error: 'adopt_worktree_task_not_found',
+      message: `No task with id=${taskId}; provision the task first.`,
+    };
+  }
+  const check = adoptWorktreeCheck(db, { taskId: task.id, repoPath, worktreePath });
+  if (!check.ok) return check;
+  const { realWorktree } = check;
+  const refused = db.transaction(() => recordAdoptedWorktree(db, task.id, repoPath, realWorktree));
+  if (refused) return refused;
+
+  const diagnostic = switchAdoptedWorktree(realWorktree, task.branch_id);
+  return {
+    ok: true,
+    task_id: task.id,
+    branch_id: task.branch_id,
+    worktree_path: realWorktree,
+    git_setup: diagnostic === undefined ? 'switched' : 'error',
+    ...(diagnostic !== undefined ? { diagnostic } : {}),
+  };
+}
+
+type AdoptRefusal = Extract<AdoptTaskWorktreeResult, { ok: false }>;
+
+// The four adoption checks, read-only: `worktreePath` is the top of a linked
+// worktree of the repo at `repoPath` (not its main checkout), its tracked
+// files are clean, and no live task other than `taskId` holds it. Returns the
+// worktree's realpath, or the refusal.
+export function adoptWorktreeCheck(
+  db: TrajectoryDB,
+  input: { taskId: number | null; repoPath: string; worktreePath: string },
+): { ok: true; realWorktree: string } | AdoptRefusal {
+  const { taskId, repoPath, worktreePath } = input;
+  let realWorktree: string | null;
+  try {
+    realWorktree = realpathSync(worktreePath);
+  } catch {
+    realWorktree = null;
+  }
+  const repoCommonDir = repoPath ? absoluteGitPath(repoPath, '--git-common-dir') : null;
+  const wtCommonDir = realWorktree ? absoluteGitPath(realWorktree, '--git-common-dir') : null;
+  if (!realWorktree || !repoCommonDir || wtCommonDir !== repoCommonDir) {
+    return {
+      ok: false,
+      error: 'adopt_worktree_repo_mismatch',
+      message:
+        `'${worktreePath}' is not a worktree of the repo at '${repoPath}' (a different --git-common-dir, or not a git ` +
+        `worktree at all). Run the session from a linked worktree of that repo, or provision the task with task_provision.`,
+    };
+  }
+  if (absoluteGitPath(realWorktree, '--git-dir') === repoCommonDir) {
+    return {
+      ok: false,
+      error: 'adopt_worktree_main_checkout',
+      message:
+        `'${realWorktree}' is the repo's main checkout, not a linked worktree. A main-checkout session provisions the ` +
+        `task with task_provision, which creates <repo>/.claude/worktrees/<slug>.`,
+    };
+  }
+  if (!isRegisteredWorktree(repoPath, realWorktree)) {
+    return {
+      ok: false,
+      error: 'adopt_worktree_repo_mismatch',
+      message:
+        `'${realWorktree}' is not the top of a registered linked worktree of '${repoPath}' (git worktree list). ` +
+        `Pass the worktree's root directory.`,
+    };
+  }
+  let dirty: string;
+  try {
+    dirty = git(realWorktree, ['status', '--porcelain', '--untracked-files=no']);
+  } catch (e) {
+    dirty = (e as Error).message;
+  }
+  if (dirty !== '') {
+    return {
+      ok: false,
+      error: 'adopt_worktree_dirty',
+      message: `'${realWorktree}' has uncommitted changes to tracked files; commit or stash them, then adopt it again.`,
+    };
+  }
+
+  const holder = worktreeHolder(db, taskId ?? -1, repoPath, realWorktree);
+  if (holder) return worktreeInUse(realWorktree, holder);
+  return { ok: true, realWorktree };
+}
+
+function worktreeInUse(realWorktree: string, holder: { id: number; status: string }): AdoptRefusal {
+  return {
+    ok: false,
+    error: 'worktree_in_use',
+    task_id: holder.id,
+    message:
+      `'${realWorktree}' is already task ${holder.id}'s worktree (status '${holder.status}'). Finish or close task ` +
+      `${holder.id} first, or run this task from another worktree.`,
+  };
+}
+
+// Records `realWorktree` as task `taskId`'s worktree unless another live task
+// holds it; runs inside the transaction that writes the task.
+function recordAdoptedWorktree(db: TrajectoryDB, taskId: number, repoPath: string, realWorktree: string): AdoptRefusal | null {
+  const holder = worktreeHolder(db, taskId, repoPath, realWorktree);
+  if (holder) return worktreeInUse(realWorktree, holder);
+  db.run('UPDATE tasks SET worktree_path = ?, worktree_adopted = 1, updated_at = ? WHERE id = ?', [
+    realWorktree,
+    nowISO(),
+    taskId,
+  ]);
+  return null;
+}
+
+// Checks `branchId` out in the adopted worktree; the git error text on failure.
+function switchAdoptedWorktree(realWorktree: string, branchId: string): string | undefined {
+  try {
+    git(realWorktree, ['switch', branchId], WORKTREE_TIMEOUT_MS);
+    return undefined;
+  } catch (e) {
+    return (e as Error).message;
+  }
+}
+
+// Thrown inside a task-writing transaction to roll it back on a late refusal.
+class AdoptRefusedError extends Error {
+  constructor(readonly refusal: AdoptRefusal) {
+    super(refusal.message);
+  }
+}
+
+// db.transaction(fn), or the refusal an AdoptRefusedError rolled it back with.
+function adoptingTransaction<T>(db: TrajectoryDB, fn: () => T): T | AdoptRefusal {
+  try {
+    return db.transaction(fn);
+  } catch (e) {
+    if (e instanceof AdoptRefusedError) return e.refusal;
+    throw e;
+  }
+}
+
+function isAdoptRefusal(value: unknown): value is AdoptRefusal {
+  return typeof value === 'object' && value !== null && (value as { ok?: unknown }).ok === false;
+}
+
+function adoptRefusalResult(refusal: AdoptRefusal): CallToolResult {
+  const { error, message, task_id } = refusal;
+  return {
+    isError: true,
+    content: [{ type: 'text', text: JSON.stringify({ error, message, ...(task_id !== undefined ? { task_id } : {}) }) }],
+  };
+}
+
+// The adopt_worktree argument: undefined when omitted, else an absolute path.
+function parseAdoptWorktree(value: unknown, tool: string): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'string' || !value.startsWith('/')) {
+    throw new Error(`${tool}: adopt_worktree must be an absolute path to the session's linked worktree.`);
+  }
+  return value;
+}
+
+const ADOPT_WORKTREE_SCHEMA = {
+  type: 'string',
+  description:
+    "Absolute path of the session's linked git worktree, its top level, to adopt as the task's worktree: the task " +
+    'branch is checked out there and recorded as the task worktree instead of <repo>/.claude/worktrees/<slug>. ' +
+    'Refused, writing nothing, for another repo, the main checkout, tracked changes, or a worktree another live task holds.',
+} as const;
+
+type TaskBranchOutcome =
+  | { kind: 'ready'; created: boolean; cutBase: CutBase | null }
+  | { kind: 'base_unresolved' }
+  | { kind: 'diverged'; ref: string; baseRef: string }
+  | { kind: 'git_failed'; what: string; error: unknown };
+
+function baseIsBranch(base: string, branchId: string): boolean {
+  return [branchId, `origin/${branchId}`, `refs/heads/${branchId}`, `refs/remotes/origin/${branchId}`].includes(base);
+}
+
+// The task branch policy task_provision, task_retry and task_reopen share: a
+// missing ref is cut from resolveCutBase(base) (created); an existing local or
+// origin ref at or behind the base tip is fast-forwarded to it (reused); a
+// diverged ref is refused unless reuseExisting keeps it as-is (reused).
+function ensureTaskBranch(repoPath: string, branchId: string, base: string, reuseExisting = false): TaskBranchOutcome {
+  const localRef = `refs/heads/${branchId}`;
+  const originRef = `refs/remotes/origin/${branchId}`;
+  const localSha = refSha(repoPath, localRef);
+  const originSha = refSha(repoPath, originRef);
+  const branchExists = localSha !== null || originSha !== null;
+
+  const cutBase = resolveCutBase(repoPath, base);
+  const baseRef = cutBase?.ref ?? null;
+  if (!baseRef && !(branchExists && reuseExisting)) return { kind: 'base_unresolved' };
+
+  if (!branchExists) {
+    try {
+      git(repoPath, ['branch', branchId, baseRef!]);
+    } catch (error) {
+      return { kind: 'git_failed', what: `failed to create branch '${branchId}' from '${baseRef}'`, error };
+    }
+    return { kind: 'ready', created: true, cutBase };
+  }
+
+  const diverged = baseRef
+    ? [localSha ? localRef : null, originSha ? originRef : null]
+        .filter((r): r is string => r !== null)
+        .find((r) => !isAncestor(repoPath, r, baseRef))
+    : undefined;
+  if (diverged && !reuseExisting) return { kind: 'diverged', ref: diverged, baseRef: baseRef! };
+  try {
+    if (diverged || !baseRef) {
+      if (!localSha) git(repoPath, ['branch', branchId, originRef]);
+    } else if (!localSha) {
+      git(repoPath, ['branch', branchId, baseRef]);
+    } else if (localSha !== refSha(repoPath, baseRef)) {
+      const checkedOutAt = worktreeOfBranch(repoPath, branchId);
+      if (checkedOutAt) git(checkedOutAt, ['merge', '--ff-only', '--quiet', baseRef]);
+      else git(repoPath, ['branch', '-f', branchId, baseRef]);
+    }
+  } catch (error) {
+    return { kind: 'git_failed', what: `failed to fast-forward existing branch '${branchId}' to '${baseRef ?? base}'`, error };
+  }
+  return { kind: 'ready', created: false, cutBase };
+}
+
+// The base a retry or rework branch is cut from: the task's parent branch when
+// it resolves, else the repo's target branch, else its default branch.
+function reworkBase(db: TrajectoryDB, repoPath: string, repoValue: string | null, parentBranch: string | null): string {
+  if (parentBranch && resolveCutBase(repoPath, parentBranch)) return parentBranch;
+  return readRepoTargetBranch(db, repoValue) ?? resolveRepoDefaultBranch(repoPath);
+}
+
+// The ref a reworked task's verification defaults are read at: the cut ref of
+// its rework base, the same ref task_retry reads them at.
+function reworkDefaultsRef(db: TrajectoryDB, repoPath: string | null, task: { repo: string | null; parent_branch_id: string | null }): string | null {
+  if (!repoPath) return null;
+  return resolveCutBase(repoPath, normalizeBase(repoPath, reworkBase(db, repoPath, task.repo, task.parent_branch_id)))?.ref ?? null;
+}
+
+function existingBranchRef(repoPath: string, branchId: string): string | null {
+  for (const ref of [`refs/heads/${branchId}`, `refs/remotes/origin/${branchId}`]) {
+    if (refSha(repoPath, ref)) return ref;
+  }
+  return null;
+}
+
+// The ref a reopened or amended task's verification[] test paths are checked
+// at: the task branch tip, else the base a missing branch is recut from.
+function taskTipRef(
+  db: TrajectoryDB,
+  repoPath: string,
+  task: { branch_id: string; repo: string | null; parent_branch_id: string | null },
+): string | null {
+  return (
+    existingBranchRef(repoPath, task.branch_id) ??
+    resolveCutBase(repoPath, reworkBase(db, repoPath, task.repo, task.parent_branch_id))?.ref ??
+    null
+  );
+}
+
+function suggestionRepo(db: TrajectoryDB, repo: string | null): string | null {
+  return repo && repo.length > 0 ? repo : resolveSoleRepo(db)?.name ?? null;
+}
+
+function isGitRepo(repoPath: string): boolean {
+  try {
+    git(repoPath, ['rev-parse', '--git-dir']);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function branchDivergedPayload(
+  tool: string,
+  branchId: string,
+  ref: string,
+  baseRef: string,
+  distance: { ahead: number; behind: number } | null,
+  openPrs: OpenChangeRequest[],
+  remedy: string,
+): Record<string, unknown> {
+  const prNote = openPrs.length > 0 ? ` Open PR/MR: ${openPrs.map((p) => p.url || `#${p.number}`).join(', ')}.` : '';
+  return {
+    error: 'branch_exists_diverged',
+    branch_id: branchId,
+    ref,
+    base: baseRef,
+    ahead: distance?.ahead ?? null,
+    behind: distance?.behind ?? null,
+    open_prs: openPrs,
+    message:
+      `${tool}: branch '${branchId}' already exists and '${ref}' has diverged from '${baseRef}' ` +
+      `(${distance ? `${distance.ahead} ahead, ${distance.behind} behind` : 'distance unknown'}).${prNote} ` +
+      `${remedy} No task row was created.`,
+  };
+}
+
+// The ungated (adopted worktree) path's refusal for a failed branch stage.
+function branchRefusalResult(tool: string, refusal: { detail: string; payload?: Record<string, unknown> }, nothingWritten: string): CallToolResult {
+  if (refusal.payload) return { isError: true, content: [{ type: 'text' as const, text: JSON.stringify(refusal.payload) }] };
+  return err(`${tool}: ${refusal.detail} ${nothingWritten}`);
+}
+
+// The environment gate's branch stage over ensureTaskBranch's outcome; a
+// diverged branch keeps its branch_exists_diverged payload.
+function taskBranchStage(
+  branch: TaskBranchOutcome,
+  base: string,
+  repoLabel: string,
+  divergedPayload?: (ref: string, baseRef: string) => Record<string, unknown>,
+): BranchStageOutcome {
+  switch (branch.kind) {
+    case 'ready':
+      return { ok: true, created: branch.created, baseRef: branch.cutBase?.ref ?? null };
+    case 'base_unresolved':
+      return { ok: false, detail: `base does not resolve as 'origin/${base}' or local '${base}' in repo '${repoLabel}'.` };
+    case 'git_failed':
+      return { ok: false, detail: `${branch.what} in repo '${repoLabel}' (${(branch.error as Error).message.split('\n')[0] || 'git failed'}).` };
+    case 'diverged':
+      return {
+        ok: false,
+        detail: `'${branch.ref}' has diverged from '${branch.baseRef}'.`,
+        ...(divergedPayload ? { payload: divergedPayload(branch.ref, branch.baseRef) } : {}),
+      };
+  }
+}
+
+// task_reopen's branch stage: an existing local branch is kept as-is, an
+// origin-only one is checked out locally, and a missing one is cut from the
+// rework base. baseRef is the rework base's cut ref either way.
+function reopenBranchStage(repoPath: string, branchId: string, base: string, repoLabel: string): BranchStageOutcome {
+  const baseRef = resolveCutBase(repoPath, base)?.ref ?? null;
+  if (refSha(repoPath, `refs/heads/${branchId}`)) return { ok: true, created: false, baseRef };
+  const originRef = `refs/remotes/origin/${branchId}`;
+  if (refSha(repoPath, originRef)) {
+    try {
+      git(repoPath, ['branch', branchId, originRef]);
+    } catch (e) {
+      return { ok: false, detail: `failed to create branch '${branchId}' from '${originRef}' (${(e as Error).message.split('\n')[0] || 'git failed'}).` };
+    }
+    return { ok: true, created: true, baseRef };
+  }
+  return taskBranchStage(ensureTaskBranch(repoPath, branchId, base), base, repoLabel);
+}
+
+// Runs a gated tool's DB transaction; a throw removes what the gate created.
+async function gatedTransaction<T>(db: TrajectoryDB, gate: EnvGatePass | null, fn: () => T): Promise<T | AdoptRefusal> {
+  let result: T | AdoptRefusal;
+  try {
+    result = adoptingTransaction(db, fn);
+  } catch (e) {
+    await gate?.rollback();
+    throw e;
+  }
+  if (isAdoptRefusal(result)) await gate?.rollback();
+  return result;
+}
+
+// Refuses a branch_id the issue already has a task on, before any git call, so
+// idx_tasks_issue_branch never surfaces as a raw UNIQUE error after a ref moved.
+function branchIdUsedOnIssueResult(
+  db: TrajectoryDB,
+  tool: 'task_provision' | 'task_retry',
+  issueId: number,
+  branchId: string,
+): CallToolResult | null {
+  const existing = db.get<{ id: number; status: string; commit_sha: string | null }>(
+    `SELECT id, status, commit_sha FROM tasks WHERE issue_id = ? AND branch_id = ? LIMIT 1`,
+    [issueId, branchId],
+  );
+  if (!existing) return null;
+  const nextStep =
+    tool === 'task_provision'
+      ? `Call task_reopen(task_id=${existing.id}) to continue the same work, or, for a separately gated task, ` +
+        `pick a new name with branch_id_propose, or call task_provision with base='${branchId}' to stack on it.`
+      : `Pick a fresh new_branch_id from branch_id_propose.`;
+  return {
+    isError: true,
+    content: [
+      {
+        type: 'text' as const,
+        text: JSON.stringify({
+          error: 'branch_id_used_on_issue',
+          issue_id: issueId,
+          branch_id: branchId,
+          task_id: existing.id,
+          status: existing.status,
+          commit_sha: existing.commit_sha ?? null,
+          message:
+            `${tool}: issue ${issueId} already has task ${existing.id} (status '${existing.status}') on branch ` +
+            `'${branchId}'. ${nextStep} No task row or branch was changed.`,
+        }),
+      },
+    ],
+  };
 }
 
 type OpenChangeRequest = { backend: 'gh' | 'glab'; number: number; url: string };
@@ -487,15 +1367,15 @@ type OpenChangeRequest = { backend: 'gh' | 'glab'; number: number; url: string }
 // Open PRs/MRs whose head is `branchId`, read under the issue-sync gate
 // (plugin_config.issue_sync / TMB_DISABLE_REMOTE_SYNC). Read-only; any remote
 // failure yields no entry.
-function openChangeRequestsForBranch(
+async function openChangeRequestsForBranch(
   db: TrajectoryDB,
   repoName: string | null,
   repoPath: string,
   branchId: string,
   spawnFn: SpawnFn | undefined,
-): OpenChangeRequest[] {
+): Promise<OpenChangeRequest[]> {
   if (!repoName) return [];
-  const { gated, targets } = resolveMilestoneTargets(db, repoName, spawnFn);
+  const { gated, targets } = await resolveMilestoneTargets(db, repoName, spawnFn);
   if (!gated) return [];
   const spawn = spawnFn ?? defaultSpawnFn;
   const found: OpenChangeRequest[] = [];
@@ -505,7 +1385,7 @@ function openChangeRequestsForBranch(
         ? ['pr', 'list', '--head', branchId, '--state', 'open', '--json', 'number,url', '--repo', target.slug]
         : ['mr', 'list', '--source-branch', branchId, '--output', 'json', '-R', target.slug];
     try {
-      const res = spawn(target.backend, args, { cwd: repoPath, timeout: SUBPROCESS_TIMEOUT_MS, encoding: 'utf8' });
+      const res = await spawn(target.backend, args, { cwd: repoPath, timeout: SUBPROCESS_TIMEOUT_MS, encoding: 'utf8' });
       if (res.status !== 0) continue;
       const rows = JSON.parse(res.stdout || '[]') as Array<Record<string, unknown>>;
       if (!Array.isArray(rows)) continue;
@@ -538,8 +1418,61 @@ function appendUnique(existing: readonly string[], additions: readonly string[])
   return out;
 }
 
-const REOPENABLE_STATUSES = new Set(['pending', 'closed', 'failed', 'escalated', 'running']);
+const WONTFIX_REASON_MIN_CHARS = 10;
+
+interface WontfixEntry {
+  finding_id: string;
+  reason: string;
+}
+
+/**
+ * task_reopen's wontfix[]: each entry names an open review finding of the task
+ * once, with a reason of at least WONTFIX_REASON_MIN_CHARS characters. Any bad
+ * entry refuses the whole list.
+ */
+function parseWontfix(db: TrajectoryDB, taskId: number, value: unknown): WontfixEntry[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) throw new Error('wontfix must be an array of {finding_id, reason}.');
+  const seen = new Set<string>();
+  return value.map((item, i) => {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+      throw new Error(`wontfix[${i}] must be an object {finding_id, reason}.`);
+    }
+    const { finding_id: findingId, reason } = item as Record<string, unknown>;
+    if (typeof findingId !== 'string' || findingId.trim() === '') {
+      throw new Error(`wontfix[${i}].finding_id must be a non-empty string.`);
+    }
+    if (typeof reason !== 'string' || reason.trim().length < WONTFIX_REASON_MIN_CHARS) {
+      throw new Error(`wontfix[${i}].reason must be at least ${WONTFIX_REASON_MIN_CHARS} characters: why the Human accepts finding ${findingId}.`);
+    }
+    if (seen.has(findingId)) throw new Error(`wontfix names finding ${findingId} more than once.`);
+    seen.add(findingId);
+    const finding = db.get<{ task_id: number; status: string }>(
+      'SELECT task_id, status FROM review_findings WHERE id = ?',
+      [findingId],
+    );
+    if (!finding || finding.task_id !== taskId) {
+      throw new Error(`wontfix[${i}]: finding ${findingId} is not a review finding of task ${taskId}.`);
+    }
+    if (finding.status !== 'open') {
+      throw new Error(`wontfix[${i}]: finding ${findingId} is '${finding.status}'; only an open finding can be marked wontfix.`);
+    }
+    return { finding_id: findingId, reason: reason.trim() };
+  });
+}
+
+const REOPENABLE_STATUSES = new Set(['pending', 'completed', 'closed', 'failed', 'escalated', 'running']);
 const SPEC_AMENDABLE_STATUSES = new Set(['pending', 'running', 'needs_validation', 'completed']);
+// A running task also hands off, through reReviewAdmission, to re-review a FAILed commit.
+const HANDOFF_STATUSES = new Set(['completed', 'needs_validation']);
+
+// A closed task also hands off for a per-task review when it closed under
+// agile and is still queued for review at its current commit; it stays closed.
+function agileReviewPending(db: TrajectoryDB, taskId: number): boolean {
+  return db.get<{ ok: number }>(`SELECT ${AGILE_PENDING_REVIEW_SQL} AS ok FROM tasks t WHERE t.id = ?`, [taskId])?.ok === 1;
+}
+const verificationPathsDoc = (ref: string) =>
+  `verification[] test files must exist at ${ref} or be in files[] (else verification_path_missing); adds suggested_verification.`;
 
 export function compositeTools(
   db: TrajectoryDB,
@@ -551,7 +1484,7 @@ export function compositeTools(
     {
       name: 'branch_id_propose',
       description:
-        'Heuristic-only branch_id derivation from free-text intent + objective, returning { branch_id, confidence }; pure, no DB writes.',
+        'Derives a branch_id from intent + objective by heuristic, returning { branch_id, confidence }; writes nothing.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -571,8 +1504,11 @@ export function compositeTools(
     {
       name: 'task_retry',
       description:
-        "Retry composite — one transaction: reads the failed task, appends rationale, creates a " +
-        "new task inheriting issue_id/parent_branch_id/repo (overridable). Returns the new task row.",
+        "Retry a failed task in one transaction: appends the rationale, creates a new task inheriting issue_id, parent_branch_id and repo, " +
+        "its branch and worktree cut by task_provision's environment gate. Copies the failed task's open review findings onto it as F<new_task_id>-<n>. " +
+        'Reopens a closed issue. ' +
+        `${verificationPathsDoc('the base')} ` +
+        'Returns {task_id, branch_id, effort, carried_findings: [{from, id}], git_setup, base_ref, base_sha, wm_commit, env_gate, worktree_path, worktree_adopted?, diagnostic?}.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -601,6 +1537,7 @@ export function compositeTools(
             enum: [...EFFORT_LEVELS],
             description: "Optional effort for the retry task (e.g. 'high'); omit to run the retry at high (rework).",
           },
+          adopt_worktree: ADOPT_WORKTREE_SCHEMA,
           session_id: RUN_SESSION_ID_SCHEMA,
         },
         required: [
@@ -616,18 +1553,17 @@ export function compositeTools(
     {
       name: 'intent_start',
       description:
-        'Interactive planning composite — atomically runs issue_create + discussion_append(intent) + ' +
-        'discussion_append(note) + audit_append(branch_id_proposed). Git branch creation stays caller-side. ' +
-        'Returns {issue_id, branch_id}.',
+        'Atomically runs issue_create + discussion_append(intent) + discussion_append(note) + audit_append(branch_id_proposed). ' +
+        'Creates no git branch. Returns {issue_id, branch_id}.',
       inputSchema: {
         type: 'object',
         properties: {
           agent: { type: 'string' },
           objective: { type: 'string', description: 'Short one-liner issue objective.' },
           intent_verbatim: { type: 'string', description: 'Human intent verbatim — stored as kind=intent discussion.' },
-          branch_id: { type: 'string', description: 'Confirmed branch_id (from branch_id_propose + Human confirm).' },
+          branch_id: { type: 'string', description: 'Proposed branch_id (from branch_id_propose), used without asking the Human.' },
           repo: { type: 'string', description: 'Optional repo name (matches a repos row) this issue belongs to. Defaults to the sole/managed repo when exactly one repos row exists. Mirrors issue_create.' },
-          labels: { type: 'array', items: { type: 'string' }, description: 'Optional. When supplied, must include at least one priority label AND at least one classification label, drawn from the project\'s configured taxonomy (plugin_config issue_priority_labels / issue_classification_labels) or the generic default (priority: Priority: Urgent|High|Medium|Low; classification: Bug, Feature, Improvement, Docs, Test, Chore). Extra labels are allowed. When omitted, defaults to the first classification + first priority label of the taxonomy. Persisted on the issue row.' },
+          labels: { type: 'array', items: { type: 'string' }, description: 'Optional. When supplied, must include at least one priority label AND at least one classification label, drawn from the project\'s configured taxonomy (plugin_config issue_priority_labels / issue_classification_labels) or the generic default (priority: Priority: Urgent|High|Medium|Low; classification: Bug, Feature, Improvement, Docs, Test, Chore), plus exactly one area label when the project configures issue_area_labels (inferred from issue_area_paths when omitted). Extra labels are allowed. When omitted, defaults to the first classification + first priority label of the taxonomy. Persisted on the issue row.' },
         },
         required: ['agent', 'objective', 'intent_verbatim', 'branch_id'],
       },
@@ -635,7 +1571,7 @@ export function compositeTools(
     {
       name: 'bro_verification_fail_record',
       description:
-        'V3-fail composite — atomically writes the audit_append + discussion_append that bro emits when a verification check fails.',
+        'Atomically writes the audit_append + discussion_append bro records when a verification check fails.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -656,7 +1592,7 @@ export function compositeTools(
     {
       name: 'pr_monitor_worktree',
       description:
-        'PR-review worktree composite — creates a per-SHA worktree at <repo_path>/.claude/worktrees/pr-review-<sha>, runs a caller-supplied command inside it, then removes the worktree atomically. A repo_path outside the project is refused with outside_project.',
+        'Runs command in <repo_path>/.claude/worktrees/pr-review-<sha>-<suffix> (node_modules linked; frozen install per changed installed lockfile root) after .config/tmb/worktree-setup.json (failed step: named error, no command) under budget (TMB_VERIFICATION_TIMEOUT_S ?? verification_timeout_s ?? 900, max 1800 s; over: passed:false, timed_out:true) and removes it. Outside project: outside_project.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -664,7 +1600,7 @@ export function compositeTools(
           commit_sha: { type: 'string', description: '7–40 hex SHA to check out.' },
           repo_path: {
             type: 'string',
-            description: 'Absolute path to the git repo (CLAUDE_PLUGIN_ROOT or inner-repo root).',
+            description: 'Absolute path to a git repo under the project root.',
           },
           command: {
             type: 'string',
@@ -677,7 +1613,7 @@ export function compositeTools(
     {
       name: 'worktree_commits_fetch',
       description:
-        'Commit-reap composite — fetches each task\'s worktree HEAD into the main checkout under branch_id, returning { task_id, branch_id, commit_sha }[] ready for pr-reviewer spawn.',
+        "Fetches each task's worktree HEAD into the main checkout under branch_id, returning { task_id, branch_id, commit_sha }[] for the code-reviewer spawn.",
       inputSchema: {
         type: 'object',
         properties: {
@@ -696,13 +1632,39 @@ export function compositeTools(
       },
     },
     {
+      name: 'review_handoff',
+      description:
+        "Hands a completed, needs_validation or queued closed agile task's commit to code-reviewer, status unchanged; a running task's FAILed commit after a re_review analysis, as completed. " +
+        "Writes review_handoff (review anchor; extras with reasons, base_moved, merge_base), reviewer_effort_assigned, spawn_note. " +
+        'Returns review_pending=true and reviewer_effort, plus reviewer_spawn given session_id. ' +
+        "Refuses without a completion report covering every SC<n>: id (completion_report_missing), or, given verification[] or a non-wontfix finding, without the commit's passing run of those commands plus one `[probe <id>]` per finding or a verification_gate_waived row (verification_run_missing).",
+      inputSchema: {
+        type: 'object',
+        properties: {
+          agent: { type: 'string' },
+          task_id: { type: 'string' },
+          spawn_note: {
+            type: 'string',
+            description: `Optional context for code-reviewer beyond task_brief, at most ${SPAWN_NOTE_MAX_CHARS} chars; task_brief returns it. Overwrites any earlier note.`,
+          },
+          session_id: {
+            ...RUN_SESSION_ID_SCHEMA,
+            description:
+              "Optional: your host session id. With it the result carries reviewer_spawn {prompt, effort, subagent_type} to pass as is; without it, reviewer_spawn_unavailable: 'session_id'.",
+          },
+        },
+        required: ['agent', 'task_id'],
+      },
+    },
+    {
       name: 'bro_atomic_close',
       description:
-        'Bro task-close composite — writes bro_verification_pass, advances the task to closed, and optionally closes the parent issue, all in one DB transaction. ' +
-        'Runs before pr-reviewer: the payload carries review_pending=true (spawn pr-reviewer next). ' +
-        'close_issue_if_last_task applies the issue_close rules: it never closes the issue over a live sibling task (issue_left_open {reason: issue_has_open_tasks, tasks}) nor over a closed task, this one included, without a passing review (issue_left_open {reason: tasks_without_review, tasks, review_pending: true}); the issue then closes on merge or via issue_close after review. ' +
-        'Scope gate: the paths changed between merge-base(commit, origin/<pr_target>) and the commit must fall within files[]; extras refuse the close grouped by surface unless waive_scope_gate + scope_waiver_reason accepts them. The result carries base_moved (with recorded_base and merge_base when true). ' +
-        'PostToolUse hooks fire on bro_atomic_close (not task_update_status).',
+        "Bro's task close after code-reviewer passed: writes bro_verification_pass and closes the task, never the issue, in one transaction. " +
+        "Refuses with review_pass_missing until a passing verdict follows the task's review_handoff for its commit_sha (the task's current commit); " +
+        'in agile mode it closes queued (review_queued: true). ' +
+        "issue_close_deferred: 'merge' when ready, else issue_left_open {reason: issue_has_open_tasks | tasks_without_review, tasks}; it closes at merge or via issue_close. " +
+        'The scope gate refuses changed paths outside files[] (grouped by surface) unless waive_scope_gate, the result carrying base_moved (with recorded_base, merge_base). ' +
+        'PostToolUse hooks fire on bro_atomic_close, not task_update_status.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -716,9 +1678,9 @@ export function compositeTools(
           close_issue_if_last_task: {
             type: 'boolean',
             description:
-              'When true and no task of the issue is live (pending/running/needs_validation/completed) or closed without a passing review, ' +
-              'also close the issue in the same transaction; otherwise the issue stays open and issue_left_open says why. ' +
-              'Before pr-reviewer has passed this task the issue stays open (tasks_without_review, review_pending).',
+              'When true, report whether the issue is ready to close; the issue itself stays open and closes at merge. ' +
+              "issue_close_deferred: 'merge' when no task of the issue is live (pending/running/needs_validation/completed) or closed without a passing review, " +
+              'otherwise issue_left_open says why.',
           },
           waive_scope_gate: {
             type: 'boolean',
@@ -740,9 +1702,9 @@ export function compositeTools(
     {
       name: 'task_recover',
       description:
-        'Bro task-recovery composite — deterministically recovers a SWE task left stuck pending/completed after the executor died: with a commit_sha it closes the task (and optionally the issue; a review_gate_bypassed audit row records a close with no passing pr-reviewer verdict), without one it returns a re-dispatch directive, and a non-recoverable status is an idempotent no-op. ' +
-        'Every call also runs the stale sweep: running tasks with no open swe agent_runs row and updated_at older than TMB_STALE_RUNNING_HOURS (default 6) become failed (task_stale_swept audit row, open runs closed swept_stale); pending tasks older than 7 days are reported only; agent_runs rows still open on already-terminal tasks are closed. ' +
-        'Returns {tasks_swept, runs_swept, reported} (plus the recovery result when task_id is given).',
+        'Recover a swe task stuck pending/completed after its executor died: with commit_sha it closes the task (review_gate_bypassed without a passing code-reviewer verdict, review_queued under agile), else it returns a re-dispatch directive; other statuses are a no-op. ' +
+        'Every call also sweeps: running tasks with no open swe run and updated_at older than TMB_STALE_RUNNING_HOURS (default 6) fail (task_stale_swept, runs closed swept_stale); pending ones over 7 days old are reported; runs open on terminal tasks close; closed swe/code-reviewer runs with no tokens or usage_source get usage_source=unmeasured. ' +
+        'Returns {tasks_swept, runs_swept, runs_marked_unmeasured, reported} plus the recovery result.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -759,8 +1721,9 @@ export function compositeTools(
           close_issue_if_last_task: {
             type: 'boolean',
             description:
-              'When true, also close the issue in the same transaction under the issue_close rules (no live task, ' +
-              'no closed task without a passing review or recorded bypass); otherwise issue_left_open says why.',
+              'When true, report whether the issue is ready to close; the issue itself stays open and closes at merge. ' +
+              "issue_close_deferred: 'merge' under the issue_close rules (no live task, no closed task without a passing review or recorded bypass), " +
+              'otherwise issue_left_open says why.',
           },
         },
         required: ['agent'],
@@ -769,7 +1732,11 @@ export function compositeTools(
     {
       name: 'task_provision',
       description:
-        "Bro's atomic planning composite — collapses the pre-SWE setup into one call. Resolves the repo path, validates the base, and sets up the branch ref BEFORE committing, so a git-setup failure persists no orphan task row (the same branch_id retries cleanly). Branch policy: a new ref is created from base (git_setup 'created'); an existing local or origin ref that is an ancestor of / equal to the base tip is fast-forwarded and reused ('reused'); a diverged one is refused with branch_exists_diverged (ref, ahead/behind distance, open PRs) unless reuse_existing keeps it as-is ('reused'). DB transaction: writes a kind='decision' discussion + creates one task (the task_create_batch insert path, with planning_complete). Only the worktree is created after the commit (idempotent, fail-soft; worktree_reused reports an existing one). Returns the spawn-ready shape {task_id, branch_id, repo, slug, effort, effort_reason, worktree_path, git_setup, worktree_reused, diagnostic?} so swe can be dispatched against an existing branch+worktree.",
+        'Sets up one task for swe. First syncs the world model to origin/<target>. Before the DB commit an environment gate runs fetch, branch, worktree, setup and reindex; a failed stage returns env_gate_failed and writes nothing. ' +
+        "A new branch is cut from local <base> when it is a fast-forward ahead of origin/<base>, else from origin/<base> (git_setup 'created'); an existing ref at or behind the base tip is fast-forwarded ('reused'); a diverged one is refused with branch_exists_diverged (ref, ahead/behind, open PRs) unless reuse_existing. " +
+        "Writes a kind='decision' discussion and the task in one transaction, reopening a closed issue (issue_reopened). " +
+        `${verificationPathsDoc('the base')} ` +
+        'Returns {task_id, branch_id, repo, slug, effort, effort_reason, effort_inputs, worktree_path, git_setup, worktree_reused, worktree_adopted?, issue_reopened?, base_ref, base_sha, wm_commit, env_gate, base_diverged?, diagnostic?}.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -782,12 +1749,13 @@ export function compositeTools(
           },
           base: {
             type: 'string',
-            description: "Optional start-point for the branch ref. Defaults to the repo's target_branch, else its default branch (origin/HEAD).",
+            description: "Optional start-point for the branch ref; 'dev' and 'origin/dev' are both accepted. Defaults to the repo's target_branch, else its default branch (origin/HEAD).",
           },
           reuse_existing: {
             type: 'boolean',
             description: 'Keep an existing branch_id that has diverged from base as-is instead of refusing with branch_exists_diverged.',
           },
+          adopt_worktree: ADOPT_WORKTREE_SCHEMA,
           session_id: RUN_SESSION_ID_SCHEMA,
           waive_registry_gate: {
             type: 'boolean',
@@ -814,10 +1782,10 @@ export function compositeTools(
             description: 'The single task spec.',
             properties: {
               title: { type: 'string' },
-              description: { type: 'string' },
+              description: { type: 'string', description: 'Required, non-empty.' },
               spec_body: {
                 type: 'string',
-                description: `Full markdown body SWE reads; max ${SPEC_BODY_MAX_BYTES} chars. Must contain a ## Success Criteria H2.`,
+                description: `Required, non-empty. Full markdown body SWE reads; max ${SPEC_BODY_MAX_BYTES} chars. Must contain a ## Success Criteria H2 whose top-level bullets each start with a unique id: \`- SC1: ...\`.`,
               },
               files: {
                 type: 'array',
@@ -831,16 +1799,22 @@ export function compositeTools(
               },
               repo: {
                 type: 'string',
-                description: 'Optional relative path to this task\'s git repo (no ".." or leading "/"); omit for single-repo CC.',
+                description: "Registered repo name (from repos_list); defaults to the issue's repo, else the sole repo.",
               },
               prompt_bearing: {
                 type: 'number',
-                description: 'Set to 1 when this task intentionally edits prompt-surface files. Default 0.',
+                description: 'Set to 1 when this task intentionally edits prompt-surface files. Default: 1 when files[] holds a prompt-surface path, else 0.',
               },
               effort: {
                 type: 'string',
                 enum: [...EFFORT_LEVELS],
                 description: 'Reasoning effort swe runs this task at; every swe spawn must pass the same effort. Omitted → computed: default from plugin_config.swe_default_effort (medium when unset); high for prompt-bearing tasks, files[] touching plugin_config.high_effort_paths, and rework.',
+              },
+              no_code_class: {
+                type: 'string',
+                enum: [...NO_CODE_CLASSES],
+                description:
+                  "Set when bro authors the task itself: bro may then edit, in the task worktree, the paths .config/tmb/path-classes.json at base_sha classes docs or prompts, and its close runs the verification gate and denies a diff with any code path. Omitted → a code task for swe.",
               },
             },
             required: ['description', 'spec_body', 'files', 'verification'],
@@ -852,7 +1826,9 @@ export function compositeTools(
     {
       name: 'task_reopen',
       description:
-        "Rework a task in one call: moves a pending, closed, failed, escalated or running task to running, appends files_add / verification_add to its files[] / verification[] fences, writes a kind='decision' discussion + a task_reopened audit row, and recreates the task's worktree when it is missing. Refused when the task's issue is closed. Returns {task_id, from_status, status, files, verification, effort, worktree_path, worktree_recreated, diagnostic?}; spawn swe on the task next.",
+        "Rework a task: moves a pending, completed, closed, failed, escalated or running task to running, appends files_add / verification_add, clears the completion_report, overwrites spawn_note (NULL when none is passed), writes a kind='decision' discussion + task_reopened audit row, after task_provision's environment gate. Reopens a closed issue. " +
+        `${verificationPathsDoc('the branch tip')} ` +
+        'Returns {task_id, from_status, status, files, verification, effort, wontfixed, worktree_path, worktree_recreated, worktree_adopted?, branch_created, base_sha, wm_commit, env_gate, diagnostic?}; spawn swe on the task next.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -874,6 +1850,21 @@ export function compositeTools(
             enum: [...EFFORT_LEVELS],
             description: "Optional new effort for the rework (e.g. 'high'); omit to run the rework at high.",
           },
+          spawn_note: {
+            type: 'string',
+            description: `Optional context for the rework swe beyond what task_brief carries, at most ${SPAWN_NOTE_MAX_CHARS} chars; task_brief returns it as spawn_note.`,
+          },
+          adopt_worktree: ADOPT_WORKTREE_SCHEMA,
+          wontfix: {
+            type: 'array',
+            description: `Open findings of this task the Human accepts: each set to wontfix (no longer probed), with a review_finding_wontfix audit row. Reason ≥${WONTFIX_REASON_MIN_CHARS} chars; any bad entry refuses the call.`,
+            items: {
+              type: 'object',
+              properties: { finding_id: { type: 'string' }, reason: { type: 'string' } },
+              required: ['finding_id', 'reason'],
+              additionalProperties: false,
+            },
+          },
           session_id: RUN_SESSION_ID_SCHEMA,
         },
         required: ['agent', 'task_id', 'reason'],
@@ -882,7 +1873,9 @@ export function compositeTools(
     {
       name: 'task_update_spec',
       description:
-        "Amend a pending, running, needs_validation or completed task: replaces files[], verification[] and/or spec_body (each optional, at least one), writes a kind='decision' discussion + a task_spec_amended audit row with an old→new summary. The scope fence and verification gate read the amended values on their next run. Returns {task_id, changed, files, verification}.",
+        "Amend a pending, running, needs_validation or completed task: replaces files[], verification[] and/or spec_body (at least one), writes a kind='decision' discussion + task_spec_amended audit row (old→new summary); the scope and verification gates read the new values next run. " +
+        `${verificationPathsDoc('the branch tip')} ` +
+        'Returns {task_id, changed, files, verification}.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -893,7 +1886,7 @@ export function compositeTools(
           verification: { type: 'array', items: { type: 'string' }, description: 'Replacement verification[] commands (non-empty).' },
           spec_body: {
             type: 'string',
-            description: `Replacement spec_body; max ${SPEC_BODY_MAX_BYTES} chars, must contain a ## Success Criteria H2.`,
+            description: `Replacement spec_body; max ${SPEC_BODY_MAX_BYTES} chars, must contain a ## Success Criteria H2 whose top-level bullets each start with a unique SC<n>: id.`,
           },
         },
         required: ['agent', 'task_id', 'reason'],
@@ -902,17 +1895,64 @@ export function compositeTools(
     {
       name: 'task_brief',
       description:
-        "Full context bundle for one task in a single call — swe's only context read; joins the trajectory DB (task row, spec_body, the issue's discussion thread) with the kuzu world model for each directory the task's files[] touch, plus scope {files, extras_accepted, base_moved} from the latest close (base_moved null before one), and verification_run: the close gate's latest recorded run of verification[] with per-command exit/elapsed (null when none). A swe call opens the task's swe agent_runs row when none is open.",
+        "swe's only context read for one task: task row, spec_body, task_discussions (this task's decision/intent rows, the issue's newest issue-level decision and intent, its last few other rows), the world model of the dirs files[] touches, " +
+        "scope {files, extras, extras_accepted, base_moved} from the review handoff and close of the current commit, verification_run (the gate's latest run, each command with output_tail), open_findings (open blocking findings whose probes the gate re-runs), completion_report, spawn_note, " +
+        'checkpoint (swe\'s handback to resume from) and last_stop (cause budget or hook_block of the newest stopped swe run); each null when absent. ' +
+        "`section`: 'core' (task row, spec_body, files, open_findings, completion_report, spawn_note, checkpoint, last_stop, locations, concepts, freshness, a `sections` map), 'verification' (verification[], verification_run), 'scope' (scope, scope_world_model), 'history' (task_discussions) or 'all'. " +
+        'locations resolves the paths and identifiers spec_body names in backticks in the symbol index, with line ranges, callers and callees (caller_count the full total, callers_hint when cut); a name outside those paths and files[] resolves only to exported non-test symbols; unresolved_paths lists paths the index lacks; at most 6000 chars, null without a world model. ' +
+        'A swe call opens its swe agent_runs row when none is open. response_format_hint flags a concise trim.',
       inputSchema: {
         type: 'object',
         properties: {
           agent: { type: 'string' },
           task_id: { type: 'number', description: 'Task id to assemble the brief for.' },
+          section: {
+            type: 'string',
+            enum: [...BRIEF_SECTIONS],
+            description: "Part of the brief to return. Default 'core' for swe, 'all' for every other caller.",
+          },
+          response_format: {
+            type: 'string',
+            enum: [...BRIEF_RESPONSE_FORMATS],
+            description: "'concise' (default) trims world-model summaries, other discussion rows and output_tail (last 1000 chars); 'detailed' returns them in full.",
+          },
         },
         required: ['agent', 'task_id'],
       },
     },
   ];
+
+  // A spawn brings the repo's world model to the base tip the worktree is cut
+  // from before it returns, waiting for another holder of the repo's lock
+  // (GH 2584). A failure leaves the index as it was.
+  const spawnReindex = async (repo: string | null, repoPath: string, baseRef: string | null | undefined): Promise<void> => {
+    const graph = graphHolder?.ensureGraph() ?? null;
+    const target = baseRef ? revParseCommit(repoPath, baseRef) : null;
+    if (!graph || !repo || !target) return;
+    try {
+      await ensureFresh(db, graph, repo, { dbPath, trigger: 'spawn', target, targetRef: baseRef, wait: true });
+    } catch (e) {
+      serverLog({ event: 'wm_spawn_reindex_error', repo, error: (e as Error).message });
+    }
+  };
+
+  // task_provision plans against origin/<target branch> as just fetched
+  // (GH 2958): a fetch that ignores the read window, then the index brought to
+  // that tip, waiting for another holder of the repo's lock. A failed fetch
+  // leaves the provision on the current index.
+  const provisionReindex = async (repo: string, agent: string): Promise<TargetFetchAttempt> => {
+    const fetched = await fetchTargetNow(db, repo, { agent });
+    await closeIssuesReachedTarget(db, repo, { dbPath });
+    const graph = graphHolder?.ensureGraph() ?? null;
+    if (graph) {
+      try {
+        await ensureFresh(db, graph, repo, { dbPath, trigger: fetched.result === 'moved' ? 'fetch' : 'spawn', wait: true });
+      } catch (e) {
+        serverLog({ event: 'wm_provision_reindex_error', repo, error: (e as Error).message });
+      }
+    }
+    return fetched;
+  };
 
   const handlers: Record<string, Fn> = {
     task_provision: requireRoles(
@@ -925,6 +1965,7 @@ export function compositeTools(
         const decisionBody = args['decision_body'] as string;
         const task = args['task'] as TaskProvisionInput | undefined;
         parseRunSessionId(args['session_id']);
+        const adoptPath = parseAdoptWorktree(args['adopt_worktree'], 'task_provision');
 
         if (typeof issueId !== 'number' || !Number.isFinite(issueId)) {
           return err('issue_id must be a number');
@@ -956,6 +1997,10 @@ export function compositeTools(
               `Cite existing code/conventions rather than restating them. Override via TMB_SPEC_BODY_MAX_BYTES.`,
           );
         }
+        const criteriaProblem = specCriteriaProblem(task.spec_body);
+        if (criteriaProblem) return err(criteriaProblem);
+        const commitProblem = specCommitProblem(task.spec_body);
+        if (commitProblem) return err(commitProblem);
         const validateStrArray = (value: unknown, field: 'files' | 'verification'): string[] => {
           if (!Array.isArray(value) || value.length === 0) {
             throw new Error(`task.${field} must be a non-empty array of strings.`);
@@ -968,31 +2013,43 @@ export function compositeTools(
           return value as string[];
         };
         const files = validateStrArray(task.files, 'files');
-        const verification = validateStrArray(task.verification, 'verification');
+        const givenVerification = validateStrArray(task.verification, 'verification');
 
         let repoValue: string | null = null;
-        if (task.repo !== undefined && task.repo !== null && task.repo !== '') {
-          if (typeof task.repo !== 'string') return err('task.repo must be a string');
-          if (task.repo.includes('..')) return err(`Invalid repo "${task.repo}": must not contain "..".`);
-          if (task.repo.startsWith('/')) return err(`Invalid repo "${task.repo}": must not start with "/".`);
-          repoValue = task.repo;
+        const hasTaskRepo = task.repo !== undefined && task.repo !== null && task.repo !== '';
+        if (hasTaskRepo && typeof task.repo !== 'string') return err('task.repo must be a string');
+        const namedRepo = hasTaskRepo
+          ? (task.repo as string)
+          : db.get<{ repo: string | null }>(`SELECT repo FROM issues WHERE id = ?`, [issueId])?.repo || null;
+        if (namedRepo) {
+          if (namedRepo.includes('..')) return err(`Invalid repo "${namedRepo}": must not contain "..".`);
+          if (namedRepo.startsWith('/')) return err(`Invalid repo "${namedRepo}": must not start with "/".`);
+          repoValue = namedRepo;
         } else {
           repoValue = resolveSoleRepo(db)?.name ?? null;
         }
 
-        const promptBearing =
-          typeof task.prompt_bearing === 'number' && task.prompt_bearing === 1 ? 1 : 0;
+        const promptBearingResolution = resolvePromptBearing(task.prompt_bearing, files);
+        const promptBearing = promptBearingResolution.prompt_bearing;
 
         if (task.effort !== undefined && task.effort !== null && !isEffort(task.effort)) {
           return err(
             `typed_field_violation: task.effort must be one of ${EFFORT_LEVELS.join(', ')}, got ${JSON.stringify(task.effort)}.`,
           );
         }
-        const { effort, reason: effortReason } = computeEffort(db, {
+        const computedEffort = computeEffort(db, {
           effort: task.effort,
           prompt_bearing: promptBearing,
           files,
         });
+        const { effort } = computedEffort;
+
+        const noCodeClass = task.no_code_class ?? null;
+        if (noCodeClass !== null && !isNoCodeClass(noCodeClass)) {
+          return err(
+            `typed_field_violation: task.no_code_class must be one of ${NO_CODE_CLASSES.join(', ')}, got ${JSON.stringify(noCodeClass)}.`,
+          );
+        }
 
         const slug = branchId.replace(/^[^/]+\//, '');
 
@@ -1041,13 +2098,16 @@ export function compositeTools(
           }
         }
 
+        const usedOnIssue = branchIdUsedOnIssueResult(db, 'task_provision', issueId, branchId);
+        if (usedOnIssue) return usedOnIssue;
+
         // --- GIT SETUP BEFORE THE COMMIT (atomic guarantee) ---
         // Resolve the repo path + base ref and create the branch ref BEFORE
         // writing the task row. A git failure here returns an error and
         // persists NOTHING, so the same (issue_id, branch_id) retries cleanly
-        // — no orphan task row left occupying the UNIQUE constraint. A retry
-        // after a partial failure finds the ref at the base tip and reuses
-        // it. Only the worktree stays fail-soft (recoverable, post-commit).
+        // — no orphan task row left occupying the UNIQUE constraint. The
+        // environment gate builds the worktree before the commit too; only an
+        // adopted worktree is switched after it.
         let repoPath: string | null = null;
         if (repoValue) {
           const reposRow = db.get<{ path: string }>(
@@ -1074,103 +2134,103 @@ export function compositeTools(
               `pass task.repo or register a single repo. No task row was created — retry once the repo resolves.`,
           );
         }
-        for (const path of [repoPath, taskWorktreePath(repoPath, branchId)]) {
+        for (const path of [repoPath, adoptPath ?? taskWorktreePath(repoPath, branchId)]) {
           const refusal = outsideProject('task_provision', runContext.projectRoot, path);
           if (refusal) return outsideProjectResult(refusal);
         }
+        let adoptedWorktree: string | null = null;
+        if (adoptPath !== undefined) {
+          const check = adoptWorktreeCheck(db, { taskId: null, repoPath, worktreePath: adoptPath });
+          if (!check.ok) return adoptRefusalResult(check);
+          adoptedWorktree = check.realWorktree;
+        }
 
-        const base =
-          (args['base'] as string | undefined) ??
-          (readRepoTargetBranch(db, repoValue) ?? resolveRepoDefaultBranch(repoPath));
-
-        // Branch policy: a new ref is created from the base ('created'); an
-        // existing ref (local or origin) is reused only when it is an
-        // ancestor of / equal to the base tip, fast-forwarded to it
-        // ('reused'); a diverged ref is refused unless reuse_existing keeps it
-        // as-is ('reused').
-        const reuseExisting = args['reuse_existing'] === true;
-        const localRef = `refs/heads/${branchId}`;
-        const originRef = `refs/remotes/origin/${branchId}`;
-        const localSha = refSha(repoPath, localRef);
-        const originSha = refSha(repoPath, originRef);
-        const branchExists = localSha !== null || originSha !== null;
-
-        // Prefer origin/<base>, fall back to a local branch when no
-        // remote-tracking ref exists (remoteless repos), error when neither
-        // resolves — before anything is created.
-        const resolvedBaseRef = resolveBaseRef(repoPath, base);
-        if (!resolvedBaseRef && !(branchExists && reuseExisting)) {
+        const targetFetch = repoValue ? await provisionReindex(repoValue, agent) : null;
+        const base = repoTargetBase(db, repoPath, repoValue, args['base'] as string | undefined);
+        if (baseIsBranch(base, branchId)) {
           return err(
-            `task_provision: base does not resolve as 'origin/${base}' or local '${base}' in repo '${repoValue}'. ` +
-              `No task row was created — retry with a valid base and the same branch_id.`,
+            `task_provision: base '${base}' is the task's own branch_id '${branchId}', so the base-branch guard ` +
+              `would block every commit on it. Pass a different base, e.g. the PR target. ` +
+              `No branch, worktree or task row was created.`,
           );
         }
-        const gitFailure = (what: string, e: unknown): CallToolResult =>
-          err(
-            `task_provision: ${what} in repo '${repoValue}' ` +
-              `(${(e as Error).message.split('\n')[0] || 'git failed'}). No task row was created — ` +
-              `retry with the same branch_id.`,
-          );
 
-        if (!branchExists) {
-          try {
-            git(repoPath, ['branch', branchId, resolvedBaseRef!]);
-          } catch (e) {
-            return gitFailure(`failed to create branch '${branchId}' from '${resolvedBaseRef}'`, e);
-          }
-        } else {
-          const diverged = resolvedBaseRef
-            ? [localSha ? localRef : null, originSha ? originRef : null]
-                .filter((r): r is string => r !== null)
-                .find((r) => !isAncestor(repoPath, r, resolvedBaseRef))
-            : undefined;
-          if (diverged && !reuseExisting) {
-            const distance = refDistance(repoPath, resolvedBaseRef!, diverged);
-            const openPrs = openChangeRequestsForBranch(
-              db,
-              repoValue,
-              repoPath,
-              branchId,
-              args['_spawnFn'] as SpawnFn | undefined,
-            );
-            const prNote = openPrs.length > 0 ? ` Open PR/MR: ${openPrs.map((p) => p.url || `#${p.number}`).join(', ')}.` : '';
-            return {
-              isError: true,
-              content: [
-                {
-                  type: 'text' as const,
-                  text: JSON.stringify({
-                    error: 'branch_exists_diverged',
-                    branch_id: branchId,
-                    ref: diverged,
-                    base: resolvedBaseRef,
-                    ahead: distance?.ahead ?? null,
-                    behind: distance?.behind ?? null,
-                    open_prs: openPrs,
-                    message:
-                      `task_provision: branch '${branchId}' already exists and '${diverged}' has diverged from '${resolvedBaseRef}' ` +
-                      `(${distance ? `${distance.ahead} ahead, ${distance.behind} behind` : 'distance unknown'}).${prNote} ` +
-                      `Pick a fresh branch_id (branch_id_propose), or pass reuse_existing: true to keep the existing branch as-is. ` +
-                      `No task row was created.`,
-                  }),
-                },
-              ],
-            };
-          }
-          try {
-            if (diverged || !resolvedBaseRef) {
-              if (!localSha) git(repoPath, ['branch', branchId, originRef]);
-            } else if (!localSha) {
-              git(repoPath, ['branch', branchId, resolvedBaseRef]);
-            } else if (localSha !== refSha(repoPath, resolvedBaseRef)) {
-              const checkedOutAt = worktreeOfBranch(repoPath, branchId);
-              if (checkedOutAt) git(checkedOutAt, ['merge', '--ff-only', '--quiet', resolvedBaseRef]);
-              else git(repoPath, ['branch', '-f', branchId, resolvedBaseRef]);
-            }
-          } catch (e) {
-            return gitFailure(`failed to fast-forward existing branch '${branchId}' to '${resolvedBaseRef ?? base}'`, e);
-          }
+        // Branch policy (ensureTaskBranch): a new ref is created from the base
+        // ('created'); an existing ref at or behind the base tip is reused; a
+        // diverged ref is refused unless reuse_existing keeps it as-is. Cut from
+        // local <base> when it is a fast-forward ahead of origin/<base>, else
+        // origin/<base> (a diverged base is reported as base_diverged); error
+        // when neither resolves — before anything is created.
+        // The environment gate (runEnvGate) fetches origin/<base> first, so
+        // the verification defaults below are read at the fetched tip. An
+        // adopted worktree keeps the ungated path.
+        const reuseExisting = args['reuse_existing'] === true;
+        const nothingWritten = 'No task row was created — retry with the same branch_id once the cause is fixed.';
+        let fetched: EnvStageReport | null = null;
+        if (adoptedWorktree === null) {
+          const fetch = await fetchBaseStage(repoPath, base);
+          if (!fetch.ok) return envGateFailedResult('task_provision', fetch, nothingWritten);
+          fetched = fetch.report;
         }
+        const pathRef =
+          resolveCutBase(repoPath, base)?.ref ?? (reuseExisting ? existingBranchRef(repoPath, branchId) : null);
+        const defaults = readVerificationDefaults(repoPath, pathRef);
+        if ('error' in defaults) return verificationDefaultsResult('task_provision', pathRef, defaults.error);
+        if (noCodeClass !== null) {
+          const noCodeRefusal = noCodeVerificationRefusal(repoPath, pathRef, givenVerification, defaults.commands);
+          if (noCodeRefusal) return noCodeRefusal;
+        }
+        const { verification, added: verificationDefaultsAdded } = appendVerificationDefaults(
+          givenVerification,
+          defaultsForClass(noCodeClass, defaults.commands),
+        );
+        const pathRefusal = pathRef
+          ? checkVerificationPaths({ repoPath, ref: pathRef, verification, files })
+          : checkVerificationProse(verification, pathRef);
+        if (pathRefusal) return verificationPathResult('task_provision', pathRefusal);
+        const cut: { base?: CutBase | null } = {};
+        const branchStage = async (): Promise<BranchStageOutcome> => {
+          const branch = ensureTaskBranch(repoPath, branchId, base, reuseExisting);
+          if (branch.kind === 'ready') cut.base = branch.cutBase;
+          const openPrs = branch.kind === 'diverged'
+            ? await openChangeRequestsForBranch(db, repoValue, repoPath, branchId, args['_spawnFn'] as SpawnFn | undefined)
+            : [];
+          return taskBranchStage(branch, base, repoValue ?? '', (ref, baseRef) =>
+            branchDivergedPayload(
+              'task_provision',
+              branchId,
+              ref,
+              baseRef,
+              refDistance(repoPath, baseRef, ref),
+              openPrs,
+              'Pick a fresh branch_id (branch_id_propose), or pass reuse_existing: true to keep the existing branch as-is.',
+            ),
+          );
+        };
+        let gate: EnvGatePass | null = null;
+        let branchCreated: boolean;
+        if (fetched) {
+          const passed = await runEnvGate({
+            db,
+            dbPath,
+            graph: graphHolder?.ensureGraph() ?? null,
+            repo: repoValue,
+            repoPath,
+            branchId,
+            worktreePath: taskWorktreePath(repoPath, branchId),
+            fetched,
+            ensureBranch: branchStage,
+          });
+          if (!passed.ok) return envGateFailedResult('task_provision', passed, nothingWritten);
+          gate = passed;
+          branchCreated = passed.branchCreated;
+        } else {
+          const stage = await branchStage();
+          if (!stage.ok) return branchRefusalResult('task_provision', stage, nothingWritten);
+          branchCreated = stage.created;
+        }
+        const cutBase = cut.base ?? null;
+        const resolvedBaseRef = cutBase?.ref ?? null;
 
         // --- DB TRANSACTION (atomic) ---
         // The branch ref now exists. Write the decision (satisfies the decision
@@ -1181,14 +2241,13 @@ export function compositeTools(
         // those preconditions are subsumed here.
         // Any DB error rolls back the whole transaction.
         const now = nowISO();
-        const result = db.transaction(() => {
-          insertDiscussion(db, { issue_id: issueId, author: agent, kind: 'decision', body: decisionBody, created_at: now });
-
+        const gitRepoPath = repoPath;
+        const result = await gatedTransaction(db, gate, () => {
           db.run(
             `INSERT INTO tasks
                (issue_id, branch_id, parent_branch_id, title, description,
-                status, spec_body, repo, prompt_bearing, files, verification, effort, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)`,
+                status, spec_body, repo, prompt_bearing, files, verification, effort, base_sha, wm_commit, no_code_class, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             [
               issueId,
               branchId,
@@ -1201,6 +2260,9 @@ export function compositeTools(
               JSON.stringify(files),
               JSON.stringify(verification),
               effort,
+              gate?.base_sha ?? null,
+              gate?.wm_commit ?? null,
+              noCodeClass,
               now,
               now,
             ],
@@ -1209,6 +2271,23 @@ export function compositeTools(
             'SELECT id, branch_id, repo FROM tasks WHERE rowid = last_insert_rowid()',
           );
           if (!row) throw new Error('task_provision: task insert succeeded but row lookup failed');
+          if (adoptedWorktree !== null) {
+            const refused = recordAdoptedWorktree(db, row.id, gitRepoPath, adoptedWorktree);
+            if (refused) throw new AdoptRefusedError(refused);
+          }
+          const assigned = enrollEffortAb(db, computedEffort, {
+            id: row.id, issue_id: issueId, branch_id: branchId, from_node: agent, created_at: now,
+          });
+          const effortInputs = recordEffortInputs(db, { id: row.id, from_node: agent });
+
+          insertDiscussion(db, {
+            issue_id: issueId,
+            author: agent,
+            kind: 'decision',
+            body: gate?.decisionNote ? `${decisionBody}\n\n${gate.decisionNote}` : decisionBody,
+            created_at: now,
+            task_id: row.id,
+          });
 
           insertAudit(db, {
             issue_id: issueId,
@@ -1232,29 +2311,37 @@ export function compositeTools(
             });
           }
 
+          if (targetFetch?.result === 'failed') {
+            insertAudit(db, {
+              issue_id: issueId,
+              branch_id: branchId,
+              from_node: agent,
+              event_type: 'wm_provision_fetch_failed',
+              summary: `task_provision could not fetch origin/${targetFetch.branch ?? '?'} of ${repoValue}; planned on the current world-model index.`,
+              content_json: JSON.stringify({ repo: repoValue, branch: targetFetch.branch, error: targetFetch.error }),
+              created_at: now,
+            });
+          }
+
           if (specShapeWaived) {
             insertSpecShapeWaiver(db, { issue_id: issueId, branch_id: branchId, task_id: row.id }, specShapeWaiverReason, 'task_provision', now);
           }
+          // provisionReindex's merge check may have just closed this issue.
+          const issueReopened = reopenClosedIssueInTx(db, { issueId, branchId, taskId: row.id, cause: 'task_provision', agent, now });
 
-          return { task_id: row.id };
+          return { task_id: row.id, effort: assigned.effort, effort_reason: assigned.reason, effort_inputs: effortInputs, issueReopened };
         });
+        if (isAdoptRefusal(result)) return adoptRefusalResult(result);
 
-        // --- WORKTREE SIDE-EFFECT AFTER THE COMMIT (fail-soft) ---
-        // The branch ref + task row are committed; the worktree is the only
-        // recoverable side-effect, so a failure here returns git_setup:'error'
-        // + a diagnostic without rolling back the task — bro can retry the
-        // worktree setup. Idempotent: an existing worktree is reused, not
-        // re-created.
-        let gitSetup: 'created' | 'reused' | 'error' = branchExists ? 'reused' : 'created';
-        let worktreeReused = false;
+        // An adopted worktree is switched to the branch after the commit,
+        // fail-soft into git_setup:'error' + a diagnostic.
+        let gitSetup: 'created' | 'reused' | 'error' = branchCreated ? 'created' : 'reused';
         let diagnostic: string | undefined;
-        const worktreePath = taskWorktreePath(repoPath, branchId);
-
-        try {
-          worktreeReused = ensureTaskWorktree(repoPath, branchId).reused;
-        } catch (e) {
-          gitSetup = 'error';
-          diagnostic = (e as Error).message;
+        const worktreePath = adoptedWorktree ?? taskWorktreePath(repoPath, branchId);
+        if (adoptedWorktree !== null) {
+          diagnostic = switchAdoptedWorktree(adoptedWorktree, branchId);
+          if (diagnostic !== undefined) gitSetup = 'error';
+          await spawnReindex(repoValue, repoPath, resolvedBaseRef);
         }
 
         return ok({
@@ -1262,12 +2349,32 @@ export function compositeTools(
           branch_id: branchId,
           repo: repoValue,
           slug,
-          effort,
-          effort_reason: effortReason,
+          effort: result.effort,
+          effort_reason: result.effort_reason,
+          effort_inputs: result.effort_inputs,
+          ...promptBearingDerivedField(promptBearingResolution),
           worktree_path: worktreePath,
           git_setup: gitSetup,
-          worktree_reused: worktreeReused,
+          worktree_reused: gate?.worktreeReused ?? false,
+          ...setupField(gate?.setup),
+          ...(adoptedWorktree !== null ? { worktree_adopted: true } : {}),
+          ...(result.issueReopened ? { issue_reopened: true } : {}),
+          ...(resolvedBaseRef ? { base_ref: resolvedBaseRef } : {}),
+          ...(gate ? { base_sha: gate.base_sha, wm_commit: gate.wm_commit, ...envGateField(gate.stages) } : {}),
+          ...(cutBase?.diverged
+            ? {
+                base_diverged: {
+                  ...cutBase.diverged,
+                  message:
+                    `Local '${base}' and 'origin/${base}' have diverged (local ${cutBase.diverged.ahead} ahead, ` +
+                    `${cutBase.diverged.behind} behind); the branch was cut from 'origin/${base}'.`,
+                },
+              }
+            : {}),
           ...(diagnostic ? { diagnostic } : {}),
+          verification_defaults_added: verificationDefaultsAdded,
+          ...verificationDefaultsMissingField(repoPath, pathRef, defaults),
+          ...suggestVerification(db, repoValue, repoPath, files, verification),
         });
       }),
     ),
@@ -1290,103 +2397,192 @@ export function compositeTools(
         if (effortArg !== undefined && !isEffort(effortArg)) {
           return err(`typed_field_violation: effort must be one of ${EFFORT_LEVELS.join(', ')}, got ${JSON.stringify(effortArg)}.`);
         }
+        const spawnNote = parseSpawnNote(args['spawn_note'], 'task_reopen');
+        const adoptPath = parseAdoptWorktree(args['adopt_worktree'], 'task_reopen');
 
         const task = db.get<{
           id: number;
           issue_id: number;
           branch_id: string;
+          parent_branch_id: string | null;
           status: string;
           files: string | null;
           verification: string | null;
           repo: string | null;
           effort: Effort;
-          issue_status: string;
+          prompt_bearing: number;
+          worktree_path: string | null;
+          no_code_class: string | null;
         }>(
-          `SELECT t.id, t.issue_id, t.branch_id, t.status, t.files, t.verification, t.repo, t.effort, i.status AS issue_status
-             FROM tasks t JOIN issues i ON i.id = t.issue_id WHERE t.id = ?`,
+          `SELECT t.id, t.issue_id, t.branch_id, t.parent_branch_id, t.status, t.files, t.verification, t.repo, t.effort,
+                  t.prompt_bearing, t.worktree_path, t.no_code_class
+             FROM tasks t WHERE t.id = ?`,
           [taskId],
         );
         if (!task) return err(`task_reopen: task ${taskId} not found`);
         if (!REOPENABLE_STATUSES.has(task.status)) {
           return err(
-            `task_reopen: task ${taskId} is '${task.status}'; task_reopen moves pending, closed, failed, escalated or running tasks. ` +
+            `task_reopen: task ${taskId} is '${task.status}'; task_reopen moves pending, completed, closed, failed, escalated or running tasks. ` +
               `Amend a live task's spec with task_update_spec.`,
           );
         }
-        if (task.issue_status === 'closed') {
-          return err(`task_reopen: issue ${task.issue_id} is closed; track the rework under an open issue.`);
+        if (isEffort(effortArg) && effortRank(effortArg) < effortRank(REWORK_FLOOR_EFFORT) && hasFailSinceLastPass(db, taskId)) {
+          return err(
+            `effort_below_rework_floor: task ${taskId} has a review FAIL since its last passing review, so its rework runs at effort "${REWORK_FLOOR_EFFORT}"; ` +
+              `call task_reopen(task_id=${taskId}, reason, effort='${REWORK_FLOOR_EFFORT}') or omit effort. Task ${taskId} is unchanged ('${task.status}'); no row was written.`,
+          );
         }
+        const wontfix = parseWontfix(db, taskId, args['wontfix']);
 
         const repoPath = resolveRepoPath(db, task.repo);
         if (repoPath) {
-          for (const path of [repoPath, taskWorktreePath(repoPath, task.branch_id)]) {
+          for (const path of [repoPath, adoptPath ?? taskWorktreeDir(repoPath, task)]) {
             const refusal = outsideProject('task_reopen', runContext.projectRoot, path);
             if (refusal) return outsideProjectResult(refusal);
           }
         }
+        let adoptedWorktree: string | null = null;
+        if (adoptPath !== undefined) {
+          const check = adoptWorktreeCheck(db, { taskId: task.id, repoPath: repoPath ?? '', worktreePath: adoptPath });
+          if (!check.ok) return adoptRefusalResult(check);
+          adoptedWorktree = check.realWorktree;
+        }
 
+        // The environment gate runs for a git repo without adopt_worktree; its
+        // fetch comes first so the defaults below are read at the fetched tip.
+        const gatedRepo = repoPath !== null && adoptedWorktree === null && isGitRepo(repoPath) ? repoPath : null;
+        const nothingWritten = `Task ${taskId} is unchanged ('${task.status}'); no row was written.`;
+        const gatedBase = gatedRepo ? normalizeBase(gatedRepo, reworkBase(db, gatedRepo, task.repo, task.parent_branch_id)) : null;
+        let fetched: EnvStageReport | null = null;
+        if (gatedRepo && gatedBase) {
+          const fetch = await fetchBaseStage(gatedRepo, gatedBase);
+          if (!fetch.ok) return envGateFailedResult('task_reopen', fetch, nothingWritten);
+          fetched = fetch.report;
+        }
+        const defaultsRef = reworkDefaultsRef(db, repoPath, task);
+        const defaults = readVerificationDefaults(repoPath, defaultsRef);
+        if ('error' in defaults) return verificationDefaultsResult('task_reopen', defaultsRef, defaults.error);
         const files = appendUnique(parseTaskFiles(task.files), filesAdd);
-        const verification = appendUnique(parseTaskFiles(task.verification), verificationAdd);
+        const { verification, added: verificationDefaultsAdded } = appendVerificationDefaults(
+          appendUnique(parseTaskFiles(task.verification), verificationAdd),
+          defaultsForClass(task.no_code_class, defaults.commands),
+        );
+        const pathRefusal = checkVerificationPaths({
+          repoPath,
+          ref: repoPath ? taskTipRef(db, repoPath, task) : null,
+          verification,
+          files,
+        });
+        if (pathRefusal) return verificationPathResult('task_reopen', pathRefusal);
+        const promptBearingResolution = resolvePromptBearing(task.prompt_bearing, files);
         const { effort } = computeEffort(db, {
           effort: effortArg,
-          prompt_bearing: 0,
+          prompt_bearing: promptBearingResolution.prompt_bearing,
           files,
           rework: true,
           current: task.effort,
         });
+        let gate: EnvGatePass | null = null;
+        if (gatedRepo && gatedBase && fetched) {
+          const repoName = suggestionRepo(db, task.repo);
+          const passed = await runEnvGate({
+            db,
+            dbPath,
+            graph: graphHolder?.ensureGraph() ?? null,
+            repo: repoName,
+            repoPath: gatedRepo,
+            branchId: task.branch_id,
+            worktreePath: taskWorktreeDir(gatedRepo, task),
+            fetched,
+            ensureBranch: () => reopenBranchStage(gatedRepo, task.branch_id, gatedBase, repoName ?? ''),
+          });
+          if (!passed.ok) return envGateFailedResult('task_reopen', passed, nothingWritten);
+          gate = passed;
+        }
         const now = nowISO();
-        db.transaction(() => {
-          db.run(
-            `UPDATE tasks SET status = 'running', files = ?, verification = ?, effort = ?, completed_at = NULL, updated_at = ? WHERE id = ?`,
-            [JSON.stringify(files), JSON.stringify(verification), effort, now, taskId],
-          );
-          const fenceLines = [
-            filesAdd.length > 0 ? `files[] += ${filesAdd.join(', ')}` : null,
-            verificationAdd.length > 0 ? `verification[] += ${verificationAdd.join(' ; ')}` : null,
-            effort !== task.effort ? `effort: ${task.effort} → ${effort}` : null,
-          ].filter((l): l is string => l !== null);
-          insertDiscussion(db, {
-            issue_id: task.issue_id,
-            author: agent,
-            kind: 'decision',
-            body: [`Task ${taskId} reopened from ${task.status}: ${reason}`, ...fenceLines].join('\n'),
-            created_at: now,
+        let issueReopened = false;
+        const refused = await gatedTransaction(db, gate, () => {
+          if (adoptedWorktree !== null && repoPath) {
+            const late = recordAdoptedWorktree(db, task.id, repoPath, adoptedWorktree);
+            if (late) throw new AdoptRefusedError(late);
+          }
+          issueReopened = reopenClosedIssueInTx(db, {
+            issueId: task.issue_id,
+            branchId: task.branch_id,
+            taskId: task.id,
+            cause: 'task_reopen',
+            agent,
+            now,
           });
-          insertAudit(db, {
-            issue_id: task.issue_id,
-            branch_id: task.branch_id,
-            from_node: agent,
-            event_type: 'task_reopened',
-            summary: `Task ${taskId} reopened from ${task.status}: ${reason}`.slice(0, 200),
-            content_json: JSON.stringify({
-              task_id: taskId,
-              from_status: task.status,
-              reason,
-              files_add: filesAdd,
-              verification_add: verificationAdd,
-            }),
-            created_at: now,
+          applyReopenInTx(db, {
+            task,
+            agent,
+            reason,
+            effort,
+            spawnNote,
+            now,
+            fence: { files, verification },
+            envGate: gate,
+            decisionLines: [
+              filesAdd.length > 0 ? `files[] += ${filesAdd.join(', ')}` : null,
+              verificationAdd.length > 0 ? `verification[] += ${verificationAdd.join(' ; ')}` : null,
+              verificationDefaultsAdded.length > 0 ? `verification[] += repo defaults ${verificationDefaultsAdded.join(' ; ')}` : null,
+            ].filter((l): l is string => l !== null),
+            auditContent: { files_add: filesAdd, verification_add: verificationAdd },
           });
-          if (effortRank(effort) > effortRank(task.effort)) {
-            insertEffortRaised(db, { issue_id: task.issue_id, branch_id: task.branch_id, task_id: taskId }, task.effort, effort, agent, now);
+          if (promptBearingResolution.derived) {
+            db.run(`UPDATE tasks SET prompt_bearing = 1 WHERE id = ?`, [taskId]);
+          }
+          for (const w of wontfix) {
+            db.run(
+              `UPDATE review_findings SET status = 'wontfix', resolved_at = ? WHERE id = ? AND task_id = ? AND status = 'open'`,
+              [now, w.finding_id, taskId],
+            );
+            insertAudit(db, {
+              issue_id: task.issue_id,
+              branch_id: task.branch_id,
+              from_node: agent,
+              event_type: 'review_finding_wontfix',
+              summary: `Finding ${w.finding_id} of task ${taskId} marked wontfix: ${w.reason}`.slice(0, 200),
+              content_json: JSON.stringify({ task_id: taskId, finding_id: w.finding_id, reason: w.reason }),
+              created_at: now,
+            });
           }
         });
+        if (isAdoptRefusal(refused)) return adoptRefusalResult(refused);
 
         let worktreePath: string | null = null;
         let worktreeRecreated = false;
+        let branchCreated = false;
         let diagnostic: string | undefined;
-        if (repoPath) {
+        if (gate && gatedRepo) {
+          worktreePath = taskWorktreeDir(gatedRepo, task);
+          worktreeRecreated = !gate.worktreeReused;
+          branchCreated = gate.branchCreated;
+        } else if (repoPath && adoptedWorktree !== null) {
+          worktreePath = adoptedWorktree;
           try {
-            if (!refSha(repoPath, `refs/heads/${task.branch_id}`) && refSha(repoPath, `refs/remotes/origin/${task.branch_id}`)) {
-              git(repoPath, ['branch', task.branch_id, `refs/remotes/origin/${task.branch_id}`]);
+            if (!refSha(repoPath, `refs/heads/${task.branch_id}`)) {
+              if (refSha(repoPath, `refs/remotes/origin/${task.branch_id}`)) {
+                git(repoPath, ['branch', task.branch_id, `refs/remotes/origin/${task.branch_id}`]);
+              } else {
+                const base = reworkBase(db, repoPath, task.repo, task.parent_branch_id);
+                const branch = ensureTaskBranch(repoPath, task.branch_id, base);
+                if (branch.kind === 'base_unresolved') {
+                  throw new Error(`branch '${task.branch_id}' is missing and base '${base}' resolves neither as 'origin/${base}' nor locally`);
+                }
+                if (branch.kind === 'git_failed') throw new Error(`${branch.what}: ${(branch.error as Error).message.split('\n')[0]}`);
+                branchCreated = branch.kind === 'ready' && branch.created;
+              }
             }
-            const wt = ensureTaskWorktree(repoPath, task.branch_id);
-            worktreePath = wt.worktreePath;
-            worktreeRecreated = !wt.reused;
+            diagnostic = switchAdoptedWorktree(adoptedWorktree, task.branch_id);
           } catch (e) {
-            worktreePath = taskWorktreePath(repoPath, task.branch_id);
             diagnostic = (e as Error).message;
           }
+          await spawnReindex(task.repo, repoPath, resolveCutBase(repoPath, reworkBase(db, repoPath, task.repo, task.parent_branch_id))?.ref);
+        } else if (repoPath) {
+          worktreePath = taskWorktreeDir(repoPath, task);
+          diagnostic = `repo path '${repoPath}' is not a git repository; worktree not checked`;
         } else {
           diagnostic = `cannot resolve a repo path for task.repo='${task.repo ?? ''}'; worktree not checked`;
         }
@@ -1398,9 +2594,18 @@ export function compositeTools(
           files,
           verification,
           effort,
+          ...promptBearingDerivedField(promptBearingResolution),
+          wontfixed: wontfix.map((w) => w.finding_id),
+          ...(issueReopened ? { issue_reopened: true } : {}),
           worktree_path: worktreePath,
           worktree_recreated: worktreeRecreated,
+          ...setupField(gate?.setup),
+          ...(adoptedWorktree !== null ? { worktree_adopted: true } : {}),
+          branch_created: branchCreated,
+          ...(gate ? { base_sha: gate.base_sha, wm_commit: gate.wm_commit, ...envGateField(gate.stages) } : {}),
           ...(diagnostic ? { diagnostic } : {}),
+          verification_defaults_added: verificationDefaultsAdded,
+          ...suggestVerification(db, suggestionRepo(db, task.repo), repoPath, files, verification),
         });
       }),
     ),
@@ -1432,9 +2637,10 @@ export function compositeTools(
           if (newSpec.length > SPEC_BODY_MAX_BYTES) {
             return err(`spec_body exceeds ${SPEC_BODY_MAX_BYTES} char limit (actual: ${newSpec.length}).`);
           }
-          if (!/^## Success Criteria\s*$/m.test(newSpec)) {
-            return err('spec_body must contain a ## Success Criteria H2 section.');
-          }
+          const criteriaProblem = specCriteriaProblem(newSpec);
+          if (criteriaProblem) return err(criteriaProblem);
+          const commitProblem = specCommitProblem(newSpec);
+          if (commitProblem) return err(commitProblem);
         }
         if (newFiles === undefined && newVerification === undefined && newSpec === undefined) {
           return err('task_update_spec: pass at least one of files, verification, spec_body');
@@ -1448,7 +2654,14 @@ export function compositeTools(
           files: string | null;
           verification: string | null;
           spec_body: string | null;
-        }>(`SELECT id, issue_id, branch_id, status, files, verification, spec_body FROM tasks WHERE id = ?`, [taskId]);
+          repo: string | null;
+          parent_branch_id: string | null;
+          prompt_bearing: number;
+          no_code_class: string | null;
+        }>(
+          `SELECT id, issue_id, branch_id, status, files, verification, spec_body, repo, parent_branch_id, prompt_bearing, no_code_class FROM tasks WHERE id = ?`,
+          [taskId],
+        );
         if (!task) return err(`task_update_spec: task ${taskId} not found`);
         if (!SPEC_AMENDABLE_STATUSES.has(task.status)) {
           return err(
@@ -1457,15 +2670,29 @@ export function compositeTools(
           );
         }
 
+        const repoPath = resolveRepoPath(db, task.repo);
+        const defaultsRef = reworkDefaultsRef(db, repoPath, task);
+        const defaults = readVerificationDefaults(repoPath, defaultsRef);
+        if ('error' in defaults) return verificationDefaultsResult('task_update_spec', defaultsRef, defaults.error);
         const oldFiles = parseTaskFiles(task.files);
         const oldVerification = parseTaskFiles(task.verification);
+        const files = newFiles ?? oldFiles;
+        const promptBearingResolution: PromptBearingResolution =
+          newFiles !== undefined
+            ? resolvePromptBearing(task.prompt_bearing, newFiles)
+            : { prompt_bearing: task.prompt_bearing === 1 ? 1 : 0, derived: false };
+        const { verification, added: verificationDefaultsAdded } = appendVerificationDefaults(
+          newVerification ?? oldVerification,
+          defaultsForClass(task.no_code_class, defaults.commands),
+        );
+        const verificationChanged = newVerification !== undefined || verificationDefaultsAdded.length > 0;
         const diffSummary = (oldList: string[], newList: string[]) => ({
           added: newList.filter((x) => !oldList.includes(x)),
           removed: oldList.filter((x) => !newList.includes(x)),
         });
         const changes: Record<string, unknown> = {};
         if (newFiles !== undefined) changes['files'] = diffSummary(oldFiles, newFiles);
-        if (newVerification !== undefined) changes['verification'] = diffSummary(oldVerification, newVerification);
+        if (verificationChanged) changes['verification'] = diffSummary(oldVerification, verification);
         if (newSpec !== undefined) {
           changes['spec_body'] = { old_length: (task.spec_body ?? '').length, new_length: (newSpec as string).length };
         }
@@ -1477,20 +2704,31 @@ export function compositeTools(
             : `${field} +${c.added!.length}/-${c.removed!.length}`;
         });
 
-        const files = newFiles ?? oldFiles;
-        const verification = newVerification ?? oldVerification;
+        if (newFiles !== undefined || verificationChanged) {
+          const pathRefusal = checkVerificationPaths({
+            repoPath,
+            ref: repoPath ? taskTipRef(db, repoPath, task) : null,
+            verification,
+            files,
+          });
+          if (pathRefusal) return verificationPathResult('task_update_spec', pathRefusal);
+        }
         const now = nowISO();
         db.transaction(() => {
           db.run(
             `UPDATE tasks SET files = ?, verification = ?, spec_body = ?, updated_at = ? WHERE id = ?`,
             [JSON.stringify(files), JSON.stringify(verification), newSpec ?? task.spec_body, now, taskId],
           );
+          if (promptBearingResolution.derived) {
+            db.run(`UPDATE tasks SET prompt_bearing = 1 WHERE id = ?`, [taskId]);
+          }
           insertDiscussion(db, {
             issue_id: task.issue_id,
             author: agent,
             kind: 'decision',
             body: `Task ${taskId} spec amended (${summaryParts.join('; ')}): ${reason}`,
             created_at: now,
+            task_id: task.id,
           });
           insertAudit(db, {
             issue_id: task.issue_id,
@@ -1503,16 +2741,40 @@ export function compositeTools(
           });
         });
 
-        return ok({ task_id: taskId, changed, files, verification });
+        return ok({
+          task_id: taskId,
+          changed,
+          files,
+          verification,
+          ...promptBearingDerivedField(promptBearingResolution),
+          verification_defaults_added: verificationDefaultsAdded,
+          ...suggestVerification(db, suggestionRepo(db, task.repo), repoPath, files, verification),
+        });
       }),
     ),
 
     task_brief: requireRoles(
       'task_brief',
-      ['bro', 'swe', 'pr-reviewer'],
+      ['bro', 'swe', 'code-reviewer', 'consultant'],
       wrap(async (args) => {
         const taskId = args['task_id'];
         if (taskId === undefined || taskId === null) return err('task_id is required');
+        const caller = normalizeAgent(args['agent'] as string | undefined);
+        const isSwe = caller === 'swe';
+        const section = args['section'] ?? (isSwe ? 'core' : 'all');
+        if (!isBriefSection(section)) {
+          return err(`unknown section ${JSON.stringify(section)}; valid values: ${BRIEF_SECTIONS.join(', ')}`);
+        }
+        const responseFormat = args['response_format'] ?? 'concise';
+        if (!isBriefResponseFormat(responseFormat)) {
+          return err(
+            `unknown response_format ${JSON.stringify(responseFormat)}; valid values: ${BRIEF_RESPONSE_FORMATS.join(', ')}`,
+          );
+        }
+        const concise = responseFormat === 'concise';
+        const leanReviewerCore = concise && caller === 'code-reviewer';
+        let trimmed = false;
+        const want = (s: BriefSection): boolean => section === 'all' || section === s;
 
         const task = db.get<{
           id: number;
@@ -1526,19 +2788,27 @@ export function compositeTools(
           commit_sha: string | null;
           repo: string | null;
           effort: Effort;
+          completion_report: string | null;
+          spawn_note: string | null;
+          checkpoint: string | null;
+          worktree_path: string | null;
+          prompt_bearing: number;
+          no_code_class: string | null;
           objective: string;
         }>(
           `SELECT t.id, t.issue_id, t.branch_id, t.title, t.status, t.spec_body, t.files, t.verification, t.commit_sha, t.repo,
-                  t.effort, i.objective
+                  t.effort, t.completion_report, t.spawn_note, t.checkpoint, t.worktree_path, t.prompt_bearing, t.no_code_class, i.objective
              FROM tasks t JOIN issues i ON i.id = t.issue_id
             WHERE t.id = ? LIMIT 1`,
           [taskId],
         );
         if (!task) return err(`No task with id=${taskId}`);
 
-        if (normalizeAgent(args['agent'] as string | undefined) === 'swe') {
-          const repoPath = resolveRepoPath(db, task.repo);
-          openSweRun(db, task, nowISO(), runContext, repoPath?.startsWith('/') ? taskWorktreePath(repoPath, task.branch_id) : null);
+        const repoPath = resolveRepoPath(db, task.repo);
+        const worktreePath = repoPath?.startsWith('/') ? taskWorktreeDir(repoPath, task) : null;
+
+        if (isSwe) {
+          openSweRun(db, task, nowISO(), runContext, worktreePath);
           const sentinel = db.get<{ n: number }>(
             `SELECT COUNT(*) AS n FROM audit WHERE event_type = 'swe_brief_fetched' AND json_extract(content_json, '$.task_id') = ?`,
             [task.id],
@@ -1565,116 +2835,218 @@ export function compositeTools(
           repo = resolveSoleRepo(db)?.name ?? '';
         }
 
-        // Scope: the dirs the task's typed files[] touch, resolved in the world model.
-        const dirs = filesToDirs(parseTaskFiles(task.files));
-        let scope_world_model: Array<{
-          dir: string;
-          summary: string | null;
-          children: Array<{ path: string; summary: string | null }>;
-        }> = [];
-        let world_model_warning: string | undefined;
-        const graph = graphHolder?.ensureGraph() ?? null;
-        if (!graph) {
-          world_model_warning = 'world-model-unavailable';
-        } else {
-          const nodes = graph.allDirectoriesForRepo(repo);
-          if (nodes.length === 0) {
-            world_model_warning = 'world-model-empty';
+        const coreSection = (): Record<string, unknown> => {
+          const open_findings = db.all<{
+            id: string;
+            criterion_id: string | null;
+            probe_cmd: string;
+            expected: string;
+            observed: string;
+            severity: string;
+            class: string | null;
+          }>(
+            `SELECT id, criterion_id, probe_cmd, expected, observed, severity, class FROM review_findings
+              WHERE task_id = ? AND status = 'open' AND severity = 'blocking' ORDER BY ${FINDING_ORDER_SQL}`,
+            [task.id],
+          ).map((f) => ({ ...f }));
+          const stop = db.get<{ stop_cause: string | null; stop_detail: string | null; completed_at: string | null }>(
+            `SELECT stop_cause, stop_detail, completed_at FROM agent_runs
+              WHERE task_id = ? AND agent_type = 'swe' AND completed_at IS NOT NULL
+              ORDER BY id DESC LIMIT 1`,
+            [task.id],
+          );
+          const last_stop =
+            stop && stop.stop_cause !== null
+              ? { cause: stop.stop_cause, detail: stop.stop_detail, at: stop.completed_at }
+              : null;
+          const taskFiles = parseTaskFiles(task.files);
+          let worldModel: Record<string, unknown> = {};
+          if (leanReviewerCore) {
+            trimmed ||= repoIndexed(db, repo);
           } else {
-            const byPath = new Map(nodes.map((n) => [n.path, n]));
-            const childrenByParent = new Map<string, typeof nodes>();
-            for (const n of nodes) {
-              const key = n.parent_path ?? '';
-              if (!childrenByParent.has(key)) childrenByParent.set(key, []);
-              childrenByParent.get(key)!.push(n);
-            }
-            scope_world_model = dirs.map((d) => ({
-              dir: d,
-              summary: byPath.get(d)?.summary ?? null,
-              children: (childrenByParent.get(d) ?? []).map((c) => ({
-                path: c.path,
-                summary: c.summary,
-              })),
-            }));
+            const locations = briefLocations(db, repo, task.spec_body ?? '', taskFiles);
+            worldModel = { locations, concepts: briefConcepts(db, repo, taskFiles, locations) };
           }
-        }
-
-        // The task issue's own discussion thread (intent / decision / notes).
-        // Bound it: keep decision/intent rows full (load-bearing scope the
-        // executor must obey verbatim); cap other kinds to the last few and
-        // truncate their bodies, with a pointer to discussion_search for the
-        // full text. This is the unbounded-growth term in the brief — paid on
-        // every swe/pr-reviewer spawn for a long-lived issue.
-        // #1026: window the NEWEST 200 rows (DESC LIMIT), then reverse to
-        // chronological order for display. An ASC LIMIT 200 would drop the
-        // latest decision/intent rows on issues with >200 discussions — the
-        // exact rows the executor must obey.
-        const raw = db.all<{
-          author: string;
-          kind: string;
-          body: string;
-          created_at: string;
-        }>(
-          `SELECT author, kind, body, created_at FROM discussions
-            WHERE issue_id = ? ORDER BY created_at DESC, id DESC LIMIT 200`,
-          [task.issue_id],
-        ).reverse();
-
-        const FULL_KINDS = new Set(['decision', 'intent']);
-        const NOTE_CAP = 500;
-        const OTHER_ROW_CAP = 8;
-        const full = raw.filter((d) => FULL_KINDS.has(d.kind));
-        const other = raw.filter((d) => !FULL_KINDS.has(d.kind)).slice(-OTHER_ROW_CAP);
-        const task_discussions = raw
-          .filter((d) => full.includes(d) || other.includes(d))
-          .map((d) => {
-            if (FULL_KINDS.has(d.kind) || d.body.length <= NOTE_CAP) return d;
-            return {
-              ...d,
-              body:
-                d.body.slice(0, NOTE_CAP) +
-                `\n… [truncated; discussion_search(issue_id=${task.issue_id}) for full text]`,
-              truncated: true,
-            };
-          });
-
-        // The latest bro_atomic_close scope record (extras bro accepted, base
-        // moved) — pr-reviewer reads it instead of recomputing the diff.
-        const closeRow = db.get<{ content_json: string | null }>(
-          `SELECT content_json FROM audit
-            WHERE event_type = 'bro_verification_pass' AND json_valid(content_json)
-              AND json_extract(content_json, '$.task_id') = ?
-            ORDER BY created_at DESC, id DESC LIMIT 1`,
-          [task.id],
-        );
-        const closeScope = closeRow?.content_json
-          ? ((JSON.parse(closeRow.content_json) as { scope?: Partial<CloseScope> }).scope ?? null)
-          : null;
-        const scope = {
-          files: parseTaskFiles(task.files),
-          extras_accepted: Array.isArray(closeScope?.extras_accepted) ? closeScope.extras_accepted : [],
-          base_moved: closeScope ? closeScope.base_moved === true : null,
+          return {
+            task_id: task.id,
+            issue_id: task.issue_id,
+            branch_id: task.branch_id,
+            title: task.title,
+            objective: task.objective,
+            status: task.status,
+            commit_sha: task.commit_sha,
+            repo,
+            worktree_path: worktreePath,
+            effort: task.effort,
+            prompt_bearing: task.prompt_bearing,
+            no_code_class: task.no_code_class,
+            spec_body: task.spec_body,
+            files: taskFiles,
+            open_findings,
+            completion_report: parseStoredReport(task.completion_report),
+            spawn_note: task.spawn_note,
+            checkpoint: parseStoredCheckpoint(task.checkpoint),
+            last_stop,
+            ...worldModel,
+          };
         };
 
-        return ok({
-          task_id: task.id,
-          issue_id: task.issue_id,
-          branch_id: task.branch_id,
-          title: task.title,
-          objective: task.objective,
-          status: task.status,
-          commit_sha: task.commit_sha,
-          repo,
-          effort: task.effort,
-          spec_body: task.spec_body,
-          files: parseTaskFiles(task.files),
-          verification: parseTaskFiles(task.verification),
-          scope,
-          verification_run: latestVerificationRun(db, task.id),
-          scope_world_model,
-          ...(world_model_warning ? { world_model_warning } : {}),
-          task_discussions,
-        });
+        const scopeSection = async (): Promise<Record<string, unknown>> => {
+          // The dirs the task's typed files[] touch, resolved in the world model.
+          const dirs = filesToDirs(parseTaskFiles(task.files));
+          let scope_world_model: Array<{
+            dir: string;
+            summary: string | null;
+            children: Array<{ path: string; summary: string | null }>;
+          }> = [];
+          let world_model_warning: string | undefined;
+          const graph = graphHolder?.ensureGraph() ?? null;
+          if (!graph) {
+            world_model_warning = 'world-model-unavailable';
+          } else {
+            const nodes = graph.allDirectoriesForRepo(repo);
+            if (nodes.length === 0) {
+              world_model_warning = 'world-model-empty';
+            } else {
+              const byPath = new Map(nodes.map((n) => [n.path, n]));
+              const childrenByParent = new Map<string, typeof nodes>();
+              for (const n of nodes) {
+                const key = n.parent_path ?? '';
+                if (key === n.path) continue;
+                if (!childrenByParent.has(key)) childrenByParent.set(key, []);
+                childrenByParent.get(key)!.push(n);
+              }
+              scope_world_model = dirs.map((d) => ({
+                dir: d,
+                summary: byPath.get(d)?.summary ?? null,
+                children: (childrenByParent.get(d) ?? []).map((c) => ({
+                  path: c.path,
+                  summary: c.summary,
+                })),
+              }));
+            }
+          }
+
+          // The scope report review_handoff recorded for the current commit
+          // (extras with swe's reasons, base moved) — code-reviewer reads it
+          // instead of recomputing the diff — and, once closed, the extras
+          // bro_atomic_close accepted for that commit.
+          const handoff = scopeRecordFor<HandoffScope>(db, 'review_handoff', task.id, task.commit_sha);
+          const closeScope = task.status === 'closed' ? scopeRecordFor<CloseScope>(db, 'bro_verification_pass', task.id, task.commit_sha) : null;
+          const movedFrom = handoff ?? closeScope;
+          const scope = {
+            files: parseTaskFiles(task.files),
+            extras: Array.isArray(handoff?.extras) ? handoff.extras : [],
+            extras_accepted: Array.isArray(closeScope?.extras_accepted) ? closeScope.extras_accepted : [],
+            base_moved: movedFrom ? movedFrom.base_moved === true : null,
+          };
+          if (concise) {
+            trimmed ||= scope_world_model.some(
+              (d) => d.summary !== null || d.children.some((c) => c.summary !== null),
+            );
+          }
+          return {
+            scope,
+            scope_world_model: concise
+              ? scope_world_model.map((d) => ({ dir: d.dir, children: d.children.map((c) => ({ path: c.path })) }))
+              : scope_world_model,
+            ...(await checkoutLag(db, repo)),
+            ...(world_model_warning ? { world_model_warning } : {}),
+          };
+        };
+
+        const historySection = (): Record<string, unknown> => {
+          // GH 1741: the brief carries this task's decision/intent rows in full,
+          // the newest issue-level decision (task_id IS NULL), and the last few
+          // other-kind rows truncated; a row another row supersedes is skipped.
+          // GH 1760: plus the newest issue-level intent (intent_start's verbatim
+          // Human words), truncated like a note but outside OTHER_ROW_CAP.
+          // Everything else stays reachable through discussion_search.
+          type BriefDiscussion = { id: number; author: string; kind: string; body: string; created_at: string };
+          const NOTE_CAP = 500;
+          const OTHER_ROW_CAP = 8;
+          const historyHint = `discussion_search(issue_id=${task.issue_id}) returns the full history`;
+          const taskRows = db.all<BriefDiscussion>(
+            `SELECT d.id, d.author, d.kind, d.body, d.created_at FROM discussions d
+              WHERE d.issue_id = ? AND d.task_id = ? AND d.kind IN ('decision', 'intent')
+                AND NOT EXISTS (SELECT 1 FROM discussions s WHERE s.supersedes = d.id)`,
+            [task.issue_id, task.id],
+          );
+          const issueDecision = db.get<BriefDiscussion>(
+            `SELECT d.id, d.author, d.kind, d.body, d.created_at FROM discussions d
+              WHERE d.issue_id = ? AND d.task_id IS NULL AND d.kind = 'decision'
+                AND NOT EXISTS (SELECT 1 FROM discussions s WHERE s.supersedes = d.id)
+              ORDER BY d.created_at DESC, d.id DESC LIMIT 1`,
+            [task.issue_id],
+          );
+          const issueIntent = db.get<BriefDiscussion>(
+            `SELECT d.id, d.author, d.kind, d.body, d.created_at FROM discussions d
+              WHERE d.issue_id = ? AND d.task_id IS NULL AND d.kind = 'intent'
+                AND NOT EXISTS (SELECT 1 FROM discussions s WHERE s.supersedes = d.id)
+              ORDER BY d.created_at DESC, d.id DESC LIMIT 1`,
+            [task.issue_id],
+          );
+          const otherRows = db.all<BriefDiscussion>(
+            `SELECT d.id, d.author, d.kind, d.body, d.created_at FROM discussions d
+              WHERE d.issue_id = ? AND d.kind NOT IN ('decision', 'intent')
+                AND NOT EXISTS (SELECT 1 FROM discussions s WHERE s.supersedes = d.id)
+              ORDER BY d.created_at DESC, d.id DESC LIMIT ?`,
+            [task.issue_id, OTHER_ROW_CAP],
+          );
+          const merged = new Map<number, BriefDiscussion>();
+          for (const d of [...taskRows, issueDecision, issueIntent, ...otherRows]) {
+            if (d && !merged.has(d.id)) merged.set(d.id, d);
+          }
+          const task_discussions = [...merged.values()]
+            .sort((a, b) => (a.created_at === b.created_at ? a.id - b.id : a.created_at < b.created_at ? -1 : 1))
+            .map((d) => {
+              const capped = d.id === issueIntent?.id || (d.kind !== 'decision' && d.kind !== 'intent');
+              if (!capped || d.body.length <= NOTE_CAP) return d;
+              return {
+                ...d,
+                body: d.body.slice(0, NOTE_CAP) + `\n… [truncated; ${historyHint}]`,
+                truncated: true,
+              };
+            });
+          const issueRowCount =
+            db.get<{ n: number }>('SELECT COUNT(*) AS n FROM discussions WHERE issue_id = ?', [task.issue_id])?.n ?? 0;
+          const omittedCount = issueRowCount - task_discussions.length;
+          const task_discussions_omitted =
+            omittedCount > 0
+              ? { count: omittedCount, hint: `older, other-task and superseded rows are omitted; ${historyHint}` }
+              : undefined;
+          const keptInConcise = new Set([...taskRows, issueDecision, issueIntent].map((d) => d?.id));
+          trimmed ||= concise && task_discussions.some((d) => !keptInConcise.has(d.id));
+          return {
+            task_discussions: concise
+              ? task_discussions.map((d) =>
+                  keptInConcise.has(d.id) ? d : { id: d.id, kind: d.kind, author: d.author },
+                )
+              : task_discussions,
+            ...(task_discussions_omitted ? { task_discussions_omitted } : {}),
+          };
+        };
+
+        const verificationSection = () => {
+          const stored = latestVerificationRun(db, task.id, { withOutputTail: true });
+          if (!concise || !stored) return { verification: parseTaskFiles(task.verification), verification_run: stored };
+          trimmed ||= stored.commands.some((c) => (c.output_tail?.length ?? 0) > BRIEF_OUTPUT_TAIL_CHARS);
+          const commands = stored.commands.map((c) => ({
+            ...c,
+            output_tail: clipOutputTail(c.output_tail ?? null, BRIEF_OUTPUT_TAIL_CHARS),
+          }));
+          return { verification: parseTaskFiles(task.verification), verification_run: { ...stored, commands } };
+        };
+
+        const brief = {
+          ...(want('core') ? coreSection() : {}),
+          ...(section === 'core' ? { sections: BRIEF_SECTION_HINTS } : {}),
+          ...(want('verification') ? verificationSection() : {}),
+          ...(want('scope') ? await scopeSection() : {}),
+          ...(want('history') ? historySection() : {}),
+          ...(want('core') ? { freshness: freshnessBlock(db, repo || null) } : {}),
+        };
+        return ok(trimmed ? { ...brief, response_format_hint: BRIEF_RESPONSE_FORMAT_HINT } : brief);
       }),
     ),
 
@@ -1716,6 +3088,7 @@ export function compositeTools(
         const title = (args['title'] as string | undefined) ?? '';
         const repoOverride = (args['repo'] as string | undefined) ?? null;
         parseRunSessionId(args['session_id']);
+        const adoptPath = parseAdoptWorktree(args['adopt_worktree'], 'task_retry');
         const effortArg = args['effort'];
 
         if (effortArg !== undefined && !isEffort(effortArg)) {
@@ -1750,9 +3123,10 @@ export function compositeTools(
           verification: string;
           prompt_bearing: number;
           effort: Effort;
+          no_code_class: string | null;
         }>(
           `SELECT id, issue_id, branch_id, parent_branch_id, repo, status,
-                  files, verification, prompt_bearing, effort
+                  files, verification, prompt_bearing, effort, no_code_class
              FROM tasks WHERE id = ? LIMIT 1`,
           [failedTaskId],
         );
@@ -1766,66 +3140,115 @@ export function compositeTools(
         if (failed.branch_id === newBranchId) {
           return err('new_branch_id must differ from the failed task\'s branch_id.');
         }
+        const usedOnIssue = branchIdUsedOnIssueResult(db, 'task_retry', failed.issue_id, newBranchId);
+        if (usedOnIssue) return usedOnIssue;
 
-        // --- Retry cap gate ---
-        // Walk the task_retry_attempted audit chain: each hop in the chain
-        // is one retry. The chain is stored in audit.content_json as
-        // {failed_task_id, new_task_id, ...}. Starting from failed_task_id,
-        // count how many times we can walk backwards via new_task_id to find
-        // a prior task_retry_attempted row that produced it. A depth of 3
-        // means we've already retried 3 times; a 4th is rejected.
-        //
-        // No new column needed: the linkage already exists in audit rows.
-        {
-          const RETRY_CAP = 3;
-          let depth = 0;
-          let currentTaskId = Number(failedTaskId);
-          while (depth < RETRY_CAP + 1) {
-            const row = db.get<{ failed_task_id: number; content_json: string }>(
-              `SELECT content_json FROM audit
-                WHERE event_type = 'task_retry_attempted'
-                  AND json_extract(content_json, '$.new_task_id') = ?
-                LIMIT 1`,
-              [currentTaskId],
-            );
-            if (!row) break;
-            const parsed = JSON.parse((row as unknown as { content_json: string }).content_json) as {
-              failed_task_id: number;
-            };
-            currentTaskId = parsed.failed_task_id;
-            depth++;
-          }
-          if (depth >= RETRY_CAP) {
-            return err(
-              `retry limit reached (3) — escalate to Human. ` +
-              `Task ${failedTaskId} already has ${depth} prior attempt(s) in its retry lineage. ` +
-              `Use discussion_append(kind='question') to involve the Human before retrying further.`,
-            );
-          }
-        }
-
+        const promptBearingResolution = resolvePromptBearing(failed.prompt_bearing, parseTaskFiles(failed.files));
         const { effort } = computeEffort(db, {
           effort: effortArg,
-          prompt_bearing: failed.prompt_bearing === 1 ? 1 : 0,
+          prompt_bearing: promptBearingResolution.prompt_bearing,
           files: parseTaskFiles(failed.files),
           rework: true,
           current: failed.effort,
         });
-        const now = nowISO();
-        const result = db.transaction(() => {
-          insertDiscussion(db, {
-            issue_id: failed.issue_id,
-            author: 'bro',
-            kind: 'decision',
-            body: `Retry rationale (failed task ${failedTaskId}): ${rationale}`,
-            created_at: now,
-          });
 
+        // The environment gate before the transaction (a failed stage persists
+        // no row, as in task_provision); an adopted worktree is switched after
+        // it, fail-soft into diagnostic.
+        const repoValue = repoOverride ?? failed.repo;
+        const resolvedPath = resolveRepoPath(db, repoValue);
+        const repoPath = resolvedPath && isGitRepo(resolvedPath) ? resolvedPath : null;
+        let branchSetup: { gitSetup: 'created' | 'reused'; baseRef: string | null } | null = null;
+        if (repoPath) {
+          for (const path of [repoPath, adoptPath ?? taskWorktreePath(repoPath, newBranchId)]) {
+            const refusal = outsideProject('task_retry', runContext.projectRoot, path);
+            if (refusal) return outsideProjectResult(refusal);
+          }
+        }
+        let adoptedWorktree: string | null = null;
+        if (adoptPath !== undefined) {
+          const check = adoptWorktreeCheck(db, { taskId: null, repoPath: repoPath ?? '', worktreePath: adoptPath });
+          if (!check.ok) return adoptRefusalResult(check);
+          adoptedWorktree = check.realWorktree;
+        }
+        const retryFiles = parseTaskFiles(failed.files);
+        const retryBase = repoPath ? normalizeBase(repoPath, reworkBase(db, repoPath, repoValue, failed.parent_branch_id)) : null;
+        // The environment gate's fetch comes first so the defaults below are
+        // read at the fetched tip; an adopted worktree keeps the ungated path.
+        const nothingWritten = 'No task row was created.';
+        let fetched: EnvStageReport | null = null;
+        if (repoPath && retryBase && adoptedWorktree === null) {
+          const fetch = await fetchBaseStage(repoPath, retryBase);
+          if (!fetch.ok) return envGateFailedResult('task_retry', fetch, nothingWritten);
+          fetched = fetch.report;
+        }
+        const pathRef = repoPath && retryBase ? resolveCutBase(repoPath, retryBase)?.ref ?? null : null;
+        const defaults = readVerificationDefaults(repoPath, pathRef);
+        if ('error' in defaults) return verificationDefaultsResult('task_retry', pathRef, defaults.error);
+        const { verification: retryVerification, added: verificationDefaultsAdded } = appendVerificationDefaults(
+          parseTaskFiles(failed.verification),
+          defaultsForClass(failed.no_code_class, defaults.commands),
+        );
+        const storedVerification = verificationDefaultsAdded.length > 0 ? JSON.stringify(retryVerification) : failed.verification;
+        const pathRefusal =
+          !repoPath || pathRef
+            ? checkVerificationPaths({ repoPath, ref: pathRef, verification: retryVerification, files: retryFiles })
+            : checkVerificationProse(retryVerification, pathRef);
+        if (pathRefusal) return verificationPathResult('task_retry', pathRefusal);
+        const suggested = () => ({
+          verification_defaults_added: verificationDefaultsAdded,
+          ...verificationDefaultsMissingField(repoPath, pathRef, defaults),
+          ...suggestVerification(db, suggestionRepo(db, repoValue), repoPath, retryFiles, retryVerification),
+        });
+        let gate: EnvGatePass | null = null;
+        if (repoPath && retryBase) {
+          const base = retryBase;
+          const branchStage = async (): Promise<BranchStageOutcome> => {
+            const branch = ensureTaskBranch(repoPath, newBranchId, base);
+            const openPrs = branch.kind === 'diverged'
+              ? await openChangeRequestsForBranch(db, repoValue, repoPath, newBranchId, args['_spawnFn'] as SpawnFn | undefined)
+              : [];
+            return taskBranchStage(branch, base, repoValue ?? '', (ref, baseRef) =>
+              branchDivergedPayload(
+                'task_retry',
+                newBranchId,
+                ref,
+                baseRef,
+                refDistance(repoPath, baseRef, ref),
+                openPrs,
+                'Pick a fresh new_branch_id (branch_id_propose).',
+              ),
+            );
+          };
+          if (fetched) {
+            const passed = await runEnvGate({
+              db,
+              dbPath,
+              graph: graphHolder?.ensureGraph() ?? null,
+              repo: suggestionRepo(db, repoValue),
+              repoPath,
+              branchId: newBranchId,
+              worktreePath: taskWorktreePath(repoPath, newBranchId),
+              fetched,
+              ensureBranch: branchStage,
+            });
+            if (!passed.ok) return envGateFailedResult('task_retry', passed, nothingWritten);
+            gate = passed;
+            branchSetup = { gitSetup: passed.branchCreated ? 'created' : 'reused', baseRef: passed.base_ref };
+          } else {
+            const stage = await branchStage();
+            if (!stage.ok) return branchRefusalResult('task_retry', stage, nothingWritten);
+            branchSetup = { gitSetup: stage.created ? 'created' : 'reused', baseRef: stage.baseRef };
+          }
+        }
+
+        const now = nowISO();
+        const result = await gatedTransaction(db, gate, () => {
           db.run(
             `INSERT INTO tasks
                (issue_id, branch_id, parent_branch_id, title, description,
-                status, spec_body, repo, prompt_bearing, files, verification, effort, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)`,
+                status, spec_body, repo, prompt_bearing, files, verification, effort, base_sha, wm_commit, no_code_class, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             [
               failed.issue_id,
               newBranchId,
@@ -1834,10 +3257,13 @@ export function compositeTools(
               description,
               spec,
               repoOverride ?? failed.repo,
-              failed.prompt_bearing,
+              promptBearingResolution.prompt_bearing,
               failed.files,
-              failed.verification,
+              storedVerification,
               effort,
+              gate?.base_sha ?? null,
+              gate?.wm_commit ?? null,
+              failed.no_code_class,
               now,
               now,
             ],
@@ -1847,6 +3273,15 @@ export function compositeTools(
             'SELECT id, branch_id, repo FROM tasks WHERE rowid = last_insert_rowid()',
           );
           if (!newTask) throw new Error('insert succeeded but row lookup failed');
+
+          insertDiscussion(db, {
+            issue_id: failed.issue_id,
+            author: 'bro',
+            kind: 'decision',
+            body: [`Retry rationale (failed task ${failedTaskId}): ${rationale}`, gate?.decisionNote].filter(Boolean).join('\n\n'),
+            created_at: now,
+            task_id: newTask.id,
+          });
 
           insertAudit(db, {
             issue_id: failed.issue_id,
@@ -1866,10 +3301,73 @@ export function compositeTools(
             insertEffortRaised(db, { issue_id: failed.issue_id, branch_id: newBranchId, task_id: newTask.id }, failed.effort, effort, agent, now, failed.id);
           }
 
-          return newTask;
-        });
+          dropTaskOverlay(db, failed.id);
+          const carried = carryOpenFindings(db, failed.id, newTask.id, now);
+          if (carried.length > 0) {
+            insertAudit(db, {
+              issue_id: failed.issue_id,
+              branch_id: newBranchId,
+              from_node: agent,
+              event_type: 'review_findings_carried',
+              summary: `Carried ${carried.length} open review finding(s) from task ${failed.id} to task ${newTask.id}`,
+              content_json: JSON.stringify({ from_task_id: failed.id, to_task_id: newTask.id, findings: carried }),
+              created_at: now,
+            });
+          }
 
-        return ok({ task_id: result.id, branch_id: result.branch_id, effort });
+          if (adoptedWorktree !== null && repoPath) {
+            const refused = recordAdoptedWorktree(db, newTask.id, repoPath, adoptedWorktree);
+            if (refused) throw new AdoptRefusedError(refused);
+          }
+
+          const issueReopened = reopenClosedIssueInTx(db, {
+            issueId: failed.issue_id,
+            branchId: newBranchId,
+            taskId: newTask.id,
+            cause: 'task_retry',
+            agent,
+            now,
+          });
+
+          return { ...newTask, carried, issueReopened };
+        });
+        if (isAdoptRefusal(result)) return adoptRefusalResult(result);
+
+        if (!repoPath || !branchSetup) {
+          return ok({
+            task_id: result.id,
+            branch_id: result.branch_id,
+            effort,
+            ...promptBearingDerivedField(promptBearingResolution),
+            carried_findings: result.carried,
+            ...(result.issueReopened ? { issue_reopened: true } : {}),
+            worktree_path: null,
+            diagnostic: `cannot resolve a git repo path for repo='${repoValue ?? ''}'; no branch or worktree was created`,
+            ...suggested(),
+          });
+        }
+        const worktreePath = adoptedWorktree ?? taskWorktreePath(repoPath, newBranchId);
+        let diagnostic: string | undefined;
+        if (adoptedWorktree !== null) {
+          diagnostic = switchAdoptedWorktree(adoptedWorktree, newBranchId);
+          await spawnReindex(repoValue, repoPath, branchSetup.baseRef);
+        }
+        return ok({
+          task_id: result.id,
+          branch_id: result.branch_id,
+          effort,
+          ...promptBearingDerivedField(promptBearingResolution),
+          carried_findings: result.carried,
+          git_setup: branchSetup.gitSetup,
+          base_ref: branchSetup.baseRef,
+          worktree_path: worktreePath,
+          ...setupField(gate?.setup),
+          ...(adoptedWorktree !== null ? { worktree_adopted: true } : {}),
+          ...(result.issueReopened ? { issue_reopened: true } : {}),
+          ...(gate ? { base_sha: gate.base_sha, wm_commit: gate.wm_commit, ...envGateField(gate.stages) } : {}),
+          ...(diagnostic ? { diagnostic } : {}),
+          ...suggested(),
+        });
       }),
     ),
 
@@ -1907,19 +3405,25 @@ export function compositeTools(
         }
 
         const suppliedLabels = args['labels'] as string[] | undefined;
-        if (suppliedLabels !== undefined) {
-          const labelError = validateIssueLabels(db, suppliedLabels);
-          if (labelError !== null) return err(labelError);
-        }
-        const labels = suppliedLabels ?? defaultSyncLabels(db);
+        const inference = inferIssueArea(
+          db,
+          suppliedLabels ?? defaultSyncLabels(db),
+          [objective],
+          undefined,
+          'intent_start',
+        );
+        if ('error' in inference) return err(inference.error);
+        const { labels, areaInferred } = inference;
+        const labelError = validateIssueLabels(db, labels);
+        if (labelError !== null) return err(labelError);
 
         const now = nowISO();
         // Resolve the issue's repo (explicit arg, else the sole registered repo)
         // so the milestone default + FK insert bind to the right repo (#15).
         const issueRepo = explicitRepo ?? resolveSoleRepo(db)?.name ?? null;
-        const milestoneResolution = resolveDefaultMilestone(db, null, issueRepo);
-        const milestone = milestoneResolution.milestone;
         const result = db.transaction(() => {
+          const milestoneResolution = resolveDefaultMilestone(db, null, issueRepo);
+          const milestone = milestoneResolution.milestone;
           db.run(
             `INSERT INTO issues (objective, description, status, created_at, updated_at, milestone, repo, labels)
              VALUES (?, '', 'open', ?, ?, ?, ?, ?)`,
@@ -1953,6 +3457,7 @@ export function compositeTools(
             issue_id: issueId,
             branch_id: branchId,
             ...milestoneDefaultFields(milestoneResolution),
+            area_inferred: areaInferred,
           };
         });
 
@@ -2013,7 +3518,7 @@ export function compositeTools(
 
     pr_monitor_worktree: requireRoles(
       'pr_monitor_worktree',
-      ['pr-reviewer'],
+      ['code-reviewer'],
       wrap(async (args) => {
         const commitSha = ((args['commit_sha'] as string) ?? '').toLowerCase();
         const repoPath = args['repo_path'] as string;
@@ -2031,32 +3536,47 @@ export function compositeTools(
 
         const repoRefusal = outsideProject('pr_monitor_worktree', runContext.projectRoot, repoPath);
         if (repoRefusal) return outsideProjectResult(repoRefusal);
-        const wtPath = `${repoPath}/.claude/worktrees/pr-review-${commitSha}`;
+        const wtParent = `${repoPath}/.claude/worktrees`;
+        let wtPath: string;
         let stdout = '';
         let stderr = '';
         let exitCode = 0;
+        let timedOut = false;
 
+        try {
+          if (!worktreesAncestorsContained(repoPath)) throw new Error(`${wtParent} resolves outside ${repoPath}`);
+          mkdirSync(wtParent, { recursive: true });
+          if (!worktreesDirContained(repoPath, wtParent)) throw new Error(`${wtParent} resolves outside ${repoPath}`);
+          wtPath = mkdtempSync(`${wtParent}/pr-review-${commitSha}-`);
+        } catch (e) {
+          return err(`worktree add failed: ${(e as Error).message}`);
+        }
         try {
           execFileSync('git', ['-C', repoPath, 'worktree', 'add', wtPath, commitSha], {
             stdio: ['ignore', 'pipe', 'pipe'],
             timeout: WORKTREE_TIMEOUT_MS,
           });
         } catch (e) {
+          clearPrReviewWorktree(repoPath, wtPath);
           return err(`worktree add failed: ${(e as Error).message}`);
         }
 
+        let setupFailure: WorktreeSetupResult | null = null;
         try {
-          const result = execFileSync('bash', ['-c', command], {
-            cwd: wtPath,
-            stdio: ['ignore', 'pipe', 'pipe'],
-            timeout: 60_000,
-          });
-          stdout = result.toString('utf8');
+          const env = setupEnv(wtPath);
+          const deps = await prepareWorktreeDeps(repoPath, wtPath, { env });
+          const setup: WorktreeSetupResult =
+            deps.install_error !== undefined
+              ? { ran: false, commands: [], error: deps.install_error }
+              : await runWorktreeSetup(wtPath, { env });
+          if (setup.error !== undefined) {
+            setupFailure = setup;
+          } else {
+            ({ stdout, stderr, exitCode, timedOut } = await runBudgeted(command, wtPath, commandBudgetS(db) * 1000));
+          }
         } catch (e: unknown) {
-          const spawnErr = e as { stdout?: Buffer; stderr?: Buffer; status?: number; message?: string };
-          stdout = spawnErr.stdout?.toString('utf8') ?? '';
-          stderr = spawnErr.stderr?.toString('utf8') ?? spawnErr.message ?? '';
-          exitCode = spawnErr.status ?? 1;
+          stderr = (e as Error).message ?? '';
+          exitCode = 1;
         } finally {
           try {
             execFileSync('git', ['-C', repoPath, 'worktree', 'remove', '--force', wtPath], {
@@ -2068,6 +3588,10 @@ export function compositeTools(
           }
         }
 
+        if (setupFailure !== null) {
+          const error = `worktree setup failed, command not run: ${describeSetupFailure(setupFailure)}`;
+          return { content: [{ type: 'text', text: JSON.stringify({ error, passed: false }) }], isError: true };
+        }
         const passed = exitCode === 0;
         return {
           content: [
@@ -2077,6 +3601,7 @@ export function compositeTools(
                 worktree: wtPath,
                 exit_code: exitCode,
                 passed,
+                timed_out: timedOut,
                 stdout: stdout.slice(0, 4096),
                 stderr: stderr.slice(0, 2048),
               }),
@@ -2104,8 +3629,8 @@ export function compositeTools(
         const results: Array<{ task_id: number | string; branch_id: string; slug: string; commit_sha: string | null; reaped: boolean; error?: string }> = [];
 
         for (const tid of taskIds) {
-          const task = db.get<{ id: number; branch_id: string; commit_sha: string | null }>(
-            'SELECT id, branch_id, commit_sha FROM tasks WHERE id = ? LIMIT 1',
+          const task = db.get<{ id: number; branch_id: string; commit_sha: string | null; worktree_path: string | null }>(
+            'SELECT id, branch_id, commit_sha, worktree_path FROM tasks WHERE id = ? LIMIT 1',
             [tid],
           );
           if (!task) {
@@ -2138,13 +3663,13 @@ export function compositeTools(
           }
 
           // (b) Resolve the worktree path UNDER THE REPO ROOT (not the workspace
-          // root) — that is where ensure-swe-worktree.sh creates it. A worktree's
+          // root) — that is where ensure-swe-worktree creates it. A worktree's
           // `.git` is a file (a gitdir pointer), not a fetchable remote, so do
           // NOT fetch from it: the worktree shares the main repo's object store,
           // so the commit is already present here. When commit_sha is known,
           // point the branch ref at it directly (update-ref); otherwise read the
           // worktree's detached HEAD and set the ref to that. (#156)
-          const wtPath = `${repoPath}/.claude/worktrees/${slug}`;
+          const wtPath = taskWorktreeDir(repoPath, task);
           try {
             let targetSha = task.commit_sha ?? '';
             if (!targetSha) {
@@ -2176,15 +3701,107 @@ export function compositeTools(
       }),
     ),
 
+    review_handoff: requireRoles(
+      'review_handoff',
+      ['bro'],
+      wrap((args) => Promise.resolve().then(() => {
+        const taskId = args['task_id'] as string;
+        if (!taskId) return err('Missing required arg: task_id');
+        const spawnNote = parseSpawnNote(args['spawn_note'], 'review_handoff');
+        const sessionId = parseRunSessionId(args['session_id']);
+
+        const task = db.get<{
+          id: number;
+          issue_id: number;
+          branch_id: string;
+          parent_branch_id: string | null;
+          status: string;
+          commit_sha: string | null;
+          repo: string | null;
+          files: string | null;
+          verification: string | null;
+          spec_body: string | null;
+          completion_report: string | null;
+          prompt_bearing: number;
+          worktree_path: string | null;
+        }>(
+          `SELECT id, issue_id, branch_id, parent_branch_id, status, commit_sha, repo, files, verification, spec_body, completion_report, prompt_bearing, worktree_path
+             FROM tasks WHERE id = ? LIMIT 1`,
+          [taskId],
+        );
+        if (!task) return err(`No task with id=${taskId}`);
+        const reReview = task.status === 'running' ? reReviewAdmission(db, task) : null;
+        if (reReview !== null && 'refusal' in reReview) {
+          return err(
+            `re_review_refused: task ${taskId} is running and its commit cannot be re-reviewed: ${reReview.refusal}. ` +
+              `A running task is handed off again only when its latest verdict is a FAIL on its current commit, no swe run is live, ` +
+              `a passing verification run is recorded for the commit and its latest task_rework_analysis, dated after that FAIL, names ${RE_REVIEW_CHANGE}.`,
+          );
+        }
+        const agileQueued = task.status === 'closed' && agileReviewPending(db, task.id);
+        if (reReview === null && !HANDOFF_STATUSES.has(task.status) && !agileQueued) {
+          return err(
+            `Task ${taskId} status is "${task.status}", expected "completed" or "needs_validation", ` +
+              `or "closed" under workflow_mode agile and still queued for review at its commit_sha. ` +
+              `review_handoff runs after SWE flips status to completed.`,
+          );
+        }
+        const handedOff = reReview === null ? task : { ...task, completion_report: reReview.completionReport };
+        // A queued agile task keeps its commit_sha spelling: its review_queued
+        // row names that exact string, so an upgraded SHA would unqueue it.
+        const commitSha = task.commit_sha && !agileQueued ? resolveTaskCommitSha(db, task, task.commit_sha) : task.commit_sha;
+        if (!commitSha) {
+          return err(
+            `commit_sha_missing: task ${task.id} records no commit_sha. Resume the swe on task_id=${task.id} to call ` +
+              `task_update_status(status='completed', commit_sha=<sha>), then retry review_handoff.`,
+          );
+        }
+        const gateError = handoffGateError(db, handedOff, commitSha);
+        if (gateError !== null) return err(gateError);
+
+        const { scope, repoPath } = taskScopeCheck(db, task, commitSha);
+        const recorded = handoffScope(scope, handedOff.completion_report);
+        const reReviewOf = reReview === null ? {} : { re_review_of: reReview.failValidationId };
+        const now = nowISO();
+        const result = db.transaction(() => {
+          if (reReview !== null) restoreForReReviewInTx(db, task.id, reReview, now);
+          // The review anchor and scope lookups match tasks.commit_sha exactly
+          // against this audit row's full SHA, so a legacy short SHA is upgraded.
+          if (commitSha !== task.commit_sha) db.run('UPDATE tasks SET commit_sha = ? WHERE id = ?', [commitSha, task.id]);
+          insertAudit(db, {
+            issue_id: task.issue_id,
+            branch_id: task.branch_id,
+            from_node: 'bro',
+            event_type: 'review_handoff',
+            summary: `Task ${task.id} commit ${commitSha.slice(0, 12)} handed to code-reviewer.`,
+            content_json: JSON.stringify({ task_id: task.id, commit_sha: commitSha, scope: recorded, ...reReviewOf }),
+            created_at: now,
+          });
+          const reviewerEffort = assignReviewerEffort(db, task, commitSha, scope, now);
+          db.run('UPDATE tasks SET spawn_note = ? WHERE id = ?', [spawnNote, task.id]);
+          return {
+            task_id: task.id,
+            commit_sha: commitSha,
+            review_pending: true,
+            ...reReviewOf,
+            reviewer_effort: reviewerEffort.effort,
+            ...reviewerSpawn(db, task, repoPath ? taskWorktreeDir(repoPath, task) : task.worktree_path, commitSha, reviewerEffort, sessionId),
+            scope: recorded,
+          };
+        });
+        return ok(result);
+      })),
+    ),
+
     bro_atomic_close: requireRoles(
       'bro_atomic_close',
       ['bro'],
-      wrap(async (args) => {
+      wrap((args) => Promise.resolve().then(() => {
         const taskId = args['task_id'] as string;
         if (!taskId) return err('Missing required arg: task_id');
 
-        const commitSha = ((args['commit_sha'] as string | undefined) ?? '').toLowerCase();
-        if (!commitSha || !/^[0-9a-f]{7,40}$/.test(commitSha)) {
+        const commitArg = ((args['commit_sha'] as string | undefined) ?? '').toLowerCase();
+        if (!commitArg || !/^[0-9a-f]{7,40}$/.test(commitArg)) {
           return err('commit_sha must be a 7..40-char hex SHA.');
         }
 
@@ -2194,6 +3811,9 @@ export function compositeTools(
         }
         if (typeof verificationSummary !== 'string') {
           return err('verification_summary must be a string');
+        }
+        if (args['spawn_note'] !== undefined) {
+          return err('spawn_note moved to review_handoff, which hands the commit to code-reviewer before this close; call bro_atomic_close without it.');
         }
 
         const closeIssueIfLast = args['close_issue_if_last_task'] === true;
@@ -2209,52 +3829,50 @@ export function compositeTools(
           repo: string | null;
           files: string | null;
         }>(
-          'SELECT id, issue_id, branch_id, parent_branch_id, status, commit_sha, repo, files FROM tasks WHERE id = ? LIMIT 1',
+          `SELECT id, issue_id, branch_id, parent_branch_id, status, commit_sha, repo, files
+             FROM tasks WHERE id = ? LIMIT 1`,
           [taskId],
         );
         if (!task) return err(`No task with id=${taskId}`);
         if (task.status !== 'completed' && task.status !== 'needs_validation') {
           return err(
             `Task ${taskId} status is "${task.status}", expected "completed" or "needs_validation". ` +
-              `bro_atomic_close runs after SWE flips status to completed.`,
+              `bro_atomic_close runs after SWE flips status to completed and code-reviewer passes the commit.`,
+          );
+        }
+        // The pass is judged on tasks.commit_sha, so the close keeps that
+        // exact spelling: a short or differently cased commit_sha would
+        // detach the task from its review anchor.
+        const commitSha = task.commit_sha;
+        if (!commitSha || !(commitSha.toLowerCase().startsWith(commitArg) || commitArg.startsWith(commitSha.toLowerCase()))) {
+          return err(
+            `commit_sha_mismatch: task ${task.id}'s current commit is ${commitSha ?? '(none)'}, not ${commitArg}. ` +
+              `Close the commit code-reviewer passed; new work goes through swe, review_handoff and a fresh review first.`,
+          );
+        }
+        // Under the task's mode agile an unreviewed task closes and is queued
+        // for the grouped review, and under exempt it owes no review; every
+        // other gate below still applies.
+        if (resolveWorkflowMode(db, task.repo) === 'truest' && !taskHasPassingReview(db, task.id)) {
+          return err(
+            `review_pass_missing: task ${task.id} has no passing code-reviewer verdict recorded after its review_handoff for commit ${commitSha}. ` +
+              `Call review_handoff(task_id=${task.id}, session_id=...), spawn the reviewer_spawn it returns, and retry bro_atomic_close once the verdict is a pass; ` +
+              `on a fail, task_reopen(task_id=${task.id}) for rework.`,
           );
         }
 
         // --- Close-time files[] scope gate ---
-        // The task's own changes (merge-base with origin/<pr_target> .. commit)
-        // against its typed files[]. Extras refuse the close, grouped by
-        // surface, unless bro accepts them with waive_scope_gate +
-        // scope_waiver_reason; the acceptance lands in scope_gate_waived.
-        // Fail-CLOSED when the repo/commit can't be resolved. task_recover's
-        // shared close path is intentionally NOT gated.
+        // Extras refuse the close, grouped by surface, unless bro accepts them
+        // with waive_scope_gate + scope_waiver_reason; the acceptance lands in
+        // scope_gate_waived. Fail-CLOSED when the repo/commit can't be
+        // resolved. task_recover's shared close path is intentionally NOT gated.
         const now = nowISO();
         const scopeWaiverReason = typeof args['scope_waiver_reason'] === 'string' ? args['scope_waiver_reason'].trim() : '';
         if (waiveScopeGate && scopeWaiverReason.length < 10) {
           return err('bro_atomic_close: waive_scope_gate=true requires scope_waiver_reason (at least 10 characters) naming why the extra paths are accepted.');
         }
 
-        const repoPath = resolveRepoPath(db, task.repo);
-        const targetCandidates = [readRepoTargetBranch(db, task.repo), task.parent_branch_id, repoPath ? resolveRepoDefaultBranch(repoPath) : null].filter(
-          (b): b is string => typeof b === 'string' && b.length > 0,
-        );
-        let targetRef: string | null = null;
-        if (repoPath) {
-          for (const candidate of targetCandidates) {
-            targetRef = resolveBaseRef(repoPath, candidate);
-            if (targetRef) break;
-          }
-        }
-        const recordedBaseRef = repoPath && task.parent_branch_id ? resolveBaseRef(repoPath, task.parent_branch_id) : null;
-        const scope: ScopeCheck =
-          repoPath && targetRef
-            ? scopeCheckCommit(repoPath, targetRef, commitSha, parseTaskFiles(task.files), recordedBaseRef)
-            : {
-                outOfScope: [],
-                checked: false,
-                reason: repoPath
-                  ? `no PR target resolves (tried ${targetCandidates.map((b) => `'origin/${b}'`).join(', ')} and their local branches)`
-                  : `cannot resolve a path for repo '${task.repo ?? ''}'`,
-              };
+        const { scope } = taskScopeCheck(db, task, commitSha);
         const baseMoved = scope.baseMoved === true;
         const scopeRecord = {
           extras_accepted: waiveScopeGate ? scope.outOfScope : [],
@@ -2327,31 +3945,23 @@ export function compositeTools(
           return {
             task_id: task.id,
             issue_closed: closed.issue_closed,
-            review_pending: true,
             base_moved: baseMoved,
             ...(baseMoved ? { recorded_base: scopeRecord.recorded_base, merge_base: scopeRecord.merge_base } : {}),
             ...(waiveScopeGate ? { extras_accepted: scope.outOfScope } : {}),
+            ...(closed.review_queued ? { review_queued: true } : {}),
             ...(closed.issue_left_open ? { issue_left_open: closed.issue_left_open } : {}),
+            ...(closed.issue_close_deferred ? { issue_close_deferred: closed.issue_close_deferred } : {}),
           };
         });
 
-        // Mirror the close to the linked remote(s) — same path issue_close
-        // uses — so closing the last task via the composite doesn't leave the
-        // GitHub/GitLab issue open (#277). Runs after the local transaction
-        // commits because the sync spawns gh/glab (async, can't sit inside the
-        // synchronous db.transaction).
-        const remote = result.issue_closed
-          ? await syncIssueCloseRemotes(db, dbPath, task.issue_id, args['_spawnFn'] as SpawnFn | undefined)
-          : undefined;
-
-        return ok(remote ? { ...result, remote } : result);
-      }),
+        return ok(result);
+      })),
     ),
 
     task_recover: requireRoles(
       'task_recover',
       ['bro'],
-      wrap(async (args) => {
+      wrap((args) => Promise.resolve().then(() => {
         const taskArg = args['task_id'];
         const taskId = taskArg === undefined || taskArg === null || taskArg === '' ? null : String(taskArg);
 
@@ -2381,13 +3991,15 @@ export function compositeTools(
               branch_id: string;
               status: string;
               commit_sha: string | null;
-            }>('SELECT id, issue_id, branch_id, status, commit_sha FROM tasks WHERE id = ? LIMIT 1', [taskId]);
+              repo: string | null;
+            }>('SELECT id, issue_id, branch_id, status, commit_sha, repo FROM tasks WHERE id = ? LIMIT 1', [taskId]);
         if (taskId !== null && !task) return err(`No task with id=${taskId}`);
 
         const sweep = sweepStaleTasks(db, nowISO());
         const sweepResult = {
           tasks_swept: sweep.tasks_swept,
           runs_swept: sweep.runs_swept + sweepRunsOfTerminalTasks(db, nowISO()),
+          runs_marked_unmeasured: markLegacyUnmeteredRuns(db),
           reported: sweep.reported,
         };
 
@@ -2434,10 +4046,6 @@ export function compositeTools(
           return closeTaskInTx(db, task, commitSha!, verificationSummary, now, closeIssueIfLast, 'task_recover');
         });
 
-        const remote = result.issue_closed
-          ? await syncIssueCloseRemotes(db, dbPath, task.issue_id, args['_spawnFn'] as SpawnFn | undefined)
-          : undefined;
-
         return ok({
           recovered: true,
           action: 'closed',
@@ -2445,11 +4053,12 @@ export function compositeTools(
           commit_sha: commitSha,
           issue_closed: result.issue_closed,
           review_gate_bypassed: result.review_gate_bypassed,
+          ...(result.review_queued ? { review_queued: true } : {}),
           ...(result.issue_left_open ? { issue_left_open: result.issue_left_open } : {}),
-          ...(remote ? { remote } : {}),
+          ...(result.issue_close_deferred ? { issue_close_deferred: result.issue_close_deferred } : {}),
           ...sweepResult,
         });
-      }),
+      })),
     ),
   };
 

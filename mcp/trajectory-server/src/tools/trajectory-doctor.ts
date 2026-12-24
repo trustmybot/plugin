@@ -37,6 +37,24 @@ export interface DoctorReport {
   skipped: Array<{ id: string; reason: string }>;
   /** The live embedding model state; set only by the in-server `trajectory_doctor` tool. */
   embeddings?: EmbeddingStatus;
+  /** wm_feedback audit rows, and those naming something missed / wrong; set only by the in-server `trajectory_doctor` tool. */
+  wm_feedback?: WmFeedbackCounts;
+}
+
+export interface WmFeedbackCounts {
+  reports: number;
+  missed: number;
+  wrong: number;
+}
+
+export function wmFeedbackCounts(db: TrajectoryDB): WmFeedbackCounts {
+  const row = db.get<WmFeedbackCounts>(
+    `SELECT COUNT(*) AS reports,
+            COALESCE(SUM(TRIM(COALESCE(json_extract(content_json, '$.missed'), '')) <> ''), 0) AS missed,
+            COALESCE(SUM(TRIM(COALESCE(json_extract(content_json, '$.wrong'), '')) <> ''), 0) AS wrong
+       FROM audit WHERE event_type = 'wm_feedback' AND json_valid(content_json)`,
+  );
+  return { reports: Number(row?.reports ?? 0), missed: Number(row?.missed ?? 0), wrong: Number(row?.wrong ?? 0) };
 }
 
 /** A read-only view of the DB the contracts run against. */
@@ -92,8 +110,9 @@ function firstNumber(row: Record<string, unknown> | undefined): number | null {
  * skipped with its reason and does not affect `healthy`. A DB contract whose
  * `skip_when` SELECT returns non-zero is skipped with that reason, likewise
  * without affecting `healthy`.
- * `healthy` is false when an error-severity contract fails or a DB contract
- * is skipped.
+ * `healthy` is false when an error-severity contract fails or an
+ * error-severity DB contract cannot run: its `min_schema` is above the DB
+ * schema, its query throws, or it runs past `statementTimeoutMs`.
  */
 export function runDataContracts(
   reader: ContractReader,
@@ -249,7 +268,7 @@ export function trajectoryDoctorTools(db: TrajectoryDB): {
     {
       name: 'trajectory_doctor',
       description:
-        'Check the trajectory DB against its data contracts (read-only). Returns {healthy, violations, skipped, embeddings}; record:true logs one trajectory_doctor_run audit row.',
+        'Check the trajectory DB against its data contracts. Returns {healthy, violations, skipped, embeddings, wm_feedback {reports, missed, wrong}}: counts of wm_feedback audit rows and of those with a non-empty missed / wrong.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -283,6 +302,7 @@ export function trajectoryDoctorTools(db: TrajectoryDB): {
       ro?.close();
     }
     report.embeddings = embeddingStatus();
+    report.wm_feedback = wmFeedbackCounts(db);
 
     if (!record) return ok(report);
     const auditId = insertAudit(db, {

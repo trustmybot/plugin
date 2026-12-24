@@ -1,17 +1,18 @@
 import type { Tool, CallToolResult } from '@modelcontextprotocol/sdk/types.js';
-import type { SpawnSyncOptions } from 'node:child_process';
 import type { TrajectoryDB } from '../db.js';
 import { resolveRepoForSync } from '../utils/repo-paths.js';
 import { projectRootFromDbPath } from './containment.js';
 import type { ResolvedRepoSync } from '../utils/repo-paths.js';
-import { repoRemotes } from '../repos/remotes.js';
+import { repoRemotes, syncRemotes } from '../repos/remotes.js';
 import { nowISO } from '../db.js';
 import type { Issue, IssueRow, MilestoneResolution, Task } from '../types.js';
 import { normalizeAgent, redactIssue, requireRoles } from '../middleware/agent-scope.js';
-import { resolveBackend, detectPreferred, remoteSyncGate } from '../sync/backend.js';
+import { resolveBackendFor, detectPreferred, remoteSyncGate, type ProbeFn } from '../sync/backend.js';
 import type { RemoteSyncGateReason } from '../sync/backend.js';
-import { syncIssueCreate, syncIssueClose, syncIssueUpdate, isSyncFailure, repoSlugFromRemoteUrl, verifyRemoteIssue } from '../sync/issue_sync.js';
-import type { SyncFailure } from '../sync/issue_sync.js';
+import { syncIssueCreate, syncIssueClose, syncIssueUpdate, isSyncFailure, repoSlugFromRemoteUrl, verifyRemoteIssue, issueSyncMarker, findIssuesByMarker } from '../sync/issue_sync.js';
+import type { SpawnFn, SyncFailure, SyncIssueUpdateFields } from '../sync/issue_sync.js';
+import { reconcileRemoteCloses } from '../sync/issue-reconcile.js';
+import { syncRemotePrs } from '../sync/pr-sync.js';
 import { serverLog } from '../logger.js';
 import { insertAudit } from './audit.js';
 import {
@@ -22,24 +23,19 @@ import {
   markIssueClosed,
 } from './lifecycle.js';
 
-type SpawnFn = (
-  cmd: string,
-  args: string[],
-  opts: SpawnSyncOptions,
-) => { status: number | null; stdout: string; stderr: string };
-
 type Fn = (args: Record<string, unknown>) => Promise<CallToolResult>;
 
 export interface IssueLabelTaxonomy {
   readonly classification: readonly string[];
   readonly priorityLabels: readonly string[];
+  readonly areaLabels?: readonly string[];
+  readonly areaPaths?: Readonly<Record<string, string>>;
 }
 
 export interface IssueToolOptions {
   /**
-   * Optional caller-resolved taxonomy snapshot. Codex supplies its strict
-   * config_get result so shared issue validation uses the same fail-closed
-   * snapshot instead of re-reading configuration with Claude's legacy
+   * Optional caller-resolved taxonomy snapshot. When supplied, issue
+   * validation uses it instead of re-reading configuration with the
    * malformed-value fallback.
    */
   readonly labelTaxonomy?: IssueLabelTaxonomy;
@@ -53,7 +49,7 @@ export interface IssueToolOptions {
 
 // Generic, project-agnostic default. A project (incl. TMB itself) overrides
 // these via config_set issue_classification_labels / issue_priority_labels.
-const DEFAULT_CLASSIFICATION_LABELS: readonly string[] = [
+export const DEFAULT_CLASSIFICATION_LABELS: readonly string[] = [
   'Bug',
   'Feature',
   'Improvement',
@@ -61,7 +57,7 @@ const DEFAULT_CLASSIFICATION_LABELS: readonly string[] = [
   'Test',
   'Chore',
 ];
-const DEFAULT_PRIORITY_LABELS: readonly string[] = [
+export const DEFAULT_PRIORITY_LABELS: readonly string[] = [
   'Priority: Urgent',
   'Priority: High',
   'Priority: Medium',
@@ -91,12 +87,39 @@ function readStringArrayConfig(db: TrajectoryDB, key: string): string[] | null {
   return null;
 }
 
+// Read a {string: string} config key from plugin_config; returns null when
+// unset or malformed.
+function readStringMapConfig(db: TrajectoryDB, key: string): Record<string, string> | null {
+  const row = db.get<{ value_json: string }>(
+    `SELECT value_json FROM plugin_config WHERE key = ?`,
+    [key],
+  );
+  if (!row) return null;
+  try {
+    const parsed = JSON.parse(row.value_json) as unknown;
+    if (
+      typeof parsed === 'object' &&
+      parsed !== null &&
+      !Array.isArray(parsed) &&
+      Object.values(parsed).every((v) => typeof v === 'string')
+    ) {
+      return parsed as Record<string, string>;
+    }
+  } catch {
+    // malformed config row — read as unset
+  }
+  return null;
+}
+
 // Resolve the configured (or generic-default) classification + priority sets
-// for the active project. The validator matches a label against the resolved
-// sets by exact membership.
+// for the active project, plus the opt-in area set and its path map (empty
+// when unset). The validator matches a label against the resolved sets by
+// exact membership.
 function resolveLabelTaxonomy(db: TrajectoryDB): {
   classification: string[];
   priorityLabels: string[];
+  areaLabels: string[];
+  areaPaths: Record<string, string>;
 } {
   const classification = readStringArrayConfig(db, 'issue_classification_labels') ?? [
     ...DEFAULT_CLASSIFICATION_LABELS,
@@ -104,7 +127,9 @@ function resolveLabelTaxonomy(db: TrajectoryDB): {
   const priorityLabels = readStringArrayConfig(db, 'issue_priority_labels') ?? [
     ...DEFAULT_PRIORITY_LABELS,
   ];
-  return { classification, priorityLabels };
+  const areaLabels = readStringArrayConfig(db, 'issue_area_labels') ?? [];
+  const areaPaths = readStringMapConfig(db, 'issue_area_paths') ?? {};
+  return { classification, priorityLabels, areaLabels, areaPaths };
 }
 
 // A minimal valid label set (one classification + one priority) drawn from the
@@ -122,21 +147,30 @@ export function defaultSyncLabels(db: TrajectoryDB): string[] {
 }
 
 // Fail closed: reject unless the labels arg satisfies BOTH required categories,
-// checked against the project's configured (or generic-default) taxonomy.
+// checked against the project's configured (or generic-default) taxonomy, and
+// carries exactly one area label when the project configures an area set.
 // Returns a named error string listing what is missing and the valid options,
-// or null when the labels are valid. Extra labels (in neither set) are allowed.
+// or null when the labels are valid. Extra labels (in no set) are allowed.
 export function validateIssueLabels(
   db: TrajectoryDB,
   labels: string[],
   taxonomy?: IssueLabelTaxonomy,
   tool = 'issue_create',
 ): string | null {
-  const { classification, priorityLabels } = taxonomy ?? resolveLabelTaxonomy(db);
+  const { classification, priorityLabels, areaLabels = [] } = taxonomy ?? resolveLabelTaxonomy(db);
   const classificationSet = new Set(classification);
   const prioritySet = new Set(priorityLabels);
+  const areaSet = new Set(areaLabels);
   const hasPriority = labels.some((l) => prioritySet.has(l));
   const hasClassification = labels.some((l) => classificationSet.has(l));
-  if (hasPriority && hasClassification) return null;
+  const areas = [...new Set(labels.filter((l) => areaSet.has(l)))];
+  const hasArea = areaSet.size === 0 || areas.length > 0;
+  if (hasPriority && hasClassification && hasArea) {
+    if (areas.length > 1) {
+      return `multiple_area_labels: ${tool} requires exactly one area label (one of: ${areaLabels.join(', ')}). Got areas: [${areas.join(', ')}]`;
+    }
+    return null;
+  }
 
   const missing: string[] = [];
   if (!hasClassification) {
@@ -145,7 +179,84 @@ export function validateIssueLabels(
   if (!hasPriority) {
     missing.push(`a priority label (one of: ${priorityLabels.join(', ')})`);
   }
+  if (!hasArea) {
+    missing.push(`an area label (one of: ${areaLabels.join(', ')})`);
+  }
   return `missing_required_labels: ${tool} requires ${missing.join(' AND ')}. Got labels: [${labels.join(', ')}]`;
+}
+
+const PATH_TOKEN_SPLIT = /[\s`'"()[\]{}<>,;|*]+/;
+
+// Path-like tokens named in free text: a token holding a '/' or ending in a
+// file extension, stripped of a leading './', a '#anchor', trailing sentence
+// punctuation and ':line[:col]' suffixes.
+function pathTokens(text: string): string[] {
+  return text
+    .split(PATH_TOKEN_SPLIT)
+    .map((t) =>
+      t
+        .replace(/#.*$/, '')
+        .replace(/[.:!?]+$/, '')
+        .replace(/(?::\d+)+$/, '')
+        .replace(/^\.\//, ''),
+    )
+    .filter((t) => t.includes('/') || /\.[A-Za-z0-9]+$/.test(t));
+}
+
+function stripSlashes(path: string): string {
+  return path.replace(/^\.\//, '').replace(/\/+$/, '');
+}
+
+export type AreaInference =
+  | { readonly labels: string[]; readonly areaInferred: string | null }
+  | { readonly error: string };
+
+// Opt-in area inference: when the project configures an area set and the
+// caller supplied no area label, map every path-like token in the texts to
+// the area of its longest matching issue_area_paths prefix (directory
+// semantics). One area is appended to the labels; two or more refuse with
+// ambiguous_area; none leaves the labels for validateIssueLabels to refuse.
+export function inferIssueArea(
+  db: TrajectoryDB,
+  labels: string[],
+  texts: readonly string[],
+  taxonomy?: IssueLabelTaxonomy,
+  tool = 'issue_create',
+): AreaInference {
+  const { areaLabels = [], areaPaths = {} } = taxonomy ?? resolveLabelTaxonomy(db);
+  const areaSet = new Set(areaLabels);
+  if (areaSet.size === 0 || labels.some((l) => areaSet.has(l))) {
+    return { labels, areaInferred: null };
+  }
+  const prefixes = Object.entries(areaPaths)
+    .map(([prefix, area]) => ({ prefix: stripSlashes(prefix), area }))
+    .filter((p) => p.prefix.length > 0)
+    .sort((a, b) => b.prefix.length - a.prefix.length);
+  const hits = new Map<string, string[]>();
+  for (const token of texts.flatMap(pathTokens)) {
+    const match = prefixes.find((p) => token === p.prefix || token.startsWith(`${p.prefix}/`));
+    if (!match) continue;
+    if (!areaSet.has(match.area)) {
+      return {
+        error: `invalid_area_config: issue_area_paths maps "${match.prefix}" to "${match.area}", which is not in issue_area_labels (${areaLabels.join(', ')})`,
+      };
+    }
+    const paths = hits.get(match.area) ?? [];
+    if (!paths.includes(token)) paths.push(token);
+    hits.set(match.area, paths);
+  }
+  if (hits.size > 1) {
+    const candidates = [...hits.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([area, paths]) => `${area} (${paths.join(', ')})`)
+      .join('; ');
+    return {
+      error: `ambiguous_area: ${tool} found paths in more than one area: ${candidates}. Pass exactly one area label (one of: ${areaLabels.join(', ')})`,
+    };
+  }
+  const [inferred] = [...hits.keys()];
+  if (inferred === undefined) return { labels, areaInferred: null };
+  return { labels: [...labels, inferred], areaInferred: inferred };
 }
 
 // FK (milestone, repo) -> milestones(name, repo): upsert the milestones row so
@@ -275,9 +386,10 @@ function wrapHandler(fn: (args: Record<string, unknown>) => Promise<CallToolResu
 // Issue-scoped sync context (#155/#146). Resolve the repo an issue belongs to
 // (its `repo` column, or the sole-repo fallback) into the on-disk path used as
 // the explicit spawn cwd and a per-backend remote lookup. The remotes come from
-// the repo's repo_remotes rows (repoRemotes) — never the global plugin_config, and never
-// process.cwd(). `null` means the repo could not be resolved; the caller raises
-// a named, actionable error rather than silently syncing against the cwd.
+// the repo's sync = 1 repo_remotes rows (syncRemotes, the onboard Remote choice)
+// — never the global plugin_config, and never process.cwd(). `null` means the
+// repo could not be resolved; the caller raises a named, actionable error
+// rather than silently syncing against the cwd.
 interface IssueSyncContext {
   repoName: string;
   cwd: string;
@@ -295,26 +407,145 @@ function resolveIssueSyncContext(
     cwd: resolved.path,
     remoteFor(backend) {
       const provider = backend === 'gh' ? 'github' : 'gitlab';
-      const entry = repoRemotes(db, resolved.name).find((r) => r.provider === provider);
+      const entry = syncRemotes(db, resolved.name).find((r) => r.provider === provider);
       if (!entry) return null;
       return { url: entry.url, slug: repoSlugFromRemoteUrl(entry.url) };
     },
   };
 }
 
+function probeSpawn(spawnFn: SpawnFn | undefined): ProbeFn | undefined {
+  return spawnFn ? (cmd, args) => spawnFn(cmd, args, { encoding: 'utf8' }) : undefined;
+}
+
+// The CLIs a resolved backend may spawn: a provider without a sync row is never
+// reached, even under an explicit issue_sync='both'.
+function syncedBackends(backend: 'gh' | 'glab' | 'both', ctx: IssueSyncContext): Array<'gh' | 'glab'> {
+  const wanted: Array<'gh' | 'glab'> = backend === 'both' ? ['gh', 'glab'] : [backend];
+  return wanted.filter((b) => ctx.remoteFor(b) !== null);
+}
+
+const CLI_PROVIDER = { gh: 'github', glab: 'gitlab' } as const;
+const CLI_LABEL = { gh: 'GitHub', glab: 'GitLab' } as const;
+
+// The backends among `clis` the repo has a remote for that is not a sync row:
+// the provider exists but was not the Remote chosen at onboard.
+function unsyncedBackends(db: TrajectoryDB, ctx: IssueSyncContext, clis: ReadonlyArray<'gh' | 'glab'>): Array<'gh' | 'glab'> {
+  const providers = new Set(repoRemotes(db, ctx.repoName).map((r) => r.provider));
+  return clis.filter((c) => ctx.remoteFor(c) === null && providers.has(CLI_PROVIDER[c]));
+}
+
+function notSyncedHint(clis: ReadonlyArray<'gh' | 'glab'>): string {
+  const names = clis.map((c) => CLI_LABEL[c]).join(' and ');
+  return `The ${names} remote is not the Remote chosen at onboard; re-run /onboard to change the Remote choice.`;
+}
+
+// Mirror a local issue edit (issue_update, issue_update_description) to every
+// synced remote the issue has an iid on; the local row is already written.
+// The leading await lets a caller's synchronous transaction around the handler
+// (dashboard/server/writes.ts callIfCurrent) commit before any gh/glab spawn.
+async function mirrorIssueEdit(
+  db: TrajectoryDB,
+  row: IssueRow,
+  fields: SyncIssueUpdateFields,
+  spawnFn: SpawnFn | undefined,
+  cwdOverride: string | undefined,
+): Promise<Record<string, unknown>> {
+  await Promise.resolve();
+  if (row.gh_iid == null && row.gl_iid == null) {
+    return { sync_skipped: true, reason: 'no_remote_iid', hint: 'The issue has no gh_iid/gl_iid; the change is local only.' };
+  }
+  const syncConfigRow = db.get<{ value_json: string }>(
+    `SELECT value_json FROM plugin_config WHERE key = 'issue_sync'`,
+  );
+  const syncConfig: string = syncConfigRow
+    ? (JSON.parse(syncConfigRow.value_json) as string)
+    : 'off';
+  if (syncConfig === 'off') {
+    return { sync_skipped: true, reason: 'issue_sync_off', hint: 'The change is local only; enable issue_sync to mirror it.' };
+  }
+  const syncCtx = resolveIssueSyncContext(db, row.repo);
+  const remoteProviders = syncCtx
+    ? { github: syncCtx.remoteFor('gh') !== null, gitlab: syncCtx.remoteFor('glab') !== null }
+    : null;
+  const backend = await resolveBackendFor(syncConfig, remoteProviders, probeSpawn(spawnFn));
+  if (backend === null || backend === 'off') {
+    return { sync_skipped: true, reason: 'no_remote_configured', hint: 'The change is local only.' };
+  }
+  if (syncCtx === null) {
+    return {
+      sync_failed: true,
+      reason: 'unresolvable_repo',
+      repo: row.repo,
+      backend,
+      hint: row.repo
+        ? `issue repo "${row.repo}" has no matching repos row — run /scan.`
+        : 'multiple repos registered and the issue has no repo.',
+    };
+  }
+  const reachable = syncedBackends(backend, syncCtx);
+  const targets: Array<{ cli: 'gh' | 'glab'; iid: number }> = [];
+  if (reachable.includes('gh') && row.gh_iid != null) targets.push({ cli: 'gh', iid: row.gh_iid });
+  if (reachable.includes('glab') && row.gl_iid != null) targets.push({ cli: 'glab', iid: row.gl_iid });
+  const wanted: Array<'gh' | 'glab'> = backend === 'both' ? ['gh', 'glab'] : [backend];
+  const unreachable = wanted.filter((cli) =>
+    !reachable.includes(cli) && (cli === 'gh' ? row.gh_iid : row.gl_iid) != null);
+  if (targets.length === 0 && unreachable.length > 0) {
+    return { sync_skipped: true, reason: 'not_synced', backend, hint: notSyncedHint(unreachable) };
+  }
+  if (targets.length === 0) {
+    return { sync_skipped: true, reason: 'no_remote_iid', backend, hint: 'The issue has no remote iid for the resolved backend; the change is local only.' };
+  }
+  const results = await Promise.all(targets.map(async (t) => ({
+    target: t,
+    result: await syncIssueUpdate(t.cli, t.iid, fields, {
+      spawnFn,
+      cwd: cwdOverride ?? syncCtx.cwd,
+      repoSlug: syncCtx.remoteFor(t.cli)?.slug ?? undefined,
+    }),
+  })));
+  const failed = results.filter((r) => !r.result.ok);
+  if (failed.length === 0) {
+    return { synced: true, backends: targets.map((t) => t.cli) };
+  }
+  for (const f of failed) {
+    serverLog({ event: 'issue_sync_failed', issueId: String(row.id), backend: f.target.cli, reason: f.result.reason, exit_code: f.result.exit_code, stderr: f.result.stderr?.slice(0, 1024), message: f.result.message });
+  }
+  const first = failed[0]!;
+  return {
+    sync_failed: true,
+    reason: first.result.reason,
+    backend: first.target.cli,
+    failed_backends: failed.map((f) => f.target.cli),
+    exit_code: first.result.exit_code,
+    stderr: first.result.stderr?.slice(0, 4096),
+    message: first.result.message,
+    hint: 'The local row is updated; run the underlying gh/glab edit manually to mirror it.',
+  };
+}
+
+const SYNC_RETRY_HINT = 'Try `issue_sync_retry` or run the underlying gh/glab command manually to debug.';
+const SYNC_UNKNOWN_HINT = 'The remote issue may already exist: the create\'s result was lost. Run `issue_sync_retry`; it looks for the issue by its body marker before it creates, so it adopts that issue rather than opening a duplicate. Do not re-create it by hand.';
+
+function syncFailureHint(outcomes: ReadonlyArray<SyncFailure['outcome']>): string {
+  return outcomes.includes('unknown') ? SYNC_UNKNOWN_HINT : SYNC_RETRY_HINT;
+}
+
+interface AdoptionTarget {
+  backend: 'github' | 'gitlab';
+  remoteIid: number;
+  syncCtx: IssueSyncContext | null;
+}
+
 // Remote adoption (#36). Resolve the backend for a remote_iid (explicit arg, or
-// the repo's sole configured remote) and verify the remote issue exists via
-// gh/glab before any local link is persisted. Shared by issue_create's adopt-
-// at-create path and the after-the-fact issue_adopt_remote tool. Returns the
-// resolved backend on success, or a named error on an invalid iid / ambiguous
-// backend / failed remote verification.
-async function verifyAdoptionRemote(
+// the repo's sole configured remote) without spawning gh/glab. Returns a named
+// error on an invalid iid / ambiguous or unresolved backend.
+function resolveAdoptionTarget(
   db: TrajectoryDB,
   issueRepo: string | null,
   remoteBackendArg: 'github' | 'gitlab' | undefined,
   remoteIid: number,
-  spawnFn: SpawnFn | undefined,
-): Promise<{ ok: true; backend: 'github' | 'gitlab'; milestone: string | null; labels: string[] } | { ok: false; error: string }> {
+): { ok: true; target: AdoptionTarget } | { ok: false; error: string } {
   if (!Number.isInteger(remoteIid) || remoteIid <= 0) {
     return { ok: false, error: `invalid_remote_iid: must be a positive integer, got ${String(remoteIid)}` };
   }
@@ -331,6 +562,16 @@ async function verifyAdoptionRemote(
       return { ok: false, error: 'remote_backend_unresolved: repo has no configured remote — pass remote_backend' };
     }
   }
+  return { ok: true, target: { backend, remoteIid, syncCtx } };
+}
+
+// Verify the resolved remote issue exists via gh/glab before any local link is
+// persisted, and read back its milestone and labels.
+async function verifyAdoptionTarget(
+  target: AdoptionTarget,
+  spawnFn: SpawnFn | undefined,
+): Promise<{ ok: true; backend: 'github' | 'gitlab'; milestone: string | null; labels: string[] } | { ok: false; error: string }> {
+  const { backend, remoteIid, syncCtx } = target;
   const cliBackend = backend === 'github' ? 'gh' : 'glab';
   const remote = syncCtx?.remoteFor(cliBackend);
   const verify = await verifyRemoteIssue(cliBackend, remoteIid, {
@@ -347,10 +588,24 @@ async function verifyAdoptionRemote(
   return { ok: true, backend, milestone: verify.milestone ?? null, labels: verify.labels ?? [] };
 }
 
+// Shared by issue_create's adopt-at-create path: resolve, then verify.
+async function verifyAdoptionRemote(
+  db: TrajectoryDB,
+  issueRepo: string | null,
+  remoteBackendArg: 'github' | 'gitlab' | undefined,
+  remoteIid: number,
+  spawnFn: SpawnFn | undefined,
+): Promise<{ ok: true; backend: 'github' | 'gitlab'; milestone: string | null; labels: string[] } | { ok: false; error: string }> {
+  const resolved = resolveAdoptionTarget(db, issueRepo, remoteBackendArg, remoteIid);
+  if (!resolved.ok) return resolved;
+  return verifyAdoptionTarget(resolved.target, spawnFn);
+}
+
 export interface RemoteCloseTarget {
   remote_kind: 'github' | 'gitlab';
   remote_iid: number;
   closed: boolean;
+  skipped?: 'not_synced' | 'repo_unresolved';
 }
 
 export interface RemoteCloseResult {
@@ -363,9 +618,12 @@ export interface RemoteCloseResult {
 // linked to. The local `issues.status='closed'` UPDATE is the caller's
 // responsibility — this is only the remote-sync half, and every remote close
 // goes through `remoteSyncGate`: a gated-off close spawns nothing and leaves one
-// `issue_close_remote_skipped` audit row. Sync failures are logged, never
-// thrown: a remote hiccup must not fail the local close. Shared by
-// `issue_close`, `bro_atomic_close` and `task_recover`.
+// `issue_close_remote_skipped` audit row. A linked remote whose provider has no
+// sync row is never spawned and reports `skipped: 'not_synced'`, or
+// `skipped: 'repo_unresolved'` when the issue's repo resolves to no repos row; `synced` means
+// at least one synced target and every one of them closed. Sync failures are
+// logged, never thrown: a remote hiccup must not fail the local close. Used by
+// `issue_close`; a task close defers the remote to PR merge (GH 3115).
 export async function syncIssueCloseRemotes(
   db: TrajectoryDB,
   dbPath: string,
@@ -386,14 +644,14 @@ export async function syncIssueCloseRemotes(
   if (targets.length === 0) return { synced: false, remotes: [] };
 
   // Issue-scoped sync (#155/#146): resolve cwd + per-backend repo slug from the
-  // issue's repo. When unresolvable, fall back to no explicit cwd/slug — a
-  // best-effort close must not throw (the local close already happened).
+  // issue's repo. When unresolvable no target has a sync row, so nothing is
+  // spawned — a best-effort close must not throw (the local close already happened).
   const closeCtx = resolveIssueSyncContext(db, remoteRow?.repo ?? null);
-  const gate = remoteSyncGate(db, {
+  const gate = await remoteSyncGate(db, {
     repoRemotes: closeCtx
       ? { github: closeCtx.remoteFor('gh') !== null, gitlab: closeCtx.remoteFor('glab') !== null }
       : null,
-    spawnFn: spawnFn ? (cmd, args) => spawnFn(cmd, args, { encoding: 'utf8' }) : undefined,
+    spawnFn: probeSpawn(spawnFn),
   });
   if (!gate.enabled) {
     const reason = gate.reason ?? 'no_backend';
@@ -412,12 +670,20 @@ export async function syncIssueCloseRemotes(
   }
 
   for (const target of targets) {
-    const closeSlug = closeCtx?.remoteFor(target.remote_kind === 'github' ? 'gh' : 'glab')?.slug ?? undefined;
+    const closeRemote = closeCtx?.remoteFor(target.remote_kind === 'github' ? 'gh' : 'glab') ?? null;
+    if (closeCtx === null) {
+      target.skipped = 'repo_unresolved';
+      continue;
+    }
+    if (closeRemote === null) {
+      target.skipped = 'not_synced';
+      continue;
+    }
     const closeResult = await syncIssueClose({
       remote_iid: target.remote_iid,
       remote_kind: target.remote_kind,
-      _cwd: closeCtx?.cwd,
-      _repoSlug: closeSlug,
+      _cwd: closeCtx.cwd,
+      _repoSlug: closeRemote.slug ?? undefined,
       _spawnFn: spawnFn,
     });
     target.closed = closeResult.ok;
@@ -434,7 +700,8 @@ export async function syncIssueCloseRemotes(
       });
     }
   }
-  return { synced: targets.every((t) => t.closed), remotes: targets };
+  const attempted = targets.filter((t) => t.skipped === undefined);
+  return { synced: attempted.length > 0 && attempted.every((t) => t.closed), remotes: targets };
 }
 
 export function issueTools(
@@ -455,13 +722,13 @@ export function issueTools(
           agent: { type: 'string', description: 'Caller agent name' },
           objective: { type: 'string', description: 'Short one-liner summary' },
           description: { type: 'string', description: 'Full issue description: requirements, context, acceptance criteria. Markdown. Gated from SWE for info isolation.' },
-          labels: { type: 'array', items: { type: 'string' }, description: 'Required. Must include at least one priority label AND at least one classification label, drawn from the project\'s configured taxonomy (plugin_config issue_priority_labels / issue_classification_labels) or the generic default (priority: Priority: Urgent|High|Medium|Low; classification: Bug, Feature, Improvement, Docs, Test, Chore). Extra labels are allowed. Applied to the remote issue.' },
+          labels: { type: 'array', items: { type: 'string' }, description: 'Required. Must include at least one priority label AND at least one classification label, drawn from the project\'s configured taxonomy (plugin_config issue_priority_labels / issue_classification_labels) or the generic default (priority: Priority: Urgent|High|Medium|Low; classification: Bug, Feature, Improvement, Docs, Test, Chore), plus exactly one area label when the project configures issue_area_labels (inferred from issue_area_paths when omitted). Extra labels are allowed. Applied to the remote issue.' },
           milestone: { type: 'string', description: 'Optional milestone name (e.g. "v1.2.0"). Persisted on the issue row and set on the remote issue. Omit for no milestone.' },
-          repo: { type: 'string', description: 'Optional repo name (matches a repos row) this issue belongs to. Drives issue-scoped sync (explicit gh --repo / glab -R from that repo\'s remotes). Defaults to the sole/managed repo when exactly one repos row exists.' },
+          repo: { type: 'string', description: 'Optional repo name (matches a repos row) this issue belongs to. Drives issue-scoped sync (explicit gh --repo / glab -R from that repo\'s remotes). Defaults to the sole/managed repo when exactly one repos row exists; required when several exist (repo_required otherwise).' },
           allow_duplicate: { type: 'boolean', description: 'When true, skip the open-issue dedup pre-check and create even if an existing open issue closely matches the objective. Default false: a likely duplicate returns { duplicate: true, duplicate_of } instead of creating.' },
           remote_iid: { type: 'number', description: 'Optional. Adopt an existing remote issue instead of creating one: verifies the remote issue exists, links it, and skips remote creation. A failed verification creates nothing.' },
           remote_backend: { type: 'string', enum: ['github', 'gitlab'], description: 'Optional backend for remote_iid adoption. Defaults to the repo\'s sole configured remote.' },
-          include_description: { type: 'boolean', description: 'Echo the full description in the result (default false). Architect + bro only.' },
+          include_description: { type: 'boolean', description: 'Echo the full description in the result (default false).' },
         },
         required: ['agent', 'objective', 'labels'],
       },
@@ -474,7 +741,7 @@ export function issueTools(
         properties: {
           agent: { type: 'string' },
           issue_id: { type: 'string', description: 'The issue string ID' },
-          include_description: { type: 'boolean', description: 'Whether to include the full description (default false). Architect + bro only.' },
+          include_description: { type: 'boolean', description: 'Include the full description (default false). swe callers never receive it.' },
         },
         required: ['agent', 'issue_id'],
       },
@@ -494,7 +761,8 @@ export function issueTools(
     {
       name: 'issue_close',
       description:
-        'Close an issue locally, then mirror the close to its linked remote. Refuses with issue_has_open_tasks (task ids + statuses) while any task is pending/running/needs_validation/completed, unless cascade=true escalates those tasks first (one task_escalated_by_issue_close audit row each, open agent_runs closed issue_closed). Refuses with tasks_without_review while a closed task has no passing pr-reviewer verdict for its current commit, unless waive_review=true + waive_review_reason records review_gate_waived per task.',
+        'Close an issue locally, then mirror the close to its linked remote. Refuses with issue_has_open_tasks (task ids + statuses) while any task is live, unless cascade (open agent_runs closed issue_closed). ' +
+        'Refuses with tasks_without_review while a closed task has no passing code-reviewer verdict for its current commit, unless waive_review.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -510,7 +778,7 @@ export function issueTools(
           },
           waive_review: {
             type: 'boolean',
-            description: 'When true, close even though closed tasks lack a passing pr-reviewer verdict; writes one review_gate_waived audit row per such task. Requires waive_review_reason.',
+            description: 'When true, close even though closed tasks lack a passing code-reviewer verdict; writes one review_gate_waived audit row per such task. Requires waive_review_reason.',
           },
           waive_review_reason: {
             type: 'string',
@@ -522,7 +790,7 @@ export function issueTools(
     },
     {
       name: 'issue_get_phase',
-      description: "Return the current workflow phase and task counts for an issue. tasks_completed counts closed tasks only; tasks_awaiting_close counts tasks the SWE reported completed that bro has not closed yet. phase is ready_to_close once every task is closed.",
+      description: "An issue's workflow phase and task counts: tasks_completed counts closed tasks only; tasks_awaiting_close counts tasks swe completed that bro has not closed. phase is ready_to_close once every task is closed.",
       inputSchema: {
         type: 'object',
         properties: {
@@ -534,7 +802,7 @@ export function issueTools(
     },
         {
       name: 'issue_list',
-      description: 'List issues ordered by updated_at DESC. Returns a thin index (id, objective, status, created_at, updated_at). Optional fields projection via fields=[\'id\',\'status\',\'objective\']; unknown fields return a named error.',
+      description: 'List issues by updated_at DESC as a thin index (id, objective, status, created_at, updated_at).',
       inputSchema: {
         type: 'object',
         properties: {
@@ -558,37 +826,37 @@ export function issueTools(
     },
     {
       name: 'issue_update_description',
-      description: "Update an issue's description. Used by bro to backfill issues whose descriptions were truncated on import (e.g., from Linear).",
+      description: "Replace an issue's description; issue sync mirrors it to the remote body.",
       inputSchema: {
         type: 'object',
         properties: {
           agent: { type: 'string', enum: ['bro'], description: 'Calling agent identity (bro only)' },
           issue_id: { type: 'string', description: 'Issue ID as string' },
           description: { type: 'string', description: 'Full markdown description (no length cap)' },
-          include_description: { type: 'boolean', description: 'Echo the full description in the result (default false). Architect + bro only.' },
+          include_description: { type: 'boolean', description: 'Echo the full description in the result (default false).' },
         },
         required: ['agent', 'issue_id', 'description'],
       },
     },
     {
       name: 'issue_update',
-      description: "Change an issue's milestone, labels or objective after creation and mirror the change to the linked remote issue when issue sync is on. Bro only. At least one of milestone, labels, objective is required; labels are validated like issue_create (one classification + one priority) and replace the whole set; objective maps to the remote title.",
+      description: "Bro only. Change an issue's milestone, labels and/or objective (at least one) and mirror it to the linked remote when issue sync is on. labels are validated like issue_create and replace the whole set.",
       inputSchema: {
         type: 'object',
         properties: {
           agent: { type: 'string', enum: ['bro'], description: 'Calling agent identity (bro only)' },
           issue_id: { type: 'string', description: 'Issue ID as string' },
           milestone: { type: 'string', description: 'Milestone name; its milestones row is created for the issue repo when missing' },
-          labels: { type: 'array', items: { type: 'string' }, description: 'Full replacement label set; must include one classification and one priority label' },
+          labels: { type: 'array', items: { type: 'string' }, description: 'Full replacement label set; must include one classification and one priority label, plus exactly one area label when the project configures issue_area_labels' },
           objective: { type: 'string', description: 'New objective (the remote issue title)' },
-          include_description: { type: 'boolean', description: 'Echo the full description in the result (default false). Architect + bro only.' },
+          include_description: { type: 'boolean', description: 'Echo the full description in the result (default false).' },
         },
         required: ['agent', 'issue_id'],
       },
     },
     {
       name: 'issue_sync_retry',
-      description: 'Manually retry remote sync for an issue where auto-sync failed. Bro only.',
+      description: "Bro only. Retry a failed remote sync for an issue. It first looks on the remote for the issue's body marker and adopts a match (adopted, duplicates); when that lookup fails it creates nothing (lookup_failed).",
       inputSchema: {
         type: 'object',
         properties: {
@@ -600,7 +868,7 @@ export function issueTools(
     },
     {
       name: 'issue_adopt_remote',
-      description: 'Link an existing local issue to an existing remote issue after verifying it exists. Bro only. Errors if the row is already linked to a different iid; re-adopting the same iid is idempotent.',
+      description: 'Bro only. Link a local issue to a remote issue once verified to exist. Errors when already linked to a different iid; the same iid is a no-op.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -609,14 +877,26 @@ export function issueTools(
           remote_iid: { type: 'number', description: 'Remote issue number to adopt' },
           remote_backend: { type: 'string', enum: ['github', 'gitlab'], description: 'Optional. Defaults to the repo\'s sole configured remote.' },
           repo: { type: 'string', description: 'Optional repo name (matches a repos row) to verify against. Required when the issue has no repo and several repos exist; backfills a null issue repo on success.' },
-          include_description: { type: 'boolean', description: 'Echo the full description in the result (default false). Architect + bro only.' },
+          include_description: { type: 'boolean', description: 'Echo the full description in the result (default false).' },
         },
         required: ['agent', 'issue_id', 'remote_iid'],
       },
     },
     {
+      name: 'issue_reconcile_remote',
+      description: 'Bro only. Close open local issues whose GitHub/GitLab issue is closed and sync GitHub PR rows; read-only on the remote; skipped when remote sync is off. Live-task issues stay open in deferred (rerun later); read failures land in errors.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          agent: { type: 'string', enum: ['bro'], description: 'Calling agent identity (bro only)' },
+          dry_run: { type: 'boolean', description: 'Report what would close or defer and write nothing (default false).' },
+        },
+        required: ['agent'],
+      },
+    },
+    {
       name: 'issue_link',
-      description: 'Record a remote issue linkage (gh_iid/gl_iid) for a manually-mirrored issue. Bro only. Rejects if the backend iid is already set unless force=true.',
+      description: 'Bro only. Record the remote iid (gh_iid/gl_iid) of a manually mirrored issue; refused when it is already set unless force.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -625,7 +905,7 @@ export function issueTools(
           backend: { type: 'string', enum: ['github', 'gitlab'], description: 'Remote backend' },
           iid: { type: 'number', description: 'Remote issue number' },
           force: { type: 'boolean', description: 'Overwrite existing iid if already set (default false)' },
-          include_description: { type: 'boolean', description: 'Echo the full description in the result (default false). Architect + bro only.' },
+          include_description: { type: 'boolean', description: 'Echo the full description in the result (default false).' },
         },
         required: ['agent', 'issue_id', 'backend', 'iid'],
       },
@@ -643,18 +923,33 @@ export function issueTools(
       // labels: passed to remote sync AND persisted on the row (#53) as a JSON
       // array string so issue_sync_retry replays the original validated set
       // instead of re-deriving defaultSyncLabels.
-      const labels = (args['labels'] as string[] | undefined) ?? [];
+      const inference = inferIssueArea(
+        db,
+        (args['labels'] as string[] | undefined) ?? [],
+        [objective, description],
+        options.labelTaxonomy,
+      );
+      if ('error' in inference) return err(inference.error);
+      const { labels, areaInferred } = inference;
       // Mandatory tagging (#93/#777): fail closed before any insert/sync.
       const labelError = validateIssueLabels(db, labels, options.labelTaxonomy);
       if (labelError !== null) {
         return err(labelError);
       }
       // repo (#155): explicit arg, else the sole/managed repo when exactly one
-      // repos row exists. Null for an ambiguous multi-repo install with no
-      // selector — the FK is nullable so the insert still succeeds. Resolved
-      // before the dedup check so dedup can scope to the same repo.
+      // repos row exists. A multi-repo project with no selector is refused
+      // before any write (GH 2709); a zero-repo project stays repo-less.
+      // Resolved before the dedup check so dedup can scope to the same repo.
       const explicitRepo = (args['repo'] as string | undefined) ?? null;
       const issueRepo = explicitRepo ?? resolveRepoForSync(db, null)?.name ?? null;
+      if (issueRepo === null) {
+        const repoNames = db.all<{ name: string }>(`SELECT name FROM repos ORDER BY name`).map((r) => r.name);
+        if (repoNames.length > 1) {
+          return err(
+            `repo_required: ${repoNames.length} repos are registered (${repoNames.join(', ')}) — pass repo= on issue_create to pick one`,
+          );
+        }
+      }
       // Dedup pre-check (#91/#775): unless explicitly overridden, refuse to
       // fork a second open issue for objective-equivalent work. Deterministic
       // token-set Jaccard against OPEN issues in the SAME repo (or repo-less
@@ -735,6 +1030,7 @@ export function issueTools(
         const adoptedPayload: Record<string, unknown> = {
           ...(adoptedRedacted as Record<string, unknown>),
           ...milestoneDefaultFields(milestoneResolution),
+          area_inferred: areaInferred,
         };
         adoptedPayload._adopted = { backend: adoption.backend, remote_iid: remoteIid };
         return ok(adoptedPayload);
@@ -755,6 +1051,7 @@ export function issueTools(
       }
 
       const issueId = rowId.id;
+      const marker = issueSyncMarker(issueId, now);
 
       const syncConfigRow = db.get<{ value_json: string }>(
         `SELECT value_json FROM plugin_config WHERE key = 'issue_sync'`,
@@ -775,7 +1072,7 @@ export function issueTools(
         const remoteProviders = syncCtx
           ? { github: syncCtx.remoteFor('gh') !== null, gitlab: syncCtx.remoteFor('glab') !== null }
           : null;
-        const backend = resolveBackend(syncConfig, remoteProviders, !!spawnFn);
+        const backend = await resolveBackendFor(syncConfig, remoteProviders, probeSpawn(spawnFn));
         if (backend === null) {
           serverLog({ event: 'issue_sync_skip', reason: 'no_remote_configured', issueId });
         } else if (backend !== 'off') {
@@ -790,7 +1087,7 @@ export function issueTools(
               backend,
               hint: issueRepo
                 ? `issue repo "${issueRepo}" has no matching repos row — run /scan or pass a valid repo.`
-                : 'multiple repos registered and no issue repo selected — pass repo= on issue_create.',
+                : 'no repos registered — run /scan to register this repo.',
             };
             const row = db.get<IssueRow>('SELECT * FROM issues WHERE id = ?', [issueId]);
             const issue = decodeIssue(row!);
@@ -798,19 +1095,31 @@ export function issueTools(
             const payload: Record<string, unknown> = {
               ...(redacted as Record<string, unknown>),
               ...milestoneDefaultFields(milestoneResolution),
+              area_inferred: areaInferred,
             };
             payload._sync = syncDiagnostic;
             return ok(payload);
           }
           const syncCwd = syncCtx.cwd;
-          if (backend === 'both') {
+          const reachable = syncedBackends(backend, syncCtx);
+          const createBackend = reachable.length === 1 ? reachable[0]! : backend;
+          if (createBackend === 'both') {
             const ghRemote = syncCtx.remoteFor('gh');
             const glRemote = syncCtx.remoteFor('glab');
             const ghRemoteUrl = ghRemote?.url ?? null;
             const glRemoteUrl = glRemote?.url ?? null;
             const ghBlank = !ghRemoteUrl;
             const glBlank = !glRemoteUrl;
-            if (ghBlank && glBlank) {
+            const unsynced = ghBlank && glBlank ? unsyncedBackends(db, syncCtx, ['gh', 'glab']) : [];
+            if (ghBlank && glBlank && unsynced.length > 0) {
+              serverLog({ event: 'issue_sync_skip', reason: 'not_synced', issueId, backend });
+              syncDiagnostic = {
+                sync_skipped: true,
+                reason: 'not_synced',
+                backend,
+                hint: notSyncedHint(unsynced),
+              };
+            } else if (ghBlank && glBlank) {
               serverLog({ event: 'issue_sync_skip', reason: 'blank_remote_url', issueId, backend });
               syncDiagnostic = {
                 sync_skipped: true,
@@ -825,6 +1134,7 @@ export function issueTools(
                       issueId,
                       title: objective,
                       body: description,
+                      marker,
                       labels,
                       milestone: milestone ?? undefined,
                       _backend: 'gh',
@@ -833,12 +1143,13 @@ export function issueTools(
                       _remoteUrl: ghRemoteUrl ?? undefined,
                       _repoSlug: ghRemote?.slug ?? undefined,
                     })
-                  : Promise.resolve<SyncFailure>({ ok: false, reason: 'no_backend', backend: 'gh', message: 'blank remote URL for gh' }),
+                  : Promise.resolve<SyncFailure>({ ok: false, reason: 'no_backend', outcome: 'failed', backend: 'gh', message: 'blank remote URL for gh' }),
                 !glBlank
                   ? syncIssueCreate({
                       issueId,
                       title: objective,
                       body: description,
+                      marker,
                       labels,
                       milestone: milestone ?? undefined,
                       _backend: 'glab',
@@ -847,7 +1158,7 @@ export function issueTools(
                       _remoteUrl: glRemoteUrl ?? undefined,
                       _repoSlug: glRemote?.slug ?? undefined,
                     })
-                  : Promise.resolve<SyncFailure>({ ok: false, reason: 'no_backend', backend: 'glab', message: 'blank remote URL for glab' }),
+                  : Promise.resolve<SyncFailure>({ ok: false, reason: 'no_backend', outcome: 'failed', backend: 'glab', message: 'blank remote URL for glab' }),
               ]);
               const ghIid = !isSyncFailure(ghResult) && ghResult.remote_kind === 'github'
                 ? ghResult.remote_iid : null;
@@ -855,6 +1166,9 @@ export function issueTools(
                 ? glResult.remote_iid : null;
               const firstSuccess = !isSyncFailure(ghResult) ? ghResult
                 : !isSyncFailure(glResult) ? glResult : null;
+              const failureOutcomes: Partial<Record<'gh' | 'glab', SyncFailure['outcome']>> = {};
+              if (isSyncFailure(ghResult)) failureOutcomes.gh = ghResult.outcome;
+              if (isSyncFailure(glResult)) failureOutcomes.glab = glResult.outcome;
               if (firstSuccess !== null) {
                 db.run(
                   `UPDATE issues SET remote_kind = ?, gh_iid = ?, gl_iid = ?, updated_at = ? WHERE id = ?`,
@@ -863,18 +1177,19 @@ export function issueTools(
               } else {
                 const failures: string[] = [];
                 if (isSyncFailure(ghResult)) {
-                  serverLog({ event: 'issue_sync_failed', issueId, backend: 'gh', reason: ghResult.reason, exit_code: ghResult.exit_code, stderr: ghResult.stderr?.slice(0, 1024), message: ghResult.message });
+                  serverLog({ event: 'issue_sync_failed', issueId, backend: 'gh', reason: ghResult.reason, outcome: ghResult.outcome, exit_code: ghResult.exit_code, stderr: ghResult.stderr?.slice(0, 1024), message: ghResult.message });
                   failures.push('gh');
                 }
                 if (isSyncFailure(glResult)) {
-                  serverLog({ event: 'issue_sync_failed', issueId, backend: 'glab', reason: glResult.reason, exit_code: glResult.exit_code, stderr: glResult.stderr?.slice(0, 1024), message: glResult.message });
+                  serverLog({ event: 'issue_sync_failed', issueId, backend: 'glab', reason: glResult.reason, outcome: glResult.outcome, exit_code: glResult.exit_code, stderr: glResult.stderr?.slice(0, 1024), message: glResult.message });
                   failures.push('glab');
                 }
                 syncDiagnostic = {
                   sync_failed: true,
                   reason: 'both_remotes_failed',
                   backends: failures,
-                  hint: 'Try `issue_sync_retry` or run the underlying gh/glab command manually to debug.',
+                  outcomes: failureOutcomes,
+                  hint: syncFailureHint(Object.values(failureOutcomes)),
                 };
               }
               if (ghIid !== null || glIid !== null) {
@@ -885,9 +1200,12 @@ export function issueTools(
                   syncDiagnostic = {
                     sync_partial: true,
                     failed_backends: partial,
+                    outcomes: failureOutcomes,
                     gh_iid: ghIid,
                     gl_iid: glIid,
-                    hint: 'Try `issue_sync_retry` to retry the failed remote.',
+                    hint: Object.values(failureOutcomes).includes('unknown')
+                      ? SYNC_UNKNOWN_HINT
+                      : 'Try `issue_sync_retry` to retry the failed remote.',
                   };
                 }
               }
@@ -910,14 +1228,22 @@ export function issueTools(
               }
             }
           } else {
-            const remote = syncCtx.remoteFor(backend);
+            const remote = syncCtx.remoteFor(createBackend);
             const remoteUrl = remote?.url ?? null;
-            if (!remoteUrl) {
-              serverLog({ event: 'issue_sync_skip', reason: 'blank_remote_url', issueId, backend });
+            if (!remoteUrl && unsyncedBackends(db, syncCtx, [createBackend]).length > 0) {
+              serverLog({ event: 'issue_sync_skip', reason: 'not_synced', issueId, backend: createBackend });
+              syncDiagnostic = {
+                sync_skipped: true,
+                reason: 'not_synced',
+                backend: createBackend,
+                hint: notSyncedHint([createBackend]),
+              };
+            } else if (!remoteUrl) {
+              serverLog({ event: 'issue_sync_skip', reason: 'blank_remote_url', issueId, backend: createBackend });
               syncDiagnostic = {
                 sync_skipped: true,
                 reason: 'blank_remote_url',
-                backend,
+                backend: createBackend,
                 hint: 'Configure remote URLs via /onboard before syncing issues.',
               };
             } else {
@@ -925,9 +1251,10 @@ export function issueTools(
                 issueId,
                 title: objective,
                 body: description,
+                marker,
                 labels,
                 milestone: milestone ?? undefined,
-                _backend: backend,
+                _backend: createBackend,
                 _spawnFn: spawnFn,
                 _cwd: syncCwd,
                 _remoteUrl: remoteUrl ?? undefined,
@@ -956,6 +1283,7 @@ export function issueTools(
                   issueId,
                   backend,
                   reason: syncResult.reason,
+                  outcome: syncResult.outcome,
                   exit_code: syncResult.exit_code,
                   stderr: syncResult.stderr?.slice(0, 1024),
                   message: syncResult.message,
@@ -963,12 +1291,13 @@ export function issueTools(
                 syncDiagnostic = {
                   sync_failed: true,
                   reason: syncResult.reason,
+                  outcome: syncResult.outcome,
                   backend: syncResult.backend,
                   exit_code: syncResult.exit_code,
                   stderr: syncResult.stderr?.slice(0, 4096),
                   stdout: syncResult.stdout?.slice(0, 4096),
                   message: syncResult.message,
-                  hint: 'Try `issue_sync_retry` or run the underlying gh/glab command manually to debug.',
+                  hint: syncFailureHint([syncResult.outcome]),
                 };
               }
             }
@@ -1005,6 +1334,7 @@ export function issueTools(
       const payload: Record<string, unknown> = {
         ...(redacted as Record<string, unknown>),
         ...milestoneDefaultFields(milestoneResolution),
+        area_inferred: areaInferred,
       };
       if (syncDiagnostic) payload._sync = syncDiagnostic;
       return ok(payload);
@@ -1083,8 +1413,8 @@ export function issueTools(
       if (unreviewed.length > 0 && !waiveReview) {
         return refusal('tasks_without_review', {
           message:
-            `Issue ${issueId} has closed tasks with no passing pr-reviewer verdict for their current commit. ` +
-            `Run pr-reviewer, or pass waive_review=true with waive_review_reason="<why>".`,
+            `Issue ${issueId} has closed tasks with no passing code-reviewer verdict for their current commit. ` +
+            `Run code-reviewer, or pass waive_review=true with waive_review_reason="<why>".`,
           tasks: unreviewed.map((t) => ({ task_id: t.id, commit_sha: t.commit_sha })),
         });
       }
@@ -1229,14 +1559,17 @@ export function issueTools(
       const issueId = requireArg(args, 'issue_id') as string;
       const description = requireArg(args, 'description') as string;
       const includeDescription = (args['include_description'] as boolean | undefined) ?? false;
+      // _spawnFn / _cwd: test-only injection points; not in inputSchema
+      const spawnFn = (args['_spawnFn'] as SpawnFn | undefined) ?? undefined;
+      const cwdOverride = args['_cwd'] as string | undefined;
 
       const MAX_DESCRIPTION_BYTES = 1024 * 1024; // 1MB
       if (Buffer.byteLength(description, 'utf8') > MAX_DESCRIPTION_BYTES) {
         return err('description exceeds 1MB limit');
       }
 
-      const existing = db.get<{ id: number }>('SELECT id FROM issues WHERE id = ?', [issueId]);
-      if (!existing) {
+      const row = db.get<IssueRow>('SELECT * FROM issues WHERE id = ?', [issueId]);
+      if (!row) {
         return err(`not_found: issue ${issueId}`);
       }
 
@@ -1246,8 +1579,19 @@ export function issueTools(
         [description, now, issueId],
       );
 
+      const syncDiagnostic = await mirrorIssueEdit(
+        db,
+        row,
+        { body: description, marker: issueSyncMarker(row.id, row.created_at) },
+        spawnFn,
+        cwdOverride,
+      );
+
       const updated = db.get<IssueRow>('SELECT * FROM issues WHERE id = ?', [issueId]);
-      return ok(redactIssue(decodeIssue(updated!), agent, { include_description: includeDescription }));
+      return ok({
+        ...(redactIssue(decodeIssue(updated!), agent, { include_description: includeDescription }) as Record<string, unknown>),
+        _sync: syncDiagnostic,
+      });
     })),
 
     issue_update: requireRoles('issue_update', ['bro'], wrapHandler(async (args) => {
@@ -1333,83 +1677,16 @@ export function issueTools(
         created_at: now,
       });
 
-      let syncDiagnostic: Record<string, unknown> | undefined;
-      if (row.gh_iid == null && row.gl_iid == null) {
-        syncDiagnostic = { sync_skipped: true, reason: 'no_remote_iid', hint: 'The issue has no gh_iid/gl_iid; the change is local only.' };
-      } else {
-        const syncConfigRow = db.get<{ value_json: string }>(
-          `SELECT value_json FROM plugin_config WHERE key = 'issue_sync'`,
-        );
-        const syncConfig: string = syncConfigRow
-          ? (JSON.parse(syncConfigRow.value_json) as string)
-          : 'off';
-        if (syncConfig === 'off') {
-          syncDiagnostic = { sync_skipped: true, reason: 'issue_sync_off', hint: 'The change is local only; enable issue_sync to mirror it.' };
-        } else {
-          const syncCtx = resolveIssueSyncContext(db, row.repo);
-          const remoteProviders = syncCtx
-            ? { github: syncCtx.remoteFor('gh') !== null, gitlab: syncCtx.remoteFor('glab') !== null }
-            : null;
-          const backend = resolveBackend(syncConfig, remoteProviders, !!spawnFn);
-          if (backend === null || backend === 'off') {
-            syncDiagnostic = { sync_skipped: true, reason: 'no_remote_configured', hint: 'The change is local only.' };
-          } else if (syncCtx === null) {
-            syncDiagnostic = {
-              sync_failed: true,
-              reason: 'unresolvable_repo',
-              repo: row.repo,
-              backend,
-              hint: row.repo
-                ? `issue repo "${row.repo}" has no matching repos row — run /scan.`
-                : 'multiple repos registered and the issue has no repo.',
-            };
-          } else {
-            const fields: { milestone?: string; labels?: { add: string[]; remove: string[] }; title?: string } = {};
-            if (milestoneArg !== undefined) fields.milestone = milestoneArg;
-            if (labelsArg !== undefined) {
-              fields.labels = {
-                add: labelsArg.filter((l) => !previousLabels.includes(l)),
-                remove: previousLabels.filter((l) => !labelsArg.includes(l)),
-              };
-            }
-            if (objectiveArg !== undefined) fields.title = objectiveArg;
-            const targets: Array<{ cli: 'gh' | 'glab'; iid: number }> = [];
-            if ((backend === 'gh' || backend === 'both') && row.gh_iid != null) targets.push({ cli: 'gh', iid: row.gh_iid });
-            if ((backend === 'glab' || backend === 'both') && row.gl_iid != null) targets.push({ cli: 'glab', iid: row.gl_iid });
-            if (targets.length === 0) {
-              syncDiagnostic = { sync_skipped: true, reason: 'no_remote_iid', backend, hint: 'The issue has no remote iid for the resolved backend; the change is local only.' };
-            } else {
-              const results = await Promise.all(targets.map(async (t) => ({
-                target: t,
-                result: await syncIssueUpdate(t.cli, t.iid, fields, {
-                  spawnFn,
-                  cwd: cwdOverride ?? syncCtx.cwd,
-                  repoSlug: syncCtx.remoteFor(t.cli)?.slug ?? undefined,
-                }),
-              })));
-              const failed = results.filter((r) => !r.result.ok);
-              if (failed.length === 0) {
-                syncDiagnostic = { synced: true, backends: targets.map((t) => t.cli) };
-              } else {
-                for (const f of failed) {
-                  serverLog({ event: 'issue_sync_failed', issueId, backend: f.target.cli, reason: f.result.reason, exit_code: f.result.exit_code, stderr: f.result.stderr?.slice(0, 1024), message: f.result.message });
-                }
-                const first = failed[0]!;
-                syncDiagnostic = {
-                  sync_failed: true,
-                  reason: first.result.reason,
-                  backend: first.target.cli,
-                  failed_backends: failed.map((f) => f.target.cli),
-                  exit_code: first.result.exit_code,
-                  stderr: first.result.stderr?.slice(0, 4096),
-                  message: first.result.message,
-                  hint: 'The local row is updated; run the underlying gh/glab edit manually to mirror it.',
-                };
-              }
-            }
-          }
-        }
+      const fields: SyncIssueUpdateFields = {};
+      if (milestoneArg !== undefined) fields.milestone = milestoneArg;
+      if (labelsArg !== undefined) {
+        fields.labels = {
+          add: labelsArg.filter((l) => !previousLabels.includes(l)),
+          remove: previousLabels.filter((l) => !labelsArg.includes(l)),
+        };
       }
+      if (objectiveArg !== undefined) fields.title = objectiveArg;
+      const syncDiagnostic = await mirrorIssueEdit(db, row, fields, spawnFn, cwdOverride);
 
       const updated = db.get<IssueRow>('SELECT * FROM issues WHERE id = ?', [issueId]);
       return ok({
@@ -1446,7 +1723,7 @@ export function issueTools(
       const retryRemotes = retryCtx
         ? { github: retryCtx.remoteFor('gh') !== null, gitlab: retryCtx.remoteFor('glab') !== null }
         : null;
-      const backend = resolveBackend(syncConfig, retryRemotes, !!spawnFn);
+      const backend = await resolveBackendFor(syncConfig, retryRemotes, probeSpawn(spawnFn));
       if (backend === null || backend === 'off') {
         return ok({ skipped: true, reason: 'no remote backend configured' });
       }
@@ -1475,8 +1752,14 @@ export function issueTools(
         if (retryTargets.length === 0) {
           return ok({ action: 'close', success: false, error: { reason: 'no_remote_iid' } });
         }
+        const syncedTargets = retryTargets.filter(
+          (t) => retryCtx.remoteFor(t.remote_kind === 'github' ? 'gh' : 'glab') !== null,
+        );
+        if (syncedTargets.length === 0) {
+          return ok({ action: 'close', success: true, skipped: true, reason: 'not_synced' });
+        }
         const closeErrors: unknown[] = [];
-        for (const target of retryTargets) {
+        for (const target of syncedTargets) {
           const closeResult = await syncIssueClose({
             remote_iid: target.remote_iid,
             remote_kind: target.remote_kind,
@@ -1505,16 +1788,16 @@ export function issueTools(
       // resolution. Prevents duplicate remote creates when one backend already
       // succeeded in a prior attempt.
       const retryCwd = retryCtx.cwd;
-      const createTargets: Array<'gh' | 'glab'> = [];
-      if (backend === 'gh' || backend === 'both') {
-        if (row.gh_iid == null) {
-          createTargets.push('gh');
-        }
+      const reachable = syncedBackends(backend, retryCtx);
+      if (reachable.length === 0) {
+        return ok({ action: 'create', success: true, skipped: true, reason: 'not_synced' });
       }
-      if (backend === 'glab' || backend === 'both') {
-        if (row.gl_iid == null) {
-          createTargets.push('glab');
-        }
+      const createTargets: Array<'gh' | 'glab'> = [];
+      if (reachable.includes('gh') && row.gh_iid == null) {
+        createTargets.push('gh');
+      }
+      if (reachable.includes('glab') && row.gl_iid == null) {
+        createTargets.push('glab');
       }
 
       if (createTargets.length === 0) {
@@ -1539,14 +1822,59 @@ export function issueTools(
         }
       }
 
+      // Fail closed against duplicates (GH 1863): an earlier create whose
+      // result was lost may have made the remote issue, so look for its body
+      // marker first and adopt a match; when the lookup itself fails, create
+      // nothing.
+      const marker = issueSyncMarker(row.id, row.created_at);
       const createErrors: unknown[] = [];
+      const adoptions: Array<{ backend: 'gh' | 'glab'; remote_iid: number; duplicates: number[] }> = [];
       let lastSuccess: { remote_iid: number; remote_kind: 'github' | 'gitlab' } | null = null;
       for (const target of createTargets) {
         const retryRemote = retryCtx.remoteFor(target);
+        const lookup = await findIssuesByMarker(target, marker, {
+          spawnFn,
+          cwd: retryCwd,
+          repoSlug: retryRemote?.slug ?? undefined,
+        });
+        if (!lookup.ok) {
+          createErrors.push({
+            backend: target,
+            reason: 'lookup_failed',
+            lookup_reason: lookup.reason,
+            exit_code: lookup.exit_code,
+            stderr: lookup.stderr?.slice(0, 4096),
+            message: lookup.message,
+            hint: 'Could not check the remote for an issue an earlier create may have made, so nothing was created. Fix the gh/glab access and retry.',
+          });
+          continue;
+        }
+        if (lookup.iids.length > 0) {
+          const adoptedIid = lookup.iids[0]!;
+          const duplicates = lookup.iids.slice(1);
+          const remoteKind = target === 'gh' ? 'github' : 'gitlab';
+          const adoptNow = nowISO();
+          db.run(
+            `UPDATE issues SET remote_kind = COALESCE(remote_kind, ?), gh_iid = COALESCE(gh_iid, ?), gl_iid = COALESCE(gl_iid, ?), updated_at = ? WHERE id = ?`,
+            [remoteKind, target === 'gh' ? adoptedIid : null, target === 'glab' ? adoptedIid : null, adoptNow, issueId],
+          );
+          insertAudit(db, {
+            issue_id: row.id,
+            from_node: 'executor',
+            event_type: 'issue_adopted',
+            summary: `issue ${row.id} adopted ${remoteKind} #${adoptedIid} found by its sync marker`,
+            content_json: JSON.stringify({ issue_id: row.id, backend: remoteKind, remote_iid: adoptedIid, via: 'issue_sync_retry' }),
+            created_at: adoptNow,
+          });
+          adoptions.push({ backend: target, remote_iid: adoptedIid, duplicates });
+          lastSuccess = { remote_iid: adoptedIid, remote_kind: remoteKind };
+          continue;
+        }
         const syncResult = await syncIssueCreate({
           issueId: row.id,
           title: issue.objective,
           body: row.description,
+          marker,
           labels: retryLabels,
           milestone: row.milestone ?? undefined,
           _backend: target,
@@ -1567,6 +1895,7 @@ export function issueTools(
           createErrors.push({
             backend: syncResult.backend,
             reason: syncResult.reason,
+            outcome: syncResult.outcome,
             exit_code: syncResult.exit_code,
             stderr: syncResult.stderr?.slice(0, 4096),
             stdout: syncResult.stdout?.slice(0, 4096),
@@ -1575,11 +1904,16 @@ export function issueTools(
         }
       }
 
+      const adoptionFields = adoptions.length === 0 ? {} : {
+        adopted: true,
+        duplicates: adoptions.flatMap((a) => a.duplicates),
+        adoptions,
+      };
       if (createErrors.length === 0 && lastSuccess !== null) {
-        return ok({ action: 'create', success: true, remote_iid: lastSuccess.remote_iid, remote_kind: lastSuccess.remote_kind });
+        return ok({ action: 'create', success: true, remote_iid: lastSuccess.remote_iid, remote_kind: lastSuccess.remote_kind, ...adoptionFields });
       }
       if (lastSuccess !== null) {
-        return ok({ action: 'create', success: true, partial: true, errors: createErrors, remote_iid: lastSuccess.remote_iid, remote_kind: lastSuccess.remote_kind });
+        return ok({ action: 'create', success: true, partial: true, errors: createErrors, remote_iid: lastSuccess.remote_iid, remote_kind: lastSuccess.remote_kind, ...adoptionFields });
       }
       return ok({
         action: 'create',
@@ -1664,18 +1998,24 @@ export function issueTools(
         }
       }
 
-      const adoption = await verifyAdoptionRemote(db, adoptRepo, remoteBackendArg, remoteIid, spawnFn);
-      if (!adoption.ok) {
-        return err(adoption.error);
+      const resolved = resolveAdoptionTarget(db, adoptRepo, remoteBackendArg, remoteIid);
+      if (!resolved.ok) {
+        return err(resolved.error);
       }
 
       // Conflict: an existing link for the same backend to a DIFFERENT iid is a
-      // hard error; re-adopting the same iid is idempotent.
-      const existingIid = adoption.backend === 'github' ? row.gh_iid : row.gl_iid;
+      // hard error, checked before any gh/glab spawn; re-adopting the same iid
+      // is idempotent.
+      const existingIid = resolved.target.backend === 'github' ? row.gh_iid : row.gl_iid;
       if (existingIid != null && existingIid !== remoteIid) {
-        return err(`already_linked: issue ${issueId} already has a ${adoption.backend} link (#${existingIid}); re-adopt is only idempotent for the same iid`);
+        return err(`already_linked: issue ${issueId} already has a ${resolved.target.backend} link (#${existingIid}); re-adopt is only idempotent for the same iid`);
       }
       const idempotent = existingIid === remoteIid;
+
+      const adoption = await verifyAdoptionTarget(resolved.target, spawnFn);
+      if (!adoption.ok) {
+        return err(adoption.error);
+      }
 
       const now = nowISO();
       const ghIid = adoption.backend === 'github' ? remoteIid : null;
@@ -1715,6 +2055,18 @@ export function issueTools(
 
       const updated = db.get<IssueRow>('SELECT * FROM issues WHERE id = ?', [issueId]);
       return ok({ adopted: true, backend: adoption.backend, remote_iid: remoteIid, idempotent, issue: redactIssue(decodeIssue(updated!), agent, { include_description: includeDescription }) });
+    })),
+
+    issue_reconcile_remote: requireRoles('issue_reconcile_remote', ['bro'], wrapHandler(async (args) => {
+      const dryRun = args['dry_run'];
+      if (dryRun !== undefined && typeof dryRun !== 'boolean') {
+        return err('invalid_dry_run: dry_run must be a boolean');
+      }
+      // _spawnFn: test-only injection point; not in inputSchema
+      const spawnFn = (args['_spawnFn'] as SpawnFn | undefined) ?? undefined;
+      const opts = { dryRun: dryRun === true, _spawnFn: spawnFn };
+      const closes = await reconcileRemoteCloses(db, opts);
+      return ok({ ...closes, prs: await syncRemotePrs(db, opts) });
     })),
 
   };

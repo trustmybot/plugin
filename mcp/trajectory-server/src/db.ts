@@ -1,4 +1,4 @@
-import { copyFileSync, readFileSync, readdirSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { basename, join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
@@ -8,15 +8,18 @@ import {
   serverLog as defaultServerLog,
 } from './logger.js';
 import {
-  assertSafeProjectWritePath,
   resolveClaudeDbPath,
   resolveClaudePluginName,
   resolveClaudePluginVersion,
 } from './platform.js';
 import { AUDIT_EVENT_TYPES } from './audit-events.js';
 import { parseLegacyRemotes, primaryIndex, remoteProvider } from './repos/remotes.js';
+import { isDefaultTestPath } from './utils/test-paths.js';
+import { sqlText, taskStatusUpdateSql } from './task-status.js';
 
-export const TARGET_SCHEMA_VERSION = 40;
+export const TARGET_SCHEMA_VERSION = 76;
+
+const BUSY_TIMEOUT_MS = 5000;
 
 /**
  * Resolve the plugin name from CLAUDE_PLUGIN_ROOT's manifest.
@@ -47,7 +50,7 @@ export function resolvePluginVersion(env: NodeJS.ProcessEnv = process.env): stri
 /**
  * Resolve the trajectory DB path: the DB found by `findExistingClaudeDbUp`
  * (platform.ts), else a fresh-init path under `CLAUDE_PROJECT_DIR` (or cwd). The rule is
- * documented in docs/reference/TRAJECTORY_DB_LOCATION.md.
+ * documented in docs/architecture/MEMORY.md#where-the-trajectory-db-lives.
  */
 export function resolveDbPath(opts?: {
   env?: NodeJS.ProcessEnv;
@@ -67,15 +70,22 @@ export interface TrajectoryDBDependencies {
   readonly pluginVersion: string | null;
   readonly serverLog: TrajectoryLog;
   readonly sqlLog: TrajectoryLog;
-  /** Canonical project root for Codex-bound persistent databases. */
-  readonly trustedProjectRoot?: string;
+}
+
+export interface TrajectoryDBOptions {
+  /**
+   * Upgrade an older-schema DB in place. Only the trajectory-server entries
+   * pass true; any other opener of an older DB throws and changes nothing.
+   */
+  readonly migrate?: boolean;
 }
 
 export class TrajectoryDB {
   private db: DatabaseSync;
-  private readonly pluginVersion: string | null;
+  readonly pluginVersion: string | null;
   private readonly serverLog: TrajectoryLog;
   private readonly sqlLog: TrajectoryLog;
+  private readonly migrate: boolean;
   readonly dbPath: string;
 
   /**
@@ -87,7 +97,11 @@ export class TrajectoryDB {
    */
   readonly legacyNoPluginMeta: boolean = false;
 
-  constructor(dbPath: string, dependencies?: TrajectoryDBDependencies) {
+  constructor(
+    dbPath: string,
+    dependencies?: TrajectoryDBDependencies,
+    options: TrajectoryDBOptions = {},
+  ) {
     // node:sqlite is part of Node's stdlib (>=22). Behind --experimental-sqlite
     // on 22.x, stable on 24+. The plugin's .mcp.json passes --experimental-sqlite
     // unconditionally — it's required on 22 and a no-op on 24+.
@@ -97,25 +111,16 @@ export class TrajectoryDB {
     this.pluginVersion = resolvedDependencies.pluginVersion;
     this.serverLog = resolvedDependencies.serverLog;
     this.sqlLog = resolvedDependencies.sqlLog;
-    if (
-      dbPath !== ':memory:' &&
-      resolvedDependencies.trustedProjectRoot !== undefined
-    ) {
-      assertSafeProjectWritePath(
-        resolvedDependencies.trustedProjectRoot,
-        dbPath,
-        'Trajectory database',
-        'file',
-      );
-    }
+    this.migrate = options.migrate === true;
     this.db = new DatabaseSync(dbPath);
     try {
-      this.db.exec('PRAGMA journal_mode = WAL');
-      this.db.exec('PRAGMA foreign_keys = ON');
-      this.db.exec('PRAGMA busy_timeout = 5000');
+      // busy_timeout comes first so every lock taken from here on waits for it.
+      // The WAL switch is the one statement before BEGIN IMMEDIATE that takes a
+      // lock, and its SHARED→EXCLUSIVE upgrade bypasses the busy handler.
+      this.db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
+      if (!this.migrate) this.refuseUnsupportedVersionBeforeWrite();
+      execRetryingLockUpgrade(this.db, 'PRAGMA journal_mode = WAL');
       this.legacyNoPluginMeta = this.applySchema();
-      this.syncPluginVersion();
-      this.syncBuiltinVersions();
     } catch (error) {
       try {
         this.db.close();
@@ -126,10 +131,64 @@ export class TrajectoryDB {
     }
   }
 
+  /**
+   * A non-migrating opener refuses an older or newer schema before anything
+   * writes: the WAL switch rewrites the header of a rollback-journal DB, so
+   * the version is read first and the refusal leaves the file byte-identical.
+   * applySchemaLocked repeats the check under the write lock.
+   */
+  private refuseUnsupportedVersionBeforeWrite(): void {
+    const pluginMetaExists = this.db
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='plugin_meta'")
+      .get();
+    if (pluginMetaExists === undefined) return;
+    const versionRow = this.db
+      .prepare('SELECT schema_version FROM plugin_meta LIMIT 1')
+      .get() as { schema_version: number } | undefined;
+    if (versionRow !== undefined) assertOpenableVersion(versionRow.schema_version, false);
+  }
+
+  /**
+   * Applies schema.sql, migrating first when the stored version is behind, and
+   * stamps the plugin version — all under one BEGIN IMMEDIATE so concurrent
+   * cold starts serialise: the first process migrates, the rest re-read the
+   * version inside the lock and find it current. Table-rebuild migrations need
+   * foreign_keys OFF, and the pragma is a no-op inside a transaction, so it is
+   * switched off around the lock (the Django SQLite schema-editor pattern);
+   * each rebuild still runs its own foreign_key_check before it is released.
+   */
   private applySchema(): boolean {
     const schemaDir = dirname(fileURLToPath(import.meta.url));
     const sql = readFileSync(join(schemaDir, 'schema.sql'), 'utf8');
 
+    this.db.exec('PRAGMA foreign_keys = OFF');
+    let outcome: { isLegacy: boolean; migratedFrom: number | null };
+    try {
+      outcome = withImmediateTransaction(this.db, () => {
+        const applied = this.applySchemaLocked(sql, schemaDir);
+        this.syncPluginVersion();
+        this.syncBuiltinVersions();
+        return applied;
+      });
+    } finally {
+      this.db.exec('PRAGMA foreign_keys = ON');
+    }
+    if (outcome.migratedFrom !== null) {
+      this.serverLog({
+        kind: 'schema_migrated',
+        level: 'info',
+        db_path: this.dbPath,
+        from_version: outcome.migratedFrom,
+        to_version: TARGET_SCHEMA_VERSION,
+      });
+    }
+    return outcome.isLegacy;
+  }
+
+  private applySchemaLocked(
+    sql: string,
+    schemaDir: string,
+  ): { isLegacy: boolean; migratedFrom: number | null } {
     const applyEvalIfNeeded = (): void => {
       if (process.env['TMB_EVAL_MODE'] === '1') {
         const evalSql = readFileSync(join(schemaDir, 'schema-eval.sql'), 'utf8');
@@ -181,7 +240,7 @@ export class TrajectoryDB {
       this.db.exec(sql);
       applyEvalIfNeeded();
       verifySeed();
-      return isLegacy;
+      return { isLegacy, migratedFrom: null };
     }
 
     const versionRow = this.db
@@ -194,19 +253,14 @@ export class TrajectoryDB {
       this.db.exec(sql);
       applyEvalIfNeeded();
       verifySeed();
-      return false;
+      return { isLegacy: false, migratedFrom: null };
     }
 
     const storedVersion = versionRow.schema_version;
-
-    if (storedVersion > TARGET_SCHEMA_VERSION) {
-      throw new Error(
-        `TrajectoryDB: stored schema_version ${storedVersion} is newer than code's max ${TARGET_SCHEMA_VERSION}; downgrade not supported. Use a newer plugin version, or restore the .bak file from before the upgrade.`,
-      );
-    }
+    assertOpenableVersion(storedVersion, this.migrate);
 
     if (storedVersion < TARGET_SCHEMA_VERSION) {
-      backupDbBeforeMigration(this.db, this.dbPath, TARGET_SCHEMA_VERSION);
+      backupDbBeforeMigration(this.dbPath, TARGET_SCHEMA_VERSION);
       runMigrations(this.db, storedVersion, TARGET_SCHEMA_VERSION);
       this.db.exec(sql);
       this.db
@@ -214,25 +268,24 @@ export class TrajectoryDB {
         .run(TARGET_SCHEMA_VERSION);
       applyEvalIfNeeded();
       verifySeed();
-      return false;
+      return { isLegacy: false, migratedFrom: storedVersion };
     }
 
     // storedVersion === TARGET_SCHEMA_VERSION — idempotent reapply.
     this.db.exec(sql);
     applyEvalIfNeeded();
     verifySeed();
-    return false;
+    return { isLegacy: false, migratedFrom: null };
   }
 
+  /**
+   * Runs inside applySchema's BEGIN IMMEDIATE, so the write lock is already
+   * held (acquired under busy_timeout) and the UPDATE cannot hit SQLITE_BUSY.
+   * Any failure is logged and fails the open rather than passing as success.
+   */
   private syncPluginVersion(): void {
     if (!this.pluginVersion) return;
-    try {
-      this.db
-        .prepare(`UPDATE plugin_meta SET plugin_version = ? WHERE id = 1`)
-        .run(this.pluginVersion);
-    } catch {
-      // Silent skip — leave existing value unchanged.
-    }
+    this.runVersionSync('plugin_meta', `UPDATE plugin_meta SET plugin_version = ? WHERE id = 1`);
   }
 
   /**
@@ -245,12 +298,22 @@ export class TrajectoryDB {
    */
   private syncBuiltinVersions(): void {
     if (!this.pluginVersion) return;
+    this.runVersionSync('cheatcodes', `UPDATE cheatcodes SET version = ? WHERE origin = 'builtin'`);
+  }
+
+  private runVersionSync(target: string, sql: string): void {
     try {
-      this.db
-        .prepare(`UPDATE cheatcodes SET version = ? WHERE origin = 'builtin'`)
-        .run(this.pluginVersion);
-    } catch {
-      // Silent skip — a DB without the cheatcodes table leaves builtins untouched.
+      this.db.prepare(sql).run(this.pluginVersion);
+    } catch (err) {
+      this.serverLog({
+        kind: 'plugin_version_sync_failed',
+        level: 'error',
+        db_path: this.dbPath,
+        target,
+        plugin_version: this.pluginVersion,
+        message: err instanceof Error ? err.message : String(err),
+      });
+      throw err;
     }
   }
 
@@ -340,25 +403,12 @@ export class TrajectoryDB {
   }
 
   /**
-   * Wraps `fn` in a SQLite transaction. better-sqlite3 had a built-in
-   * `db.transaction(fn)` helper; node:sqlite does not, so we issue
-   * BEGIN/COMMIT/ROLLBACK explicitly.
+   * Wraps `fn` in a BEGIN IMMEDIATE transaction (a SAVEPOINT when nested).
+   * node:sqlite has no `db.transaction(fn)` helper, so BEGIN/COMMIT/ROLLBACK
+   * are issued explicitly.
    */
   transaction<T>(fn: () => T): T {
-    this.db.exec('BEGIN');
-    try {
-      const result = fn();
-      this.db.exec('COMMIT');
-      return result;
-    } catch (err) {
-      try {
-        this.db.exec('ROLLBACK');
-      } catch {
-        // ROLLBACK can fail if the txn was already broken; surface the
-        // original error, not the rollback error.
-      }
-      throw err;
-    }
+    return withImmediateTransaction(this.db, fn);
   }
 
   get isOpen(): boolean {
@@ -399,7 +449,6 @@ function resolveDependencies(
     pluginVersion: dependencies.pluginVersion,
     serverLog: noThrowTrajectoryLog(dependencies.serverLog),
     sqlLog: noThrowTrajectoryLog(dependencies.sqlLog),
-    trustedProjectRoot: dependencies.trustedProjectRoot,
   };
 }
 
@@ -425,6 +474,9 @@ export type RepoRow = {
   target_branch: string | null;
   branching_model: string | null;
   protected_branches: string | null;
+  indexed_commit: string | null;
+  indexed_stamp: string | null;
+  mode: 'truest' | 'agile' | 'exempt' | null;
 };
 
 export type CheatcodeRow = {
@@ -469,8 +521,103 @@ export function resolveRepoByPath(db: TrajectoryDB, gitRoot: string): RepoRow | 
 }
 
 
+const transactionDepth = new WeakMap<DatabaseSync, number>();
+
+const SQLITE_BUSY = 5;
+const backoffCell = new Int32Array(new SharedArrayBuffer(4));
+
+function isBusyError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const errcode = (err as Error & { errcode?: unknown }).errcode;
+  return (
+    (typeof errcode === 'number' && (errcode & 0xff) === SQLITE_BUSY) ||
+    err.message.includes('database is locked')
+  );
+}
+
+function assertOpenableVersion(storedVersion: number, migrate: boolean): void {
+  if (storedVersion > TARGET_SCHEMA_VERSION) {
+    throw new Error(
+      `TrajectoryDB: stored schema_version ${storedVersion} is newer than code's max ${TARGET_SCHEMA_VERSION}; downgrade not supported. Use a newer plugin version, or restore the .bak file from before the upgrade.`,
+    );
+  }
+  if (storedVersion < TARGET_SCHEMA_VERSION && !migrate) {
+    throw new Error(
+      `TrajectoryDB: schema v${storedVersion} is older than this code's v${TARGET_SCHEMA_VERSION}; only the trajectory-server migrates the DB. Open a Claude Code session to upgrade it, or point TRAJECTORY_DB_PATH at a copy.`,
+    );
+  }
+}
+
+/**
+ * Runs a statement that reads under SHARED and then needs EXCLUSIVE outside a
+ * transaction, such as `PRAGMA journal_mode = WAL` on a fresh file. When two
+ * connections both hold SHARED and want the upgrade, SQLite returns
+ * SQLITE_BUSY at once instead of calling the busy handler (waiting would
+ * deadlock), so busy_timeout never applies. Retries with a 5–50 ms jittered
+ * backoff until BUSY_TIMEOUT_MS runs out, then rethrows.
+ */
+function execRetryingLockUpgrade(db: DatabaseSync, sql: string): void {
+  const deadline = performance.now() + BUSY_TIMEOUT_MS;
+  for (;;) {
+    try {
+      db.exec(sql);
+      return;
+    } catch (err) {
+      if (!isBusyError(err) || performance.now() >= deadline) throw err;
+      Atomics.wait(backoffCell, 0, 0, 5 + Math.random() * 45);
+    }
+  }
+}
+
+/**
+ * Opens a write transaction. BEGIN IMMEDIATE takes the write lock up front,
+ * where the busy handler waits for it; a deferred BEGIN that reads then writes
+ * fails SQLITE_BUSY on the lock upgrade without the busy handler ever running.
+ * A nested call opens a SAVEPOINT inside the outer transaction.
+ */
+function beginImmediate(db: DatabaseSync): void {
+  const depth = transactionDepth.get(db) ?? 0;
+  db.exec(depth === 0 ? 'BEGIN IMMEDIATE' : `SAVEPOINT tmb_tx_${depth}`);
+  transactionDepth.set(db, depth + 1);
+}
+
+function commitTransaction(db: DatabaseSync): void {
+  const depth = (transactionDepth.get(db) ?? 1) - 1;
+  db.exec(depth === 0 ? 'COMMIT' : `RELEASE tmb_tx_${depth}`);
+  transactionDepth.set(db, depth);
+}
+
+function rollbackTransaction(db: DatabaseSync): void {
+  const depth = (transactionDepth.get(db) ?? 1) - 1;
+  transactionDepth.set(db, depth);
+  db.exec(depth === 0 ? 'ROLLBACK' : `ROLLBACK TO tmb_tx_${depth}; RELEASE tmb_tx_${depth}`);
+}
+
+function withImmediateTransaction<T>(db: DatabaseSync, fn: () => T): T {
+  beginImmediate(db);
+  try {
+    const result = fn();
+    commitTransaction(db);
+    return result;
+  } catch (err) {
+    try {
+      rollbackTransaction(db);
+    } catch {
+      // ROLLBACK can fail if the txn was already broken; surface the
+      // original error, not the rollback error.
+    }
+    throw err;
+  }
+}
+
+/**
+ * Snapshots the DB with VACUUM INTO before a migration. VACUUM cannot run
+ * inside a transaction and the caller holds BEGIN IMMEDIATE, so the snapshot
+ * is taken on a second connection: under WAL it reads the last committed
+ * state (including -wal contents not yet checkpointed) while the migrating
+ * connection holds the write lock but has not written.
+ */
 function backupDbBeforeMigration(
-  db: DatabaseSync,
   dbPath: string,
   targetVersion: number,
 ): void {
@@ -484,23 +631,18 @@ function backupDbBeforeMigration(
     );
     if (existing) return;
   } catch {
-    // Directory not readable — fall through; copy will surface the real error.
-  }
-
-  // Flush WAL into the main DB file before copyFileSync. Without this the
-  // backup captures only the main .db (pending WAL writes are excluded), so
-  // a user restoring from .bak after a crashed migration would silently
-  // lose any pre-migration writes that hadn't checkpointed yet.
-  try {
-    db.prepare('PRAGMA wal_checkpoint(FULL)').get();
-  } catch {
-    // Checkpoint can fail if another connection holds the lock. Proceed
-    // with a best-effort backup rather than fail the boot.
+    // Directory not readable — fall through; VACUUM INTO will surface the real error.
   }
 
   const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
   const backupPath = `${dbPath}.pre-v${targetVersion}.${timestamp}.bak`;
-  copyFileSync(dbPath, backupPath);
+  const snapshot = new DatabaseSync(dbPath);
+  try {
+    snapshot.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
+    snapshot.prepare('VACUUM INTO ?').run(backupPath);
+  } finally {
+    snapshot.close();
+  }
 }
 
 function runMigrations(
@@ -625,6 +767,110 @@ function runMigrations(
   if (fromVersion < 40 && toVersion >= 40) {
     migrateV39toV40(db);
   }
+  if (fromVersion < 41 && toVersion >= 41) {
+    migrateV40toV41(db);
+  }
+  if (fromVersion < 42 && toVersion >= 42) {
+    migrateV41toV42(db);
+  }
+  if (fromVersion < 43 && toVersion >= 43) {
+    migrateV42toV43(db);
+  }
+  if (fromVersion < 44 && toVersion >= 44) {
+    migrateV43toV44(db);
+  }
+  if (fromVersion < 45 && toVersion >= 45) {
+    migrateV44toV45(db);
+  }
+  if (fromVersion < 46 && toVersion >= 46) {
+    migrateV45toV46(db);
+  }
+  if (fromVersion < 47 && toVersion >= 47) {
+    migrateV46toV47(db);
+  }
+  if (fromVersion < 48 && toVersion >= 48) {
+    migrateV47toV48(db);
+  }
+  if (fromVersion < 49 && toVersion >= 49) {
+    migrateV48toV49(db);
+  }
+  if (fromVersion < 50 && toVersion >= 50) {
+    migrateV49toV50(db);
+  }
+  if (fromVersion < 51 && toVersion >= 51) {
+    migrateV50toV51(db);
+  }
+  if (fromVersion < 52 && toVersion >= 52) {
+    migrateV51toV52(db);
+  }
+  if (fromVersion < 53 && toVersion >= 53) {
+    migrateV52toV53(db);
+  }
+  if (fromVersion < 54 && toVersion >= 54) {
+    migrateV53toV54(db);
+  }
+  if (fromVersion < 55 && toVersion >= 55) {
+    migrateV54toV55(db);
+  }
+  if (fromVersion < 56 && toVersion >= 56) {
+    migrateV55toV56(db);
+  }
+  if (fromVersion < 57 && toVersion >= 57) {
+    migrateV56toV57(db);
+  }
+  if (fromVersion < 58 && toVersion >= 58) {
+    migrateV57toV58(db);
+  }
+  if (fromVersion < 59 && toVersion >= 59) {
+    migrateV58toV59(db);
+  }
+  if (fromVersion < 60 && toVersion >= 60) {
+    migrateV59toV60(db);
+  }
+  // v60→v61: prs and pr_closes, the synced GitHub PR rows (GH 2513)
+  if (fromVersion < 61 && toVersion >= 61) migrateV60toV61(db);
+  // v61→v62: repos.indexed_commit, the commit the world model was built from (GH 2584)
+  if (fromVersion < 62 && toVersion >= 62) migrateV61toV62(db);
+  // v62→v63: wm_freshness, each repo's target and newest reindex state (GH 2584)
+  if (fromVersion < 63 && toVersion >= 63) migrateV62toV63(db);
+  // v63→v64: wm_directories.readme_review_pending, a changed README for bro (GH 2584)
+  if (fromVersion < 64 && toVersion >= 64) migrateV63toV64(db);
+  // v64→v65: validation_attempts.reviewed_sha, the commit each review covered (GH 2684)
+  if (fromVersion < 65 && toVersion >= 65) migrateV64toV65(db);
+  // v65→v66: tasks.workflow_mode, the workflow mode a task closed under (GH 2225)
+  if (fromVersion < 66 && toVersion >= 66) migrateV65toV66(db);
+  // v66→v67: tasks.base_sha and tasks.wm_commit, the environment gate's commits (GH 2866)
+  if (fromVersion < 67 && toVersion >= 67) migrateV66toV67(db);
+  // v67→v68: validation_attempts.probes_json, the checks a reviewer ran (GH 2866)
+  if (fromVersion < 68 && toVersion >= 68) migrateV67toV68(db);
+  // v68→v69: lint_runs and lint_run_results, the close-lint record (GH 2570)
+  if (fromVersion < 69 && toVersion >= 69) migrateV68toV69(db);
+  // v69→v70: wm_files.lane, each file's test or product lane (GH 2886)
+  if (fromVersion < 70 && toVersion >= 70) migrateV69toV70(db);
+  // v70→v71: drop the agents rows seeded for the removed consultant templates (GH 3068)
+  if (fromVersion < 71 && toVersion >= 71) migrateV70toV71(db);
+  // v71→v72: tasks.no_code_class, the docs or prompts class of a task bro authors (GH 3075)
+  if (fromVersion < 72 && toVersion >= 72) migrateV71toV72(db);
+  // v72→v73: lanes and lane_issues, the issues each session's lane owns (GH 3020)
+  if (fromVersion < 73 && toVersion >= 73) migrateV72toV73(db);
+  // v73→v74: wm_symbols.params_json and four reserved wm_edges kinds (GH 3176, 1842, 2948, 2949)
+  if (fromVersion < 74 && toVersion >= 74) migrateV73toV74(db);
+  // v74→v75: wm_overlays and its wm_overlay_* tables, the per-task world-model overlay (GH 2957)
+  if (fromVersion < 75 && toVersion >= 75) migrateV74toV75(db);
+  // v75→v76: repos.mode, a repo's truest, agile or exempt rules (GH 3279)
+  if (fromVersion < 76 && toVersion >= 76) migrateV75toV76(db);
+}
+
+// Migrations run with foreign_keys OFF (see applySchema), so the
+// cheatcode_attachments ON DELETE CASCADE does not fire; delete the children
+// explicitly before a builtin cheatcode row is removed.
+function deleteBuiltinCheatcodeAttachments(db: DatabaseSync, name: string): void {
+  if (!tableExists(db, 'cheatcode_attachments')) return;
+  db.prepare(
+    // LINT-ALLOW: mirrors the ON DELETE CASCADE that foreign_keys OFF suppresses during migration (GH 1624).
+    `DELETE FROM cheatcode_attachments
+      WHERE cheatcode_id IN (SELECT id FROM cheatcodes WHERE name = ? AND origin = 'builtin')`,
+  ).run(name);
 }
 
 function hasColumn(db: DatabaseSync, table: string, column: string): boolean {
@@ -683,7 +929,7 @@ function rebuildTable(
 }
 
 function migrateV8toV9(db: DatabaseSync): void {
-  db.exec('BEGIN');
+  beginImmediate(db);
   try {
     if (tableExists(db, 'agent_runs')) {
       if (!hasColumn(db, 'agent_runs', 'cache_read_tokens')) {
@@ -719,10 +965,10 @@ function migrateV8toV9(db: DatabaseSync): void {
         );
       }
     }
-    db.exec('COMMIT');
+    commitTransaction(db);
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      rollbackTransaction(db);
     } catch {
       // Original error wins.
     }
@@ -731,17 +977,17 @@ function migrateV8toV9(db: DatabaseSync): void {
 }
 
 function migrateV9toV10(db: DatabaseSync): void {
-  db.exec('BEGIN');
+  beginImmediate(db);
   try {
     if (tableExists(db, 'tasks')) {
       if (!hasColumn(db, 'tasks', 'prompt_bearing')) {
         db.exec('ALTER TABLE tasks ADD COLUMN prompt_bearing INTEGER NOT NULL DEFAULT 0');
       }
     }
-    db.exec('COMMIT');
+    commitTransaction(db);
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      rollbackTransaction(db);
     } catch {
       // Original error wins.
     }
@@ -750,7 +996,7 @@ function migrateV9toV10(db: DatabaseSync): void {
 }
 
 function migrateV10toV11(db: DatabaseSync): void {
-  db.exec('BEGIN');
+  beginImmediate(db);
   try {
     if (tableExists(db, 'repos')) {
       if (!hasColumn(db, 'repos', 'target_branch')) {
@@ -763,10 +1009,10 @@ function migrateV10toV11(db: DatabaseSync): void {
         db.exec('ALTER TABLE repos ADD COLUMN protected_branches TEXT');
       }
     }
-    db.exec('COMMIT');
+    commitTransaction(db);
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      rollbackTransaction(db);
     } catch {
       // Original error wins.
     }
@@ -775,17 +1021,17 @@ function migrateV10toV11(db: DatabaseSync): void {
 }
 
 function migrateV11toV12(db: DatabaseSync): void {
-  db.exec('BEGIN');
+  beginImmediate(db);
   try {
     if (tableExists(db, 'agent_runs')) {
       if (!hasColumn(db, 'agent_runs', 'usage_baseline_json')) {
         db.exec('ALTER TABLE agent_runs ADD COLUMN usage_baseline_json TEXT');
       }
     }
-    db.exec('COMMIT');
+    commitTransaction(db);
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      rollbackTransaction(db);
     } catch {
       // Original error wins.
     }
@@ -796,9 +1042,9 @@ function migrateV11toV12(db: DatabaseSync): void {
 // Typed Rails (#673): add typed files/verification task columns the enforcement
 // hooks read directly. Both are JSON arrays defaulting to '[]'; existing task
 // rows keep that empty default, so the hooks skip enforcement for pre-migration
-// tasks. See docs/architecture/TYPED_RAILS.md.
+// tasks.
 function migrateV12toV13(db: DatabaseSync): void {
-  db.exec('BEGIN');
+  beginImmediate(db);
   try {
     if (tableExists(db, 'tasks')) {
       if (!hasColumn(db, 'tasks', 'files')) {
@@ -808,10 +1054,10 @@ function migrateV12toV13(db: DatabaseSync): void {
         db.exec("ALTER TABLE tasks ADD COLUMN verification TEXT NOT NULL DEFAULT '[]'");
       }
     }
-    db.exec('COMMIT');
+    commitTransaction(db);
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      rollbackTransaction(db);
     } catch {
       // Original error wins.
     }
@@ -825,7 +1071,7 @@ function migrateV12toV13(db: DatabaseSync): void {
 // and would create them in the fresh-DB path too; creating them here keeps the
 // migration self-contained and idempotent regardless of starting shape.
 function migrateV13toV14(db: DatabaseSync): void {
-  db.exec('BEGIN');
+  beginImmediate(db);
   try {
     db.exec(`
       CREATE TABLE IF NOT EXISTS cheatcodes (
@@ -852,10 +1098,10 @@ function migrateV13toV14(db: DatabaseSync): void {
     db.exec(
       'CREATE INDEX IF NOT EXISTS idx_cheatcode_attachments_cheatcode ON cheatcode_attachments(cheatcode_id)',
     );
-    db.exec('COMMIT');
+    commitTransaction(db);
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      rollbackTransaction(db);
     } catch {
       // Original error wins.
     }
@@ -870,15 +1116,15 @@ function migrateV13toV14(db: DatabaseSync): void {
 // migrations and the column already matching name+default keeps both paths in
 // sync.
 function migrateV14toV15(db: DatabaseSync): void {
-  db.exec('BEGIN');
+  beginImmediate(db);
   try {
     if (tableExists(db, 'cheatcodes') && !hasColumn(db, 'cheatcodes', 'scope')) {
       db.exec("ALTER TABLE cheatcodes ADD COLUMN scope TEXT NOT NULL DEFAULT 'local'");
     }
-    db.exec('COMMIT');
+    commitTransaction(db);
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      rollbackTransaction(db);
     } catch {
       // Original error wins.
     }
@@ -887,7 +1133,7 @@ function migrateV14toV15(db: DatabaseSync): void {
 }
 
 function migrateV15toV16(db: DatabaseSync): void {
-  db.exec('BEGIN');
+  beginImmediate(db);
   try {
     // Drop the dead rules + rule_invocations registry (#97 schema audit):
     // honor-system-only, 0 rows everywhere, zero readers. Drop the child
@@ -896,10 +1142,10 @@ function migrateV15toV16(db: DatabaseSync): void {
     db.exec('DROP TABLE IF EXISTS rule_invocations');
     // LINT-ALLOW: v15→v16 migration retires the dead rules registry (#97 schema audit).
     db.exec('DROP TABLE IF EXISTS rules');
-    db.exec('COMMIT');
+    commitTransaction(db);
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      rollbackTransaction(db);
     } catch {
       // Original error wins.
     }
@@ -908,7 +1154,7 @@ function migrateV15toV16(db: DatabaseSync): void {
 }
 
 function migrateV16toV17(db: DatabaseSync): void {
-  db.exec('BEGIN');
+  beginImmediate(db);
   try {
     // Drop the dead commands catalog (#97 schema audit): seed-only, read only
     // by command_list; nothing routes on it (CC discovers commands/*.md
@@ -916,10 +1162,10 @@ function migrateV16toV17(db: DatabaseSync): void {
     // table references it.
     // LINT-ALLOW: v16→v17 migration retires the dead commands catalog (#97 schema audit).
     db.exec('DROP TABLE IF EXISTS commands');
-    db.exec('COMMIT');
+    commitTransaction(db);
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      rollbackTransaction(db);
     } catch {
       // Original error wins.
     }
@@ -949,7 +1195,7 @@ function migrateV17toV18(db: DatabaseSync): void {
   // re-checked afterward. After the rename skills(name) still holds every
   // referenced name, so the check passes.
   db.exec('PRAGMA foreign_keys = OFF');
-  db.exec('BEGIN');
+  beginImmediate(db);
   try {
     // LINT-ALLOW: scratch table for SQLite-style column drop via rebuild.
     db.exec('DROP TABLE IF EXISTS skills_new');
@@ -980,10 +1226,10 @@ function migrateV17toV18(db: DatabaseSync): void {
         `migrateV17toV18: foreign_key_check found ${violations.length} dangling reference(s) after skills rebuild`,
       );
     }
-    db.exec('COMMIT');
+    commitTransaction(db);
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      rollbackTransaction(db);
     } catch {
       // Original error wins.
     }
@@ -1015,7 +1261,7 @@ function migrateV18toV19(db: DatabaseSync): void {
   }
 
   db.exec('PRAGMA foreign_keys = OFF');
-  db.exec('BEGIN');
+  beginImmediate(db);
   try {
     // (1) Bring cheatcodes to the unified shape. Two pre-v19 starting points:
     //   - cheatcodes exists (pre-#101 install shape): rebuild it, mapping each
@@ -1122,10 +1368,10 @@ function migrateV18toV19(db: DatabaseSync): void {
         `migrateV18toV19: foreign_key_check found ${violations.length} dangling reference(s) after the skills→cheatcodes unification`,
       );
     }
-    db.exec('COMMIT');
+    commitTransaction(db);
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      rollbackTransaction(db);
     } catch {
       // Original error wins.
     }
@@ -1146,8 +1392,9 @@ function migrateV19toV20(db: DatabaseSync): void {
   if (!tableExists(db, 'cheatcodes')) {
     return;
   }
-  db.exec('BEGIN');
+  beginImmediate(db);
   try {
+    deleteBuiltinCheatcodeAttachments(db, 'tmb_agent-creator');
     // LINT-ALLOW: v19→v20 removes the dangling tmb_agent-creator builtin row (dir deleted v0.7.0, no invocations reference it) (#102).
     db.exec("DELETE FROM cheatcodes WHERE name = 'tmb_agent-creator' AND origin = 'builtin'");
     db.exec(`
@@ -1165,10 +1412,10 @@ function migrateV19toV20(db: DatabaseSync): void {
         `migrateV19toV20: foreign_key_check found ${violations.length} dangling reference(s) after the builtin-skill seed correction`,
       );
     }
-    db.exec('COMMIT');
+    commitTransaction(db);
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      rollbackTransaction(db);
     } catch {
       // Original error wins.
     }
@@ -1244,7 +1491,7 @@ function migrateV28toV29(db: DatabaseSync): void {
   const DISCUSSION_KINDS = "'intent','question','answer','decision','note','analysis'";
 
   db.exec('PRAGMA foreign_keys = OFF');
-  db.exec('BEGIN');
+  beginImmediate(db);
   try {
     if (tableExists(db, 'pr_review_runs')) {
       // LINT-ALLOW: v29 retires the validation_record audit sentinels; verdicts live in validation_attempts.
@@ -1471,10 +1718,10 @@ function migrateV28toV29(db: DatabaseSync): void {
       );
     }
 
-    db.exec('COMMIT');
+    commitTransaction(db);
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      rollbackTransaction(db);
     } catch {
       // original error wins
     }
@@ -1538,7 +1785,7 @@ const TIMESTAMP_COLUMNS: Array<[string, string]> = [
 // on the old shape, so a re-run against a v30 shape is a no-op.
 function migrateV29toV30(db: DatabaseSync): void {
   db.exec('PRAGMA foreign_keys = OFF');
-  db.exec('BEGIN');
+  beginImmediate(db);
   try {
     const probes: Array<[string, string, string]> = [
       ['agents', 'kind', "kind NOT IN ('backbone','consultant')"],
@@ -1739,10 +1986,10 @@ function migrateV29toV30(db: DatabaseSync): void {
       );
     }
 
-    db.exec('COMMIT');
+    commitTransaction(db);
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      rollbackTransaction(db);
     } catch {
       // original error wins
     }
@@ -1762,7 +2009,7 @@ function migrateV29toV30(db: DatabaseSync): void {
 // against a v31 shape is a no-op.
 function migrateV30toV31(db: DatabaseSync): void {
   db.exec('PRAGMA foreign_keys = OFF');
-  db.exec('BEGIN');
+  beginImmediate(db);
   try {
     if (
       tableExists(db, 'agent_runs') &&
@@ -1813,10 +2060,10 @@ function migrateV30toV31(db: DatabaseSync): void {
       );
     }
 
-    db.exec('COMMIT');
+    commitTransaction(db);
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      rollbackTransaction(db);
     } catch {
       // original error wins
     }
@@ -1832,7 +2079,7 @@ const OWN_MCP_SERVER_NAME = 'trajectory-server';
 
 // v31→v32: cheatcodes is keyed by (name, kind). A plugin and the MCP server it
 // bundles share a name (`linear` plugin → `linear` server); UNIQUE(name) made
-// scan.sh's insert of the server fail on every scan, and before the hook writes
+// the scan's insert of the server fail on every scan, and before the hook writes
 // were transactional each failure still committed a scan_discovered audit row.
 //
 //   1. Rebuild cheatcodes with UNIQUE (name, kind) instead of UNIQUE on name.
@@ -1855,7 +2102,7 @@ function migrateV31toV32(db: DatabaseSync): void {
   if (!tableExists(db, 'cheatcodes')) return;
 
   db.exec('PRAGMA foreign_keys = OFF');
-  db.exec('BEGIN');
+  beginImmediate(db);
   try {
     if (!/UNIQUE\s*\(\s*name\s*,\s*kind\s*\)/.test(readTableSql(db, 'cheatcodes'))) {
       rebuildTable(
@@ -1955,10 +2202,10 @@ function migrateV31toV32(db: DatabaseSync): void {
       );
     }
 
-    db.exec('COMMIT');
+    commitTransaction(db);
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      rollbackTransaction(db);
     } catch {
       // original error wins
     }
@@ -1989,7 +2236,7 @@ function migrateV32toV33(db: DatabaseSync): void {
   if (!tableExists(db, 'agent_runs')) return;
 
   db.exec('PRAGMA foreign_keys = OFF');
-  db.exec('BEGIN');
+  beginImmediate(db);
   try {
     if (!hasColumn(db, 'agent_runs', 'exit_reason') || !/'backfill'/.test(readTableSql(db, 'agent_runs'))) {
       rebuildTable(
@@ -2065,7 +2312,11 @@ function migrateV32toV33(db: DatabaseSync): void {
           )
         : null;
       const escalate = db.prepare(
-        `UPDATE tasks SET status = 'escalated', completed_at = NULL, updated_at = ${ISO_NOW_SQL} WHERE id = ?`,
+        taskStatusUpdateSql({
+          status: 'escalated',
+          set: { completed_at: null, updated_at: sqlText(ISO_NOW_SQL) },
+          where: 'id = ?',
+        }),
       );
       const closeRuns = db.prepare(
         `UPDATE agent_runs
@@ -2096,10 +2347,10 @@ function migrateV32toV33(db: DatabaseSync): void {
       );
     }
 
-    db.exec('COMMIT');
+    commitTransaction(db);
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      rollbackTransaction(db);
     } catch {
       // original error wins
     }
@@ -2123,7 +2374,7 @@ function migrateV33toV34(db: DatabaseSync): void {
   if (!hasColumn(db, 'agents', 'scope') && /file_path\s+LIKE\s+'plugin:%'/.test(readTableSql(db, 'agents'))) return;
 
   db.exec('PRAGMA foreign_keys = OFF');
-  db.exec('BEGIN');
+  beginImmediate(db);
   try {
     const root = hasColumn(db, 'agents', 'scope')
       ? "CASE WHEN scope = 'project-local' THEN 'project:' ELSE 'plugin:' END"
@@ -2157,10 +2408,10 @@ function migrateV33toV34(db: DatabaseSync): void {
       );
     }
 
-    db.exec('COMMIT');
+    commitTransaction(db);
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      rollbackTransaction(db);
     } catch {
       // original error wins
     }
@@ -2188,7 +2439,7 @@ function migrateV34toV35(db: DatabaseSync): void {
   if (!tableExists(db, 'repos')) return;
 
   db.exec('PRAGMA foreign_keys = OFF');
-  db.exec('BEGIN');
+  beginImmediate(db);
   try {
     db.exec(`
       CREATE TABLE IF NOT EXISTS repo_remotes (
@@ -2271,10 +2522,10 @@ function migrateV34toV35(db: DatabaseSync): void {
       );
     }
 
-    db.exec('COMMIT');
+    commitTransaction(db);
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      rollbackTransaction(db);
     } catch {
       // original error wins
     }
@@ -2325,7 +2576,7 @@ function migrateV35toV36(db: DatabaseSync): void {
 // (nullable) records the effort a run was spawned at. Existing task rows take
 // 'medium'; existing runs stay NULL. A re-run is a no-op.
 function migrateV36toV37(db: DatabaseSync): void {
-  db.exec('BEGIN');
+  beginImmediate(db);
   try {
     if (tableExists(db, 'tasks') && !hasColumn(db, 'tasks', 'effort')) {
       db.exec("ALTER TABLE tasks ADD COLUMN effort TEXT NOT NULL DEFAULT 'medium' CHECK (effort IN ('low','medium','high'))");
@@ -2333,10 +2584,10 @@ function migrateV36toV37(db: DatabaseSync): void {
     if (tableExists(db, 'agent_runs') && !hasColumn(db, 'agent_runs', 'effort')) {
       db.exec("ALTER TABLE agent_runs ADD COLUMN effort TEXT CHECK (effort IN ('low','medium','high'))");
     }
-    db.exec('COMMIT');
+    commitTransaction(db);
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      rollbackTransaction(db);
     } catch {
       // Original error wins.
     }
@@ -2354,7 +2605,7 @@ function migrateV37toV38(db: DatabaseSync): void {
   if (!tableExists(db, 'audit')) return;
   const documented = AUDIT_EVENT_TYPES.map((e) => e.type);
   const placeholders = documented.map(() => '?').join(', ');
-  db.exec('BEGIN');
+  beginImmediate(db);
   try {
     db.prepare(
       `UPDATE audit
@@ -2364,10 +2615,10 @@ function migrateV37toV38(db: DatabaseSync): void {
               event_type = 'legacy_event'
         WHERE event_type NOT IN (${placeholders})`,
     ).run(...documented);
-    db.exec('COMMIT');
+    commitTransaction(db);
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      rollbackTransaction(db);
     } catch {
       // Original error wins.
     }
@@ -2388,7 +2639,7 @@ function migrateV38toV39(db: DatabaseSync): void {
           AND (CASE WHEN json_valid(${alias}.content_json) THEN json_extract(${alias}.content_json, '$.commit_sha') END) IS NULL`;
   const taskId = (alias: string): string =>
     `CASE WHEN json_valid(${alias}.content_json) THEN json_extract(${alias}.content_json, '$.task_id') END`;
-  db.exec('BEGIN');
+  beginImmediate(db);
   try {
     db.exec(
       `UPDATE audit
@@ -2402,10 +2653,10 @@ function migrateV38toV39(db: DatabaseSync): void {
                          AND ${taskId('k')} IS ${taskId('audit')}
                          AND k.id < audit.id)`,
     );
-    db.exec('COMMIT');
+    commitTransaction(db);
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      rollbackTransaction(db);
     } catch {
       // Original error wins.
     }
@@ -2418,6 +2669,1262 @@ function migrateV38toV39(db: DatabaseSync): void {
 function migrateV39toV40(db: DatabaseSync): void {
   if (!tableExists(db, 'repos') || hasColumn(db, 'repos', 'onboard_scan')) return;
   db.exec('ALTER TABLE repos ADD COLUMN onboard_scan TEXT');
+}
+
+// v40→v41: repo_remotes.sync (GH 1590), the onboard Remote choice issue and
+// milestone sync follow. Each repo's primary remote starts as its only synced one.
+function migrateV40toV41(db: DatabaseSync): void {
+  if (!tableExists(db, 'repo_remotes') || hasColumn(db, 'repo_remotes', 'sync')) return;
+  beginImmediate(db);
+  try {
+    db.exec('ALTER TABLE repo_remotes ADD COLUMN sync INTEGER NOT NULL DEFAULT 0 CHECK (sync IN (0,1))');
+    db.exec('UPDATE repo_remotes SET sync = 1 WHERE is_primary = 1');
+    commitTransaction(db);
+  } catch (err) {
+    try {
+      rollbackTransaction(db);
+    } catch {
+      // Original error wins.
+    }
+    throw err;
+  }
+}
+
+// v41→v42: the world model moves into this DB (GH 1632) as wm_directories and
+// wm_files. There is no data to carry over: the first scan_run rebuilds both,
+// and until then world_model_get reports world-model-empty. The FTS5 indexes,
+// their triggers and the embedding tables arrive with the schema.sql re-apply.
+function migrateV41toV42(db: DatabaseSync): void {
+  beginImmediate(db);
+  try {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS wm_directories (
+          id                 INTEGER PRIMARY KEY,
+          repo               TEXT    NOT NULL,
+          path               TEXT    NOT NULL,
+          parent_path        TEXT,
+          summary            TEXT,
+          summary_source     TEXT    NOT NULL,
+          summary_updated_at TEXT,
+          file_count         INTEGER NOT NULL DEFAULT 0,
+          UNIQUE (repo, path)
+      )
+    `);
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS wm_files (
+          id              INTEGER PRIMARY KEY,
+          repo            TEXT    NOT NULL,
+          path            TEXT    NOT NULL,
+          dir             TEXT    NOT NULL,
+          purpose         TEXT    NOT NULL DEFAULT '',
+          purpose_source  TEXT    NOT NULL DEFAULT 'none',
+          content_md5     TEXT    NOT NULL DEFAULT '',
+          size_bytes      INTEGER NOT NULL DEFAULT 0,
+          last_commit_sha TEXT    NOT NULL DEFAULT '',
+          updated_at      TEXT    NOT NULL,
+          UNIQUE (repo, path)
+      )
+    `);
+    commitTransaction(db);
+  } catch (err) {
+    try {
+      rollbackTransaction(db);
+    } catch {
+      // Original error wins.
+    }
+    throw err;
+  }
+}
+
+// v42→v43: README drift on wm_directories (GH 1680). summary_sha,
+// commits_behind and dead_refs stay NULL until the next scan_run fills them.
+function migrateV42toV43(db: DatabaseSync): void {
+  if (!tableExists(db, 'wm_directories')) return;
+  beginImmediate(db);
+  try {
+    for (const [column, type] of [
+      ['summary_sha', 'TEXT'],
+      ['commits_behind', 'INTEGER'],
+      ['dead_refs', 'TEXT'],
+    ] as const) {
+      if (!hasColumn(db, 'wm_directories', column)) {
+        db.exec(`ALTER TABLE wm_directories ADD COLUMN ${column} ${type}`);
+      }
+    }
+    commitTransaction(db);
+  } catch (err) {
+    try {
+      rollbackTransaction(db);
+    } catch {
+      // Original error wins.
+    }
+    throw err;
+  }
+}
+
+// v43→v44: the L1 symbol index (GH 1680, ADR 0001). wm_files gains
+// symbols_md5, NULL until the next scan_run parses the file; wm_symbols,
+// wm_edges and wm_symbols_fts come from the schema.sql reapply.
+function migrateV43toV44(db: DatabaseSync): void {
+  if (!tableExists(db, 'wm_files')) return;
+  beginImmediate(db);
+  try {
+    if (!hasColumn(db, 'wm_files', 'symbols_md5')) {
+      db.exec('ALTER TABLE wm_files ADD COLUMN symbols_md5 TEXT');
+    }
+    commitTransaction(db);
+  } catch (err) {
+    try {
+      rollbackTransaction(db);
+    } catch {
+      // Original error wins.
+    }
+    throw err;
+  }
+}
+
+// v44→v45: the L2 concept layer (GH 1680, ADR 0002). wm_symbols is rebuilt,
+// ids kept, so its kind CHECK admits 'hook' and it gains the nullable
+// run_order; its FTS triggers drop with the old table and come back with
+// wm_concepts, wm_concept_steps, wm_concept_claims and wm_concepts_fts in the
+// schema.sql reapply. wm_edges gains hint. symbols_md5 is cleared so the next
+// scan re-parses every file into the v45 rows (whole doc blocks, hook rows,
+// stored hints).
+function migrateV44toV45(db: DatabaseSync): void {
+  if (!tableExists(db, 'wm_symbols')) return;
+  db.exec('PRAGMA foreign_keys = OFF');
+  beginImmediate(db);
+  try {
+    if (tableExists(db, 'wm_edges') && !hasColumn(db, 'wm_edges', 'hint')) {
+      db.exec('ALTER TABLE wm_edges ADD COLUMN hint TEXT');
+    }
+    if (tableExists(db, 'wm_files') && hasColumn(db, 'wm_files', 'symbols_md5')) {
+      db.exec('UPDATE wm_files SET symbols_md5 = NULL');
+    }
+    if (!hasColumn(db, 'wm_symbols', 'run_order') || !readTableSql(db, 'wm_symbols').includes("'hook'")) {
+      rebuildTable(
+        db,
+        'wm_symbols',
+        `
+          id              INTEGER PRIMARY KEY,
+          repo            TEXT    NOT NULL,
+          path            TEXT    NOT NULL,
+          kind            TEXT    NOT NULL CHECK (kind IN ('function','method','class','interface','type','const','sh_function','sql_table','sql_index','sql_trigger','module','hook')),
+          qualified_name  TEXT    NOT NULL,
+          signature       TEXT    NOT NULL DEFAULT '',
+          doc             TEXT    NOT NULL DEFAULT '',
+          start_line      INTEGER,
+          end_line        INTEGER,
+          body_hash       TEXT    NOT NULL,
+          exported        INTEGER NOT NULL DEFAULT 0,
+          terms           TEXT    NOT NULL DEFAULT '',
+          run_order       INTEGER,
+          UNIQUE (repo, path, kind, qualified_name)
+        `,
+        [
+          ['id', 'NULL'], ['repo', "''"], ['path', "''"], ['kind', "'module'"], ['qualified_name', "''"],
+          ['signature', "''"], ['doc', "''"], ['start_line', 'NULL'], ['end_line', 'NULL'], ['body_hash', "''"],
+          ['exported', '0'], ['terms', "''"], ['run_order', 'NULL'],
+        ],
+      );
+    }
+    const fkViolations = db.prepare('PRAGMA foreign_key_check(wm_edges)').all() as unknown[];
+    if (fkViolations.length > 0) {
+      throw new Error(
+        `migrateV44toV45: foreign_key_check found ${fkViolations.length} dangling reference(s) after the wm_symbols rebuild`,
+      );
+    }
+    commitTransaction(db);
+  } catch (err) {
+    try {
+      rollbackTransaction(db);
+    } catch {
+      // Original error wins.
+    }
+    throw err;
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON');
+  }
+}
+
+// v45→v46: task-scoped discussions (GH 1741). discussions gains the nullable
+// task_id (FK tasks.id) and supersedes (FK discussions.id); existing rows keep
+// both NULL, so an old issue's brief falls back to its newest issue-level
+// decision. The partial indexes come from the schema.sql reapply.
+function migrateV45toV46(db: DatabaseSync): void {
+  if (!tableExists(db, 'discussions')) return;
+  beginImmediate(db);
+  try {
+    if (!hasColumn(db, 'discussions', 'task_id')) {
+      db.exec('ALTER TABLE discussions ADD COLUMN task_id INTEGER REFERENCES tasks(id)');
+    }
+    if (!hasColumn(db, 'discussions', 'supersedes')) {
+      db.exec('ALTER TABLE discussions ADD COLUMN supersedes INTEGER REFERENCES discussions(id)');
+    }
+    commitTransaction(db);
+  } catch (err) {
+    try {
+      rollbackTransaction(db);
+    } catch {
+      // Original error wins.
+    }
+    throw err;
+  }
+}
+
+// v46→v47: the review findings ledger (GH 1737). review_findings holds one
+// row per defect a FAIL/escalate verdict names, with the probe the
+// verification gate re-runs; existing verdicts have none.
+function migrateV46toV47(db: DatabaseSync): void {
+  if (!tableExists(db, 'tasks')) return;
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS review_findings (
+      id           TEXT    PRIMARY KEY,
+      task_id      INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      attempt_n    INTEGER NOT NULL,
+      criterion_id TEXT,
+      probe_cmd    TEXT    NOT NULL,
+      expected     TEXT    NOT NULL,
+      observed     TEXT    NOT NULL,
+      status       TEXT    NOT NULL DEFAULT 'open' CHECK (status IN ('open','fixed','wontfix')),
+      created_at   TEXT    NOT NULL,
+      resolved_at  TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_review_findings_task_status
+      ON review_findings(task_id, status);
+  `);
+}
+
+// v47→v48: the typed swe completion report and the spawn note (GH 1744).
+// tasks gains the nullable completion_report (JSON) and spawn_note; existing
+// tasks keep both NULL, and their specs, written before SC<n>: ids, need no
+// report to complete or close.
+function migrateV47toV48(db: DatabaseSync): void {
+  if (!tableExists(db, 'tasks')) return;
+  beginImmediate(db);
+  try {
+    if (!hasColumn(db, 'tasks', 'completion_report')) {
+      db.exec('ALTER TABLE tasks ADD COLUMN completion_report TEXT');
+    }
+    if (!hasColumn(db, 'tasks', 'spawn_note')) {
+      db.exec('ALTER TABLE tasks ADD COLUMN spawn_note TEXT');
+    }
+    commitTransaction(db);
+  } catch (err) {
+    try {
+      rollbackTransaction(db);
+    } catch {
+      // Original error wins.
+    }
+    throw err;
+  }
+}
+
+// v48→v49: resumed swe runs (GH 1742). agent_runs gains the nullable
+// resumed_from (the row of the same spawn_id a resumed run continues), and the
+// one-row-per-(task_id, spawn_id) index narrows to fresh rows so a resume can
+// carry its spawn's id; each row is resumed at most once. Existing rows keep
+// resumed_from NULL.
+function migrateV48toV49(db: DatabaseSync): void {
+  if (!tableExists(db, 'agent_runs')) return;
+  beginImmediate(db);
+  try {
+    if (!hasColumn(db, 'agent_runs', 'resumed_from')) {
+      db.exec('ALTER TABLE agent_runs ADD COLUMN resumed_from INTEGER REFERENCES agent_runs(id)');
+    }
+    db.exec(`
+      DROP INDEX IF EXISTS idx_agent_runs_spawn;
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_runs_spawn ON agent_runs(task_id, spawn_id) WHERE spawn_id IS NOT NULL AND resumed_from IS NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_runs_resumed ON agent_runs(resumed_from) WHERE resumed_from IS NOT NULL;
+    `);
+    commitTransaction(db);
+  } catch (err) {
+    try {
+      rollbackTransaction(db);
+    } catch {
+      // Original error wins.
+    }
+    throw err;
+  }
+}
+
+// v49→v50: the writer's plugin version on agent_runs (GH 1884). Each insert
+// records the version of the code doing the write; rows already present keep
+// plugin_version NULL.
+function migrateV49toV50(db: DatabaseSync): void {
+  if (!tableExists(db, 'agent_runs')) return;
+  beginImmediate(db);
+  try {
+    if (!hasColumn(db, 'agent_runs', 'plugin_version')) {
+      db.exec('ALTER TABLE agent_runs ADD COLUMN plugin_version TEXT');
+    }
+    commitTransaction(db);
+  } catch (err) {
+    try {
+      rollbackTransaction(db);
+    } catch {
+      // Original error wins.
+    }
+    throw err;
+  }
+}
+
+const OLD_REVIEWER = 'pr-reviewer';
+const OLD_REVIEWER_TITLE = 'PR-reviewer';
+const REVIEWER = 'code-reviewer';
+
+const REVIEWER_JSON_RENAMES: Readonly<Record<string, string>> = {
+  [OLD_REVIEWER]: REVIEWER,
+  [`tmb:${OLD_REVIEWER}`]: `tmb:${REVIEWER}`,
+};
+
+// Every JSON string value in audit.content_json naming the old reviewer, at any
+// key path; json_set rewrites each one and audit_au keeps audit_fts in step.
+function renameReviewerInAuditJson(db: DatabaseSync): void {
+  const hits = db
+    .prepare(
+      `SELECT a.id AS id, j.fullkey AS path, j.atom AS value
+         FROM audit a, json_tree(a.content_json) j
+        WHERE instr(a.content_json, ?) > 0
+          AND json_valid(a.content_json)
+          AND j.type = 'text'
+          AND j.atom IN (?, ?)
+        ORDER BY a.id`,
+    )
+    .all(OLD_REVIEWER, OLD_REVIEWER, `tmb:${OLD_REVIEWER}`) as Array<{ id: number; path: string; value: string }>;
+  const update = db.prepare('UPDATE audit SET content_json = json_set(content_json, ?, ?) WHERE id = ?');
+  for (const hit of hits) {
+    update.run(hit.path, REVIEWER_JSON_RENAMES[hit.value]!, hit.id);
+  }
+}
+
+// v50→v51 (GH 1641): the reviewer is renamed pr-reviewer → code-reviewer, with
+// no alias. Data only and idempotent: agent_runs.agent_type,
+// validation_attempts.agent and the agents registry row take the new name (the
+// legacy agents row is dropped when a code-reviewer row already exists); every
+// pr-reviewer / tmb:pr-reviewer string value in audit.content_json is rewritten;
+// the plugin-seeded cheatcode descriptions (builtin rows and the tmb plugin row)
+// say code-reviewer. Written prose (audit.summary, discussions, specs, reports)
+// stays as written.
+function migrateV50toV51(db: DatabaseSync): void {
+  beginImmediate(db);
+  try {
+    if (tableExists(db, 'agent_runs')) {
+      db.prepare('UPDATE agent_runs SET agent_type = ? WHERE agent_type = ?').run(REVIEWER, OLD_REVIEWER);
+    }
+    if (tableExists(db, 'validation_attempts')) {
+      db.prepare('UPDATE validation_attempts SET agent = ? WHERE agent = ?').run(REVIEWER, OLD_REVIEWER);
+    }
+    if (tableExists(db, 'agents')) {
+      // LINT-ALLOW: the legacy registry row is redundant once a code-reviewer row exists.
+      db.prepare(`DELETE FROM agents WHERE name = ? AND EXISTS (SELECT 1 FROM agents WHERE name = ?)`).run(
+        OLD_REVIEWER,
+        REVIEWER,
+      );
+      db.prepare(
+        `UPDATE agents
+            SET name = ?,
+                file_path = ?,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+          WHERE name = ?`,
+      ).run(REVIEWER, `plugin:agents/${REVIEWER}.md`, OLD_REVIEWER);
+    }
+    if (tableExists(db, 'audit')) {
+      renameReviewerInAuditJson(db);
+    }
+    if (tableExists(db, 'cheatcodes')) {
+      db.prepare(
+        `UPDATE cheatcodes
+            SET description = replace(replace(description, ?, ?), ?, ?)
+          WHERE (origin = 'builtin' OR (kind = 'plugin' AND name = 'tmb'))
+            AND (instr(description, ?) > 0 OR instr(description, ?) > 0)`,
+      ).run(OLD_REVIEWER, REVIEWER, OLD_REVIEWER_TITLE, 'Code-reviewer', OLD_REVIEWER, OLD_REVIEWER_TITLE);
+    }
+    commitTransaction(db);
+  } catch (err) {
+    try {
+      rollbackTransaction(db);
+    } catch {
+      // Original error wins.
+    }
+    throw err;
+  }
+}
+
+// v51→v52: the swe checkpoint handback and why a run stopped short (GH 1905).
+// agent_runs gains stop_cause and stop_detail and tasks gains checkpoint; a
+// separate stop_cause column is used because widening exit_reason's CHECK
+// needs a table rebuild. Existing rows keep all three NULL.
+function migrateV51toV52(db: DatabaseSync): void {
+  beginImmediate(db);
+  try {
+    if (tableExists(db, 'agent_runs')) {
+      if (!hasColumn(db, 'agent_runs', 'stop_cause')) {
+        db.exec("ALTER TABLE agent_runs ADD COLUMN stop_cause TEXT CHECK (stop_cause IN ('budget','hook_block'))");
+      }
+      if (!hasColumn(db, 'agent_runs', 'stop_detail')) {
+        db.exec('ALTER TABLE agent_runs ADD COLUMN stop_detail TEXT');
+      }
+    }
+    if (tableExists(db, 'tasks') && !hasColumn(db, 'tasks', 'checkpoint')) {
+      db.exec('ALTER TABLE tasks ADD COLUMN checkpoint TEXT');
+    }
+    commitTransaction(db);
+  } catch (err) {
+    try {
+      rollbackTransaction(db);
+    } catch {
+      // Original error wins.
+    }
+    throw err;
+  }
+}
+
+// v52→v53: tool-result size per tool and agent run (GH 1957). A new table,
+// written by the tool-output-size recorder at each run's stop; existing runs
+// get no rows (no backfill).
+function migrateV52toV53(db: DatabaseSync): void {
+  beginImmediate(db);
+  try {
+    if (tableExists(db, 'agent_runs')) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS agent_run_tool_output (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id       INTEGER NOT NULL REFERENCES agent_runs(id) ON DELETE CASCADE,
+            tool_name    TEXT    NOT NULL,
+            calls        INTEGER NOT NULL DEFAULT 0,
+            result_chars INTEGER NOT NULL DEFAULT 0,
+            est_tokens   INTEGER NOT NULL DEFAULT 0,
+            UNIQUE (run_id, tool_name)
+        );
+        CREATE INDEX IF NOT EXISTS idx_agent_run_tool_output_run ON agent_run_tool_output(run_id);
+      `);
+    }
+    commitTransaction(db);
+  } catch (err) {
+    try {
+      rollbackTransaction(db);
+    } catch {
+      // Original error wins.
+    }
+    throw err;
+  }
+}
+
+// v53→v54: the worktree a task's swe works in (GH 2032). tasks gains
+// worktree_path, set only when a session worktree is adopted, and
+// worktree_adopted; existing rows stay NULL / 0, so every reader keeps the
+// <repo>/.claude/worktrees/<slug> path for them (no backfill).
+function migrateV53toV54(db: DatabaseSync): void {
+  beginImmediate(db);
+  try {
+    if (tableExists(db, 'tasks')) {
+      if (!hasColumn(db, 'tasks', 'worktree_path')) {
+        db.exec('ALTER TABLE tasks ADD COLUMN worktree_path TEXT');
+      }
+      if (!hasColumn(db, 'tasks', 'worktree_adopted')) {
+        db.exec(
+          'ALTER TABLE tasks ADD COLUMN worktree_adopted INTEGER NOT NULL DEFAULT 0 CHECK (worktree_adopted IN (0,1))',
+        );
+      }
+    }
+    commitTransaction(db);
+  } catch (err) {
+    try {
+      rollbackTransaction(db);
+    } catch {
+      // Original error wins.
+    }
+    throw err;
+  }
+}
+
+// v54→v55: session handoffs (GH 2193). A new table, written by the
+// session-handoff PreCompact gate and consumed by session-start-persona; no backfill.
+function migrateV54toV55(db: DatabaseSync): void {
+  beginImmediate(db);
+  try {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS session_handoffs (
+          session_id          TEXT PRIMARY KEY,
+          cwd                 TEXT NOT NULL,
+          issue_id            INTEGER REFERENCES issues(id),
+          summary             TEXT,
+          created_at          TEXT NOT NULL,
+          updated_at          TEXT NOT NULL,
+          consumed_at         TEXT,
+          consumed_by_session TEXT
+      );
+    `);
+    commitTransaction(db);
+  } catch (err) {
+    try {
+      rollbackTransaction(db);
+    } catch {
+      // Original error wins.
+    }
+    throw err;
+  }
+}
+
+// v55→v56: 'bundles' edges (GH 2284). wm_edges is rebuilt, rows kept, so its
+// kind CHECK admits 'bundles'; its indexes drop with the old table and come
+// back in the schema.sql reapply.
+function migrateV55toV56(db: DatabaseSync): void {
+  if (!tableExists(db, 'wm_edges') || readTableSql(db, 'wm_edges').includes("'bundles'")) return;
+  beginImmediate(db);
+  try {
+    rebuildTable(
+      db,
+      'wm_edges',
+      `
+        src_id      INTEGER NOT NULL REFERENCES wm_symbols(id) ON DELETE CASCADE,
+        dst_id      INTEGER REFERENCES wm_symbols(id) ON DELETE SET NULL,
+        dst_name    TEXT    NOT NULL,
+        kind        TEXT    NOT NULL CHECK (kind IN ('calls','imports','instantiates','sources','runs','reads_table','writes_table','indexes','triggers_on','bundles')),
+        resolution  TEXT    NOT NULL DEFAULT 'unresolved' CHECK (resolution IN ('exact','name','unresolved')),
+        line        INTEGER,
+        hint        TEXT
+      `,
+      [
+        ['src_id', '0'], ['dst_id', 'NULL'], ['dst_name', "''"], ['kind', "'calls'"],
+        ['resolution', "'unresolved'"], ['line', 'NULL'], ['hint', 'NULL'],
+      ],
+    );
+    commitTransaction(db);
+  } catch (err) {
+    try {
+      rollbackTransaction(db);
+    } catch {
+      // Original error wins.
+    }
+    throw err;
+  }
+}
+
+// v56→v57: review finding severity and class (GH 1955). review_findings gains
+// severity, so existing rows read as 'blocking', and a nullable class; no
+// backfill beyond the column default.
+function migrateV56toV57(db: DatabaseSync): void {
+  beginImmediate(db);
+  try {
+    if (tableExists(db, 'review_findings')) {
+      if (!hasColumn(db, 'review_findings', 'severity')) {
+        db.exec(
+          "ALTER TABLE review_findings ADD COLUMN severity TEXT NOT NULL DEFAULT 'blocking' CHECK (severity IN ('blocking','nit','pre_existing'))",
+        );
+      }
+      if (!hasColumn(db, 'review_findings', 'class')) {
+        db.exec('ALTER TABLE review_findings ADD COLUMN class TEXT');
+      }
+    }
+    commitTransaction(db);
+  } catch (err) {
+    try {
+      rollbackTransaction(db);
+    } catch {
+      // Original error wins.
+    }
+    throw err;
+  }
+}
+
+// v57→v58: the repo toolchain profile (GH 2066). A new table, written by
+// env_record and read by env_get and env_detect; no backfill.
+function migrateV57toV58(db: DatabaseSync): void {
+  beginImmediate(db);
+  try {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS repo_env (
+          id               INTEGER PRIMARY KEY AUTOINCREMENT,
+          repo             TEXT    NOT NULL REFERENCES repos(name) ON DELETE CASCADE ON UPDATE CASCADE,
+          package_path     TEXT    NOT NULL,
+          ecosystem        TEXT    NOT NULL,
+          package_manager  TEXT    NOT NULL,
+          runner_prefix    TEXT,
+          commands_json    TEXT    NOT NULL,
+          globs_json       TEXT    NOT NULL,
+          status           TEXT    NOT NULL CHECK (status IN ('ready','detected','missing_tool','stale')),
+          confirmed_by     TEXT,
+          detected_at      TEXT    NOT NULL,
+          evidence_hash    TEXT    NOT NULL,
+          overrides_json   TEXT,
+          waivers_json     TEXT,
+          declined_json    TEXT,
+          updated_at       TEXT    NOT NULL,
+          UNIQUE (repo, package_path, ecosystem)
+      );
+    `);
+    commitTransaction(db);
+  } catch (err) {
+    try {
+      rollbackTransaction(db);
+    } catch {
+      // Original error wins.
+    }
+    throw err;
+  }
+}
+
+// v58→v59: each swe run's hook-block turn cost (GH 1915). agent_runs gains a
+// nullable hook_block_tokens; existing rows stay NULL (no backfill).
+function migrateV58toV59(db: DatabaseSync): void {
+  beginImmediate(db);
+  try {
+    if (tableExists(db, 'agent_runs') && !hasColumn(db, 'agent_runs', 'hook_block_tokens')) {
+      db.exec('ALTER TABLE agent_runs ADD COLUMN hook_block_tokens INTEGER');
+    }
+    commitTransaction(db);
+  } catch (err) {
+    try {
+      rollbackTransaction(db);
+    } catch {
+      // Original error wins.
+    }
+    throw err;
+  }
+}
+
+// v59→v60: 'reads_config' edges (GH 2325), plus the 'covers' edge kind and the
+// 'runner' symbol kind GH 2326 emits. wm_symbols and wm_edges are rebuilt,
+// rows and ids kept, so their kind CHECKs admit them; their indexes and the
+// wm_symbols FTS triggers drop with the old tables and come back in the
+// schema.sql reapply.
+function migrateV59toV60(db: DatabaseSync): void {
+  const symbolsDone = !tableExists(db, 'wm_symbols') || readTableSql(db, 'wm_symbols').includes("'runner'");
+  const edgesDone = !tableExists(db, 'wm_edges') || readTableSql(db, 'wm_edges').includes("'reads_config'");
+  if (symbolsDone && edgesDone) return;
+  db.exec('PRAGMA foreign_keys = OFF');
+  beginImmediate(db);
+  try {
+    if (!symbolsDone) {
+      rebuildTable(
+        db,
+        'wm_symbols',
+        `
+          id              INTEGER PRIMARY KEY,
+          repo            TEXT    NOT NULL,
+          path            TEXT    NOT NULL,
+          kind            TEXT    NOT NULL CHECK (kind IN ('function','method','class','interface','type','const','sh_function','sql_table','sql_index','sql_trigger','module','hook','runner')),
+          qualified_name  TEXT    NOT NULL,
+          signature       TEXT    NOT NULL DEFAULT '',
+          doc             TEXT    NOT NULL DEFAULT '',
+          start_line      INTEGER,
+          end_line        INTEGER,
+          body_hash       TEXT    NOT NULL,
+          exported        INTEGER NOT NULL DEFAULT 0,
+          terms           TEXT    NOT NULL DEFAULT '',
+          run_order       INTEGER,
+          UNIQUE (repo, path, kind, qualified_name)
+        `,
+        [
+          ['id', 'NULL'], ['repo', "''"], ['path', "''"], ['kind', "'module'"], ['qualified_name', "''"],
+          ['signature', "''"], ['doc', "''"], ['start_line', 'NULL'], ['end_line', 'NULL'], ['body_hash', "''"],
+          ['exported', '0'], ['terms', "''"], ['run_order', 'NULL'],
+        ],
+      );
+    }
+    if (!edgesDone) {
+      rebuildTable(
+        db,
+        'wm_edges',
+        `
+          src_id      INTEGER NOT NULL REFERENCES wm_symbols(id) ON DELETE CASCADE,
+          dst_id      INTEGER REFERENCES wm_symbols(id) ON DELETE SET NULL,
+          dst_name    TEXT    NOT NULL,
+          kind        TEXT    NOT NULL CHECK (kind IN ('calls','imports','instantiates','sources','runs','reads_table','writes_table','indexes','triggers_on','bundles','reads_config','covers')),
+          resolution  TEXT    NOT NULL DEFAULT 'unresolved' CHECK (resolution IN ('exact','name','unresolved')),
+          line        INTEGER,
+          hint        TEXT
+        `,
+        [
+          ['src_id', '0'], ['dst_id', 'NULL'], ['dst_name', "''"], ['kind', "'calls'"],
+          ['resolution', "'unresolved'"], ['line', 'NULL'], ['hint', 'NULL'],
+        ],
+      );
+    }
+    if (tableExists(db, 'wm_edges')) {
+      const fkViolations = db.prepare('PRAGMA foreign_key_check(wm_edges)').all() as unknown[];
+      if (fkViolations.length > 0) {
+        throw new Error(
+          `migrateV59toV60: foreign_key_check found ${fkViolations.length} dangling reference(s) after the wm_symbols rebuild`,
+        );
+      }
+    }
+    commitTransaction(db);
+  } catch (err) {
+    try {
+      rollbackTransaction(db);
+    } catch {
+      // Original error wins.
+    }
+    throw err;
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON');
+  }
+}
+
+// v60→v61: GitHub PR rows (GH 2513). prs and pr_closes are new tables, written
+// by syncRemotePrs from issue_reconcile_remote and read by the dashboard's
+// PR open-to-merge tiles; no backfill.
+function migrateV60toV61(db: DatabaseSync): void {
+  beginImmediate(db);
+  try {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS prs (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        repo        TEXT    NOT NULL,
+        number      INTEGER NOT NULL CHECK (number > 0),
+        state       TEXT    NOT NULL CHECK (state IN ('open','closed','merged')),
+        created_at  DATETIME NOT NULL,
+        merged_at   DATETIME,
+        updated_at  DATETIME NOT NULL,
+        synced_at   DATETIME NOT NULL,
+        UNIQUE (repo, number)
+      );
+      CREATE TABLE IF NOT EXISTS pr_closes (
+        pr_id         INTEGER NOT NULL REFERENCES prs(id) ON DELETE CASCADE,
+        issue_number  INTEGER NOT NULL CHECK (issue_number > 0),
+        PRIMARY KEY (pr_id, issue_number)
+      );
+    `);
+    commitTransaction(db);
+  } catch (err) {
+    try {
+      rollbackTransaction(db);
+    } catch {
+      // Original error wins.
+    }
+    throw err;
+  }
+}
+
+// v61→v62: repos.indexed_commit (GH 2584), the commit a scan read the repo's
+// world model from. Every existing row keeps NULL, so its first read reindexes
+// it at a commit. repos.indexed_stamp records the extractor and schema version
+// that index was built with.
+function migrateV61toV62(db: DatabaseSync): void {
+  beginImmediate(db);
+  try {
+    if (tableExists(db, 'repos')) {
+      if (!hasColumn(db, 'repos', 'indexed_commit')) db.exec('ALTER TABLE repos ADD COLUMN indexed_commit TEXT');
+      if (!hasColumn(db, 'repos', 'indexed_stamp')) db.exec('ALTER TABLE repos ADD COLUMN indexed_stamp TEXT');
+    }
+    commitTransaction(db);
+  } catch (err) {
+    try {
+      rollbackTransaction(db);
+    } catch {
+      // Original error wins.
+    }
+    throw err;
+  }
+}
+
+const WM_FRESHNESS_DDL =`CREATE TABLE IF NOT EXISTS wm_freshness (
+    repo                TEXT    PRIMARY KEY REFERENCES repos(name) ON DELETE CASCADE ON UPDATE CASCADE,
+    target_ref          TEXT,
+    target_commit       TEXT,
+    target_fetched_at   TEXT,
+    reindex_state       TEXT    NOT NULL DEFAULT 'idle' CHECK (reindex_state IN ('idle','running','failed')),
+    reindex_mode        TEXT    CHECK (reindex_mode IN ('incremental','full')),
+    reindex_trigger     TEXT    CHECK (reindex_trigger IN ('read','spawn','startup','scan','hook','fetch')),
+    reindex_started_at  TEXT,
+    reindex_finished_at TEXT,
+    reindex_elapsed_ms  INTEGER,
+    reindex_outcome     TEXT    CHECK (reindex_outcome IN ('ok','error')),
+    updated_at          TEXT    NOT NULL
+)`;
+
+// v62→v63: wm_freshness (GH 2584), one row per repo with its resolved target
+// and the state of its newest reindex. Existing repos get no row, which reads
+// as state 'idle' until their next reindex writes one.
+function migrateV62toV63(db: DatabaseSync): void {
+  beginImmediate(db);
+  try {
+    db.exec(WM_FRESHNESS_DDL);
+    commitTransaction(db);
+  } catch (err) {
+    try {
+      rollbackTransaction(db);
+    } catch {
+      // Original error wins.
+    }
+    throw err;
+  }
+}
+
+// v63→v64: wm_directories.readme_review_pending (GH 2584), set when a reindex
+// changes a README-sourced summary and cleared once a world-model read lists
+// it to bro. Existing rows start at 0.
+function migrateV63toV64(db: DatabaseSync): void {
+  beginImmediate(db);
+  try {
+    if (tableExists(db, 'wm_directories') && !hasColumn(db, 'wm_directories', 'readme_review_pending')) {
+      db.exec('ALTER TABLE wm_directories ADD COLUMN readme_review_pending INTEGER NOT NULL DEFAULT 0');
+    }
+    commitTransaction(db);
+  } catch (err) {
+    try {
+      rollbackTransaction(db);
+    } catch {
+      // Original error wins.
+    }
+    throw err;
+  }
+}
+
+// v64→v65: validation_attempts.reviewed_sha (GH 2684), the commit the
+// reviewer's spawn named. Existing rows keep NULL.
+function migrateV64toV65(db: DatabaseSync): void {
+  beginImmediate(db);
+  try {
+    if (tableExists(db, 'validation_attempts') && !hasColumn(db, 'validation_attempts', 'reviewed_sha')) {
+      db.exec('ALTER TABLE validation_attempts ADD COLUMN reviewed_sha TEXT');
+    }
+    commitTransaction(db);
+  } catch (err) {
+    try {
+      rollbackTransaction(db);
+    } catch {
+      // Original error wins.
+    }
+    throw err;
+  }
+}
+
+// v65→v66: tasks.workflow_mode (GH 2225), the plugin_config.workflow_mode the
+// shared close path read when the task closed. Existing rows keep NULL.
+function migrateV65toV66(db: DatabaseSync): void {
+  beginImmediate(db);
+  try {
+    if (tableExists(db, 'tasks') && !hasColumn(db, 'tasks', 'workflow_mode')) {
+      db.exec(
+        "ALTER TABLE tasks ADD COLUMN workflow_mode TEXT CHECK (workflow_mode IS NULL OR workflow_mode IN ('truest','agile'))",
+      );
+    }
+    commitTransaction(db);
+  } catch (err) {
+    try {
+      rollbackTransaction(db);
+    } catch {
+      // Original error wins.
+    }
+    throw err;
+  }
+}
+
+// v66→v67: tasks.base_sha and tasks.wm_commit (GH 2866), the base commit and
+// world-model commit the environment gate proved. Existing rows keep NULL.
+function migrateV66toV67(db: DatabaseSync): void {
+  beginImmediate(db);
+  try {
+    if (tableExists(db, 'tasks')) {
+      for (const column of ['base_sha', 'wm_commit']) {
+        if (!hasColumn(db, 'tasks', column)) db.exec(`ALTER TABLE tasks ADD COLUMN ${column} TEXT`);
+      }
+    }
+    commitTransaction(db);
+  } catch (err) {
+    try {
+      rollbackTransaction(db);
+    } catch {
+      // Original error wins.
+    }
+    throw err;
+  }
+}
+
+// v67→v68: validation_attempts.probes_json (GH 2866), the checks a code-reviewer
+// ran for its verdict. Existing rows keep NULL.
+function migrateV67toV68(db: DatabaseSync): void {
+  beginImmediate(db);
+  try {
+    if (tableExists(db, 'validation_attempts') && !hasColumn(db, 'validation_attempts', 'probes_json')) {
+      db.exec('ALTER TABLE validation_attempts ADD COLUMN probes_json TEXT');
+    }
+    commitTransaction(db);
+  } catch (err) {
+    try {
+      rollbackTransaction(db);
+    } catch {
+      // Original error wins.
+    }
+    throw err;
+  }
+}
+
+// v68→v69: the close-lint record (GH 2570). Adds lint_runs(task → tasks ON
+// DELETE CASCADE, commit_sha, base_sha, fingerprint, source gate|integrate,
+// started_at, finished_at, exit_code, created_at) with an index on (task_id,
+// commit_sha, finished_at), and lint_run_results(run → lint_runs ON DELETE
+// CASCADE, ordinal, name, exit_code, elapsed_s, output_tail, PK(run_id,
+// ordinal)). New tables only; no backfill. A re-run is a no-op.
+function migrateV68toV69(db: DatabaseSync): void {
+  if (!tableExists(db, 'tasks')) return;
+  beginImmediate(db);
+  try {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS lint_runs (
+        id           INTEGER PRIMARY KEY,
+        task_id      INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        commit_sha   TEXT    NOT NULL,
+        base_sha     TEXT    NOT NULL,
+        fingerprint  TEXT    NOT NULL,
+        source       TEXT    NOT NULL CHECK (source IN ('gate','integrate')),
+        started_at   TEXT    NOT NULL,
+        finished_at  TEXT,
+        exit_code    INTEGER,
+        created_at   TEXT    NOT NULL DEFAULT ${ISO_NOW_DEFAULT}
+      );
+      CREATE INDEX IF NOT EXISTS idx_lint_runs_task_commit
+        ON lint_runs(task_id, commit_sha, finished_at);
+      CREATE TABLE IF NOT EXISTS lint_run_results (
+        run_id       INTEGER NOT NULL REFERENCES lint_runs(id) ON DELETE CASCADE,
+        ordinal      INTEGER NOT NULL,
+        name         TEXT    NOT NULL,
+        exit_code    INTEGER,
+        elapsed_s    REAL,
+        output_tail  TEXT,
+        PRIMARY KEY (run_id, ordinal)
+      );
+    `);
+    commitTransaction(db);
+  } catch (err) {
+    try {
+      rollbackTransaction(db);
+    } catch {
+      // Original error wins.
+    }
+    throw err;
+  }
+}
+
+// v69→v70: wm_files.lane (GH 2886), the test or product lane a scan stores
+// per file. Existing rows are backfilled by the default rules; the next scan
+// applies the project's world_model_test_lane config.
+function migrateV69toV70(db: DatabaseSync): void {
+  beginImmediate(db);
+  try {
+    if (tableExists(db, 'wm_files') && !hasColumn(db, 'wm_files', 'lane')) {
+      db.exec("ALTER TABLE wm_files ADD COLUMN lane TEXT NOT NULL DEFAULT 'product' CHECK (lane IN ('test','product'))");
+      const markTest = db.prepare(`UPDATE wm_files SET lane = 'test' WHERE id = ?`);
+      for (const f of db.prepare('SELECT id, path FROM wm_files').all() as Array<{ id: number; path: string }>) {
+        if (isDefaultTestPath(f.path)) markTest.run(f.id);
+      }
+    }
+    commitTransaction(db);
+  } catch (err) {
+    try {
+      rollbackTransaction(db);
+    } catch {
+      // Original error wins.
+    }
+    throw err;
+  }
+}
+
+// v70→v71: the architect, cto, ceo and pm consultant templates left the plugin
+// (GH 3068). Their seeded rows point at deleted plugin files, so they go; a row
+// promoted to a project: copy keeps its prompt file and stays. No table holds a
+// foreign key to agents, and agent_runs, audit and discussions name agents by
+// text, so their history stays as written.
+function migrateV70toV71(db: DatabaseSync): void {
+  if (!tableExists(db, 'agents')) return;
+  beginImmediate(db);
+  try {
+    db.exec(`
+      -- LINT-ALLOW: removes only the rows whose plugin template file was deleted (GH 3068).
+      DELETE FROM agents
+       WHERE name IN ('architect', 'cto', 'ceo', 'pm')
+         AND file_path = 'plugin:templates/agents/' || name || '.md'
+    `);
+    commitTransaction(db);
+  } catch (err) {
+    try {
+      rollbackTransaction(db);
+    } catch {
+      // Original error wins.
+    }
+    throw err;
+  }
+}
+
+// v71→v72: tasks.no_code_class (GH 3075), docs or prompts for a task bro
+// authors itself in its worktree. Existing rows keep NULL: code tasks.
+function migrateV71toV72(db: DatabaseSync): void {
+  beginImmediate(db);
+  try {
+    if (tableExists(db, 'tasks') && !hasColumn(db, 'tasks', 'no_code_class')) {
+      db.exec("ALTER TABLE tasks ADD COLUMN no_code_class TEXT CHECK (no_code_class IS NULL OR no_code_class IN ('docs','prompts'))");
+    }
+    commitTransaction(db);
+  } catch (err) {
+    try {
+      rollbackTransaction(db);
+    } catch {
+      // Original error wins.
+    }
+    throw err;
+  }
+}
+
+// v72→v73: lanes and lane_issues (GH 3020), the issues a session's lane owns.
+// Each session with a session_handoffs row or a bro agent_runs row gets a lane;
+// its handoff issue and every issue its agent_runs rows name join it. Rows
+// already there are kept, so a rerun adds nothing.
+function migrateV72toV73(db: DatabaseSync): void {
+  beginImmediate(db);
+  try {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS lanes (
+          id          INTEGER PRIMARY KEY AUTOINCREMENT,
+          session_id  TEXT    NOT NULL UNIQUE,
+          created_at  TEXT    NOT NULL,
+          updated_at  TEXT    NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS lane_issues (
+          lane_id   INTEGER NOT NULL REFERENCES lanes(id) ON DELETE CASCADE,
+          issue_id  INTEGER NOT NULL REFERENCES issues(id),
+          added_at  TEXT    NOT NULL,
+          PRIMARY KEY (lane_id, issue_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_lane_issues_issue ON lane_issues(issue_id);
+    `);
+    const handoffs = tableExists(db, 'session_handoffs');
+    const runs = tableExists(db, 'agent_runs');
+    const laneSources = [
+      handoffs ? 'SELECT session_id, created_at AS at FROM session_handoffs' : null,
+      runs ? "SELECT session_id, started_at AS at FROM agent_runs WHERE agent_type = 'bro' AND session_id IS NOT NULL" : null,
+    ].filter((s): s is string => s !== null);
+    // An INSERT that adds no row still writes a sqlite_sequence row for lanes, so
+    // a DB with no session skips it and keeps sqlite_sequence as it was.
+    const anySession = (sources: string[]): boolean =>
+      (db.prepare(`SELECT EXISTS (${sources.join(' UNION ALL ')}) AS found`).get() as { found: number }).found === 1;
+    if (laneSources.length > 0 && anySession(laneSources)) {
+      db.exec(`
+        INSERT INTO lanes (session_id, created_at, updated_at)
+        SELECT session_id, COALESCE(MIN(at), ${ISO_NOW_DEFAULT}), COALESCE(MAX(at), ${ISO_NOW_DEFAULT})
+          FROM (${laneSources.join(' UNION ALL ')})
+         GROUP BY session_id
+        ON CONFLICT (session_id) DO NOTHING
+      `);
+    }
+    const issueSources = [
+      handoffs ? 'SELECT session_id, issue_id, created_at AS at FROM session_handoffs WHERE issue_id IS NOT NULL' : null,
+      runs ? 'SELECT session_id, issue_id, started_at AS at FROM agent_runs WHERE issue_id IS NOT NULL AND session_id IS NOT NULL' : null,
+    ].filter((s): s is string => s !== null);
+    if (issueSources.length > 0 && tableExists(db, 'issues')) {
+      db.exec(`
+        INSERT INTO lane_issues (lane_id, issue_id, added_at)
+        SELECT l.id, s.issue_id, COALESCE(MIN(s.at), ${ISO_NOW_DEFAULT})
+          FROM (${issueSources.join(' UNION ALL ')}) s
+          JOIN lanes l ON l.session_id = s.session_id
+          JOIN issues i ON i.id = s.issue_id
+         GROUP BY l.id, s.issue_id
+        ON CONFLICT (lane_id, issue_id) DO NOTHING
+      `);
+    }
+    commitTransaction(db);
+  } catch (err) {
+    try {
+      rollbackTransaction(db);
+    } catch {
+      // Original error wins.
+    }
+    throw err;
+  }
+}
+
+// v73→v74: the world-model edge bundle. wm_symbols gains the nullable
+// params_json (GH 3176), and wm_edges is rebuilt, rows kept, so its kind CHECK
+// admits 'references_value' (GH 1842), 'mentions_path' and 'doc_link'
+// (GH 2948) and 'generated_from' (GH 2949), reserved until their writers ship;
+// its indexes drop with the old table and come back in the schema.sql reapply.
+// symbols_md5 is cleared so the next scan re-parses every file and fills
+// params_json.
+function migrateV73toV74(db: DatabaseSync): void {
+  beginImmediate(db);
+  try {
+    if (tableExists(db, 'wm_symbols') && !hasColumn(db, 'wm_symbols', 'params_json')) {
+      db.exec('ALTER TABLE wm_symbols ADD COLUMN params_json TEXT');
+    }
+    if (tableExists(db, 'wm_edges') && !readTableSql(db, 'wm_edges').includes("'generated_from'")) {
+      rebuildTable(
+        db,
+        'wm_edges',
+        `
+          src_id      INTEGER NOT NULL REFERENCES wm_symbols(id) ON DELETE CASCADE,
+          dst_id      INTEGER REFERENCES wm_symbols(id) ON DELETE SET NULL,
+          dst_name    TEXT    NOT NULL,
+          kind        TEXT    NOT NULL CHECK (kind IN ('calls','imports','instantiates','sources','runs','reads_table','writes_table','indexes','triggers_on','bundles','reads_config','covers','references_value','mentions_path','doc_link','generated_from')),
+          resolution  TEXT    NOT NULL DEFAULT 'unresolved' CHECK (resolution IN ('exact','name','unresolved')),
+          line        INTEGER,
+          hint        TEXT
+        `,
+        [
+          ['src_id', '0'], ['dst_id', 'NULL'], ['dst_name', "''"], ['kind', "'calls'"],
+          ['resolution', "'unresolved'"], ['line', 'NULL'], ['hint', 'NULL'],
+        ],
+      );
+    }
+    if (tableExists(db, 'wm_files') && hasColumn(db, 'wm_files', 'symbols_md5')) {
+      db.exec('UPDATE wm_files SET symbols_md5 = NULL');
+    }
+    commitTransaction(db);
+  } catch (err) {
+    try {
+      rollbackTransaction(db);
+    } catch {
+      // Original error wins.
+    }
+    throw err;
+  }
+}
+
+// v74→v75: the per-task world-model overlay (GH 2957). New tables only, with
+// no FK into the workflow tables; no existing row moves. The indexes come from
+// the schema.sql reapply.
+function migrateV74toV75(db: DatabaseSync): void {
+  beginImmediate(db);
+  try {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS wm_overlays (
+          id          INTEGER PRIMARY KEY,
+          task_id     INTEGER NOT NULL UNIQUE,
+          repo        TEXT    NOT NULL,
+          base_sha    TEXT    NOT NULL,
+          commit_sha  TEXT    NOT NULL,
+          built_at    TEXT    NOT NULL,
+          path_count  INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS wm_overlay_files (
+          overlay_id   INTEGER NOT NULL REFERENCES wm_overlays(id) ON DELETE CASCADE,
+          path         TEXT    NOT NULL,
+          status       TEXT    NOT NULL CHECK (status IN ('present','deleted')),
+          content_md5  TEXT,
+          size_bytes   INTEGER,
+          symbols_md5  TEXT,
+          PRIMARY KEY (overlay_id, path)
+      );
+      CREATE TABLE IF NOT EXISTS wm_overlay_symbols (
+          id              INTEGER PRIMARY KEY,
+          overlay_id      INTEGER NOT NULL REFERENCES wm_overlays(id) ON DELETE CASCADE,
+          path            TEXT    NOT NULL,
+          kind            TEXT    NOT NULL CHECK (kind IN ('function','method','class','interface','type','const','sh_function','sql_table','sql_index','sql_trigger','module','hook','runner')),
+          qualified_name  TEXT    NOT NULL,
+          signature       TEXT    NOT NULL DEFAULT '',
+          doc             TEXT    NOT NULL DEFAULT '',
+          start_line      INTEGER,
+          end_line        INTEGER,
+          body_hash       TEXT    NOT NULL,
+          exported        INTEGER NOT NULL DEFAULT 0,
+          run_order       INTEGER,
+          params_json     TEXT,
+          UNIQUE (overlay_id, path, kind, qualified_name)
+      );
+      CREATE TABLE IF NOT EXISTS wm_overlay_edges (
+          overlay_id      INTEGER NOT NULL REFERENCES wm_overlays(id) ON DELETE CASCADE,
+          src_id         INTEGER NOT NULL REFERENCES wm_overlay_symbols(id) ON DELETE CASCADE,
+          dst_overlay_id  INTEGER REFERENCES wm_overlay_symbols(id) ON DELETE SET NULL,
+          dst_symbol_id   INTEGER REFERENCES wm_symbols(id) ON DELETE SET NULL,
+          dst_name        TEXT    NOT NULL,
+          kind            TEXT    NOT NULL CHECK (kind IN ('calls','imports','instantiates','sources','runs','reads_table','writes_table','indexes','triggers_on','bundles','reads_config','covers','references_value','mentions_path','doc_link','generated_from')),
+          resolution      TEXT    NOT NULL DEFAULT 'unresolved' CHECK (resolution IN ('exact','name','unresolved')),
+          line            INTEGER,
+          hint            TEXT,
+          CHECK (dst_overlay_id IS NULL OR dst_symbol_id IS NULL)
+      );
+    `);
+    commitTransaction(db);
+  } catch (err) {
+    try {
+      rollbackTransaction(db);
+    } catch {
+      // Original error wins.
+    }
+    throw err;
+  }
+}
+
+// v76 step, repos.mode (GH 3279). A repo with a confirmed policy (a
+// target_branch, written by onboard_apply or the config backfill) keeps its
+// current rules at NULL, the project's workflow_mode; one with none becomes
+// exempt, as scan_run registers a new repo.
+function addRepoMode(db: DatabaseSync): void {
+  if (!tableExists(db, 'repos') || hasColumn(db, 'repos', 'mode')) return;
+  db.exec("ALTER TABLE repos ADD COLUMN mode TEXT CHECK (mode IS NULL OR mode IN ('truest','agile','exempt'))");
+  db.exec("UPDATE repos SET mode = 'exempt' WHERE target_branch IS NULL");
+}
+
+// v76 step, tasks.workflow_mode admits exempt (GH 3281). SQLite cannot widen a
+// CHECK in place, so tasks is rebuilt with every row copied unchanged: NULL,
+// truest and agile stay as they are and nothing is backfilled to exempt. The
+// rebuild keeps ids and the AUTOINCREMENT mark, so the child tables' task_id
+// references still resolve; applySchema holds foreign_keys OFF, so the drop
+// cascades nothing, and the tasks indexes come back in the schema.sql reapply.
+function widenTaskWorkflowMode(db: DatabaseSync): void {
+  if (!tableExists(db, 'tasks') || readTableSql(db, 'tasks').includes("'truest','agile','exempt'")) return;
+  rebuildTable(
+    db,
+    'tasks',
+    `
+      id                INTEGER PRIMARY KEY AUTOINCREMENT,
+      issue_id          INTEGER NOT NULL REFERENCES issues(id),
+      branch_id         TEXT    NOT NULL,
+      parent_branch_id  TEXT,
+      title             TEXT    NOT NULL DEFAULT '',
+      description       TEXT    NOT NULL,
+      status            TEXT    NOT NULL DEFAULT 'pending'
+                          CHECK (status IN ('pending','running','needs_validation','completed','closed','failed','escalated')),
+      spec_body         TEXT    NOT NULL DEFAULT '',
+      commit_sha        TEXT,
+      repo              TEXT    REFERENCES repos(name) ON DELETE RESTRICT,
+      prompt_bearing    INTEGER NOT NULL DEFAULT 0,
+      files             TEXT    NOT NULL DEFAULT '[]',
+      verification      TEXT    NOT NULL DEFAULT '[]',
+      created_at        TEXT    NOT NULL,
+      updated_at        TEXT    NOT NULL,
+      completed_at      TEXT,
+      effort            TEXT    NOT NULL DEFAULT 'medium'
+                          CHECK (effort IN ('low','medium','high')),
+      completion_report TEXT,
+      spawn_note        TEXT,
+      checkpoint        TEXT,
+      worktree_path     TEXT,
+      worktree_adopted  INTEGER NOT NULL DEFAULT 0 CHECK (worktree_adopted IN (0,1)),
+      workflow_mode     TEXT CHECK (workflow_mode IS NULL OR workflow_mode IN ('truest','agile','exempt')),
+      base_sha          TEXT,
+      wm_commit         TEXT,
+      no_code_class     TEXT CHECK (no_code_class IS NULL OR no_code_class IN ('docs','prompts'))
+    `,
+    [
+      ['id', 'NULL'], ['issue_id', '0'], ['branch_id', "''"], ['parent_branch_id', 'NULL'], ['title', "''"],
+      ['description', "''"], ['status', "'pending'"], ['spec_body', "''"], ['commit_sha', 'NULL'], ['repo', 'NULL'],
+      ['prompt_bearing', '0'], ['files', "'[]'"], ['verification', "'[]'"], ['created_at', "''"],
+      ['updated_at', "''"], ['completed_at', 'NULL'], ['effort', "'medium'"], ['completion_report', 'NULL'],
+      ['spawn_note', 'NULL'], ['checkpoint', 'NULL'], ['worktree_path', 'NULL'], ['worktree_adopted', '0'],
+      ['workflow_mode', 'NULL'], ['base_sha', 'NULL'], ['wm_commit', 'NULL'], ['no_code_class', 'NULL'],
+    ],
+  );
+}
+
+// v75→v76: one transaction; each schema step is its own guarded, idempotent
+// block, so a later v76 constraint change joins as one more step.
+function migrateV75toV76(db: DatabaseSync): void {
+  beginImmediate(db);
+  try {
+    addRepoMode(db);
+    widenTaskWorkflowMode(db);
+    commitTransaction(db);
+  } catch (err) {
+    try {
+      rollbackTransaction(db);
+    } catch {
+      // Original error wins.
+    }
+    throw err;
+  }
 }
 
 // v22→v23: the repos-centric schema (#155). repos(name) becomes the FK hub.
@@ -2453,7 +3960,7 @@ function migrateV22toV23(db: DatabaseSync): void {
   };
 
   db.exec('PRAGMA foreign_keys = OFF');
-  db.exec('BEGIN');
+  beginImmediate(db);
   try {
     // (1) the repos remotes column — the per-repo remote list. scan_run populates
     // it from each repo's actual git remotes (#979); migrateV26toV27 drains any
@@ -2663,10 +4170,10 @@ function migrateV22toV23(db: DatabaseSync): void {
         `migrateV22toV23: foreign_key_check found ${violations.length} dangling reference(s) after the repos-centric migration`,
       );
     }
-    db.exec('COMMIT');
+    commitTransaction(db);
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      rollbackTransaction(db);
     } catch {
       // Original error wins.
     }
@@ -2678,7 +4185,7 @@ function migrateV22toV23(db: DatabaseSync): void {
 
 // v23→v24: cheatcode registry data-integrity (#150) + origin provenance (#152).
 //
-//   (#150) Delete the rows the scan-ingest leaked. scripts/scan.sh used to
+//   (#150) Delete the rows the scan-ingest leaked. The shell scanner used to
 //     line-split human-formatted `claude plugin list` stdout, inserting header
 //     words (Installed/Version/Scope/Status/Location), the ❯ glyph, and
 //     tokenized fragments as fake cheatcodes rows (all source_url='scan_discovered').
@@ -2698,7 +4205,7 @@ function migrateV23toV24(db: DatabaseSync): void {
   if (!tableExists(db, 'cheatcodes')) return;
 
   db.exec('PRAGMA foreign_keys = OFF');
-  db.exec('BEGIN');
+  beginImmediate(db);
   try {
     // (#150) Drop the scan-ingest garbage before the rebuild copies rows over.
     // Charset gate + header-word denylist. Builtins (origin='builtin') are never
@@ -2766,10 +4273,10 @@ function migrateV23toV24(db: DatabaseSync): void {
       );
     }
 
-    db.exec('COMMIT');
+    commitTransaction(db);
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      rollbackTransaction(db);
     } catch {
       // original error wins
     }
@@ -2789,8 +4296,9 @@ function migrateV24toV25(db: DatabaseSync): void {
   if (!tableExists(db, 'cheatcodes')) {
     return;
   }
-  db.exec('BEGIN');
+  beginImmediate(db);
   try {
+    deleteBuiltinCheatcodeAttachments(db, 'tmb_push-triage');
     // LINT-ALLOW: v24→v25 removes the split tmb_push-triage builtin row, replaced by two rows below (#161).
     db.exec("DELETE FROM cheatcodes WHERE name = 'tmb_push-triage' AND origin = 'builtin'");
     db.exec(`
@@ -2802,7 +4310,7 @@ function migrateV24toV25(db: DatabaseSync): void {
          NULL, 'skills/tmb_push-gate/SKILL.md', NULL, 'curated', 'global', 'active',
          datetime('now'), datetime('now'), datetime('now')),
         ('tmb_comment-triage', 'skill', 'builtin',
-         'Bro''s PR/MR comment triage — resolve the PR, fetch the comment threads, judge which are task-worthy, and dispatch SWE per ratified group. Loaded by bro when /monitor surfaces PR/MR comments.',
+         'Bro''s PR/MR comment triage — resolve the PR, fetch the comment threads, judge which are task-worthy, and dispatch SWE per group without waiting on the Human. Loaded by bro when review comments reach a PR it owns.',
          NULL, 'skills/tmb_comment-triage/SKILL.md', NULL, 'curated', 'global', 'active',
          datetime('now'), datetime('now'), datetime('now'))
     `);
@@ -2812,10 +4320,10 @@ function migrateV24toV25(db: DatabaseSync): void {
         `migrateV24toV25: foreign_key_check found ${violations.length} dangling reference(s) after the push-triage skill split`,
       );
     }
-    db.exec('COMMIT');
+    commitTransaction(db);
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      rollbackTransaction(db);
     } catch {
       // Original error wins.
     }
@@ -2833,7 +4341,7 @@ function migrateV25toV26(db: DatabaseSync): void {
   if (hasColumn(db, 'validation_attempts', 'mcp_available')) return;
 
   db.exec('PRAGMA foreign_keys = OFF');
-  db.exec('BEGIN');
+  beginImmediate(db);
   try {
     // LINT-ALLOW: scratch table for the SQLite CHECK-rebuild swap (#157).
     db.exec('DROP TABLE IF EXISTS validation_attempts_new');
@@ -2872,10 +4380,10 @@ function migrateV25toV26(db: DatabaseSync): void {
       );
     }
 
-    db.exec('COMMIT');
+    commitTransaction(db);
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      rollbackTransaction(db);
     } catch {
       // original error wins
     }
@@ -2894,7 +4402,7 @@ function migrateV25toV26(db: DatabaseSync): void {
 function migrateV26toV27(db: DatabaseSync): void {
   if (!tableExists(db, 'plugin_config')) return;
 
-  db.exec('BEGIN');
+  beginImmediate(db);
   try {
     if (tableExists(db, 'repos')) {
       const scalarFromConfig = (key: string): string | null => {
@@ -2946,10 +4454,10 @@ function migrateV26toV27(db: DatabaseSync): void {
       "DELETE FROM plugin_config WHERE key IN ('pr_target', 'branching_model', 'protected_branches', 'remotes')",
     ).run();
 
-    db.exec('COMMIT');
+    commitTransaction(db);
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      rollbackTransaction(db);
     } catch {
       // original error wins
     }
@@ -2958,11 +4466,11 @@ function migrateV26toV27(db: DatabaseSync): void {
 }
 
 function migrateV7toV8(db: DatabaseSync): void {
-  db.exec('BEGIN');
+  beginImmediate(db);
   try {
     // Drop the SQLite directories infrastructure — world model moved to
-    // kuzu graph DB (ADR 0002). World-model data is rebuilt from /scan on
-    // first use; nothing to migrate out.
+    // a separate graph DB (ADR 0002; back in this DB as wm_* since v42). Data
+    // is rebuilt from /scan on first use; nothing to migrate out.
     db.exec('DROP TRIGGER IF EXISTS directories_au_new');
     db.exec('DROP TRIGGER IF EXISTS directories_au');
     db.exec('DROP TRIGGER IF EXISTS directories_ad');
@@ -2975,10 +4483,10 @@ function migrateV7toV8(db: DatabaseSync): void {
     db.exec('DROP TABLE IF EXISTS directories_fts');
     // LINT-ALLOW: v7→v8 migration retires the SQLite world-model tables per ADR 0002 (graph DB substrate).
     db.exec('DROP TABLE IF EXISTS directories');
-    db.exec('COMMIT');
+    commitTransaction(db);
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      rollbackTransaction(db);
     } catch {
       // Original error wins.
     }
@@ -2987,7 +4495,7 @@ function migrateV7toV8(db: DatabaseSync): void {
 }
 
 function migrateV6toV7(db: DatabaseSync): void {
-  db.exec('BEGIN');
+  beginImmediate(db);
   try {
     // Drop file_registry infrastructure — superseded by the directory-level
     // world model (ADR 0001). Order matters: triggers reference the virtual
@@ -3003,10 +4511,10 @@ function migrateV6toV7(db: DatabaseSync): void {
     db.exec('DROP TABLE IF EXISTS file_registry_fts');
     // LINT-ALLOW: v6→v7 migration retires file_registry per ADR 0001 (world-model substrate replaces per-file index).
     db.exec('DROP TABLE IF EXISTS file_registry');
-    db.exec('COMMIT');
+    commitTransaction(db);
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      rollbackTransaction(db);
     } catch {
       // Original error wins.
     }
@@ -3015,7 +4523,7 @@ function migrateV6toV7(db: DatabaseSync): void {
 }
 
 function migrateV5toV6(db: DatabaseSync): void {
-  db.exec('BEGIN');
+  beginImmediate(db);
   try {
     db.exec(
       "CREATE TABLE IF NOT EXISTS directories (" +
@@ -3057,10 +4565,10 @@ function migrateV5toV6(db: DatabaseSync): void {
     db.exec(
       'CREATE INDEX IF NOT EXISTS idx_directories_embeddings_model ON directories_embeddings(model_id)',
     );
-    db.exec('COMMIT');
+    commitTransaction(db);
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      rollbackTransaction(db);
     } catch {
       // Original error wins.
     }
@@ -3069,7 +4577,7 @@ function migrateV5toV6(db: DatabaseSync): void {
 }
 
 function migrateV4toV5(db: DatabaseSync): void {
-  db.exec('BEGIN');
+  beginImmediate(db);
   try {
     if (tableExists(db, 'issues')) {
       if (!hasColumn(db, 'issues', 'gh_iid')) {
@@ -3085,10 +4593,10 @@ function migrateV4toV5(db: DatabaseSync): void {
         "UPDATE issues SET gl_iid = remote_iid WHERE remote_kind = 'gitlab' AND remote_iid IS NOT NULL AND gl_iid IS NULL",
       );
     }
-    db.exec('COMMIT');
+    commitTransaction(db);
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      rollbackTransaction(db);
     } catch {
       // Original error wins.
     }
@@ -3097,7 +4605,7 @@ function migrateV4toV5(db: DatabaseSync): void {
 }
 
 function migrateV3toV4(db: DatabaseSync): void {
-  db.exec('BEGIN');
+  beginImmediate(db);
   try {
     // Source-table guards. The synthetic legacy-v1 upgrade fixture only
     // seeds plugin_meta + plugin_config, so the FK references would fail
@@ -3149,10 +4657,10 @@ function migrateV3toV4(db: DatabaseSync): void {
       `);
     }
 
-    db.exec('COMMIT');
+    commitTransaction(db);
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      rollbackTransaction(db);
     } catch {
       // Original error wins.
     }
@@ -3161,7 +4669,7 @@ function migrateV3toV4(db: DatabaseSync): void {
 }
 
 function migrateV2toV3(db: DatabaseSync): void {
-  db.exec('BEGIN');
+  beginImmediate(db);
   try {
     // Source-table guards. On a synthetic legacy-v1 upgrade path (only
     // plugin_meta + plugin_config seeded), the base content tables don't
@@ -3263,10 +4771,10 @@ function migrateV2toV3(db: DatabaseSync): void {
       db.exec(`INSERT INTO file_registry_fts(rowid, summary, path) SELECT rowid, summary, path FROM file_registry WHERE summary IS NOT NULL`);
     }
 
-    db.exec('COMMIT');
+    commitTransaction(db);
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      rollbackTransaction(db);
     } catch {
       // Original error wins.
     }
@@ -3275,7 +4783,7 @@ function migrateV2toV3(db: DatabaseSync): void {
 }
 
 function migrateV1toV2(db: DatabaseSync): void {
-  db.exec('BEGIN');
+  beginImmediate(db);
   try {
     // Translate the legacy onboarded marker forward before dropping its table.
     // Pre-#2876, `identity` was a single-row marker (presence == onboarded).
@@ -3487,10 +4995,10 @@ function migrateV1toV2(db: DatabaseSync): void {
       }
     }
 
-    db.exec('COMMIT');
+    commitTransaction(db);
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      rollbackTransaction(db);
     } catch {
       // Original error wins.
     }

@@ -6,13 +6,13 @@ import type { TrajectoryDB } from '../db.js';
 import { requireRoles } from '../middleware/agent-scope.js';
 import { insertAudit } from './audit.js';
 import { projectRootFromDbPath } from './containment.js';
-import { resolveRepoPath, taskWorktreePath } from './composites.js';
+import { resolveRepoPath, taskWorktreeDir } from './composites.js';
 
 type Fn = (args: Record<string, unknown>) => Promise<CallToolResult>;
 type Rec = Record<string, unknown>;
 
 const UNBOUND_SAMPLE = 20;
-const BACKFILL_AGENTS = new Set(['swe', 'pr-reviewer']);
+const BACKFILL_AGENTS = new Set(['swe', 'code-reviewer']);
 
 // Parses a JSONL transcript; unparsable lines are dropped.
 function readRecords(path: string): Rec[] {
@@ -331,7 +331,7 @@ export function agentRunsBackfill(db: TrajectoryDB, opts: BackfillOptions): Back
     if (!spawnTypes.has(session)) spawnTypes.set(session, sessionSpawnTypes(sessionRecords.get(session) ?? []));
     const agentType = spawnAgentType(path, spawnTypes.get(session));
     if (!agentType || !BACKFILL_AGENTS.has(agentType)) {
-      unbound(path, `subagent_type ${agentType ?? 'unknown'} is not swe or pr-reviewer`);
+      unbound(path, `subagent_type ${agentType ?? 'unknown'} is not swe or code-reviewer`);
       continue;
     }
     const taskId = taskIdFromTranscript(path);
@@ -339,8 +339,8 @@ export function agentRunsBackfill(db: TrajectoryDB, opts: BackfillOptions): Back
       unbound(path, 'no task_id=<N> in the spawn prompt');
       continue;
     }
-    const task = db.get<{ id: number; issue_id: number; branch_id: string; status: string; repo: string | null }>(
-      'SELECT id, issue_id, branch_id, status, repo FROM tasks WHERE id = ?',
+    const task = db.get<{ id: number; issue_id: number; branch_id: string; status: string; repo: string | null; worktree_path: string | null }>(
+      'SELECT id, issue_id, branch_id, status, repo, worktree_path FROM tasks WHERE id = ?',
       [taskId],
     );
     if (!task) {
@@ -375,7 +375,7 @@ export function agentRunsBackfill(db: TrajectoryDB, opts: BackfillOptions): Back
     const tokens = usageTotal(stats);
     report.tokens_total_added += tokens;
     const repoPath = resolveRepoPath(db, task.repo);
-    const rootDir = repoPath?.startsWith('/') ? taskWorktreePath(repoPath, task.branch_id) : null;
+    const rootDir = repoPath?.startsWith('/') ? taskWorktreeDir(repoPath, task) : null;
     if (target) {
       claimedRunIds.add(target.id);
       report.rows_updated++;
@@ -460,7 +460,7 @@ export function agentRunsBackfillTools(
     {
       name: 'agent_runs_backfill',
       description:
-        "Recover swe/pr-reviewer agent_runs from Claude Code transcripts on disk (read-only) as usage_source='backfill'; bro rows are left alone (the Stop hook meters bro per session); never overwrites measured rows; idempotent. dry_run (default true) only reports.",
+        "Recover swe/code-reviewer agent_runs from Claude Code transcripts on disk as usage_source='backfill'; leaves bro rows and measured rows alone; idempotent.",
       inputSchema: {
         type: 'object',
         properties: {

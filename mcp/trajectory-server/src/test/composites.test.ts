@@ -1,19 +1,26 @@
 import { after, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, writeFileSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { TrajectoryDB } from '../db.js';
-import { pinScanEnv, tempDB } from './helpers.js';
-import { compositeTools, filesToDirs, scopeCheckCommit, scopeSurface } from '../tools/composites.js';
-import { GraphHolder, type WorldModelGraph } from '../graph-db.js';
+import { pinScanEnv, seedReviewedCommit, seedReviewerObservation, tempDB } from './helpers.js';
+import { validationTools } from '../tools/validation.js';
+import { activeFindingProbes } from '../tools/verification-runs.js';
+import { reviewFindingsActive } from '../hooks/swe-verification-gate.js';
+import { compositeTools, filesToDirs, pathInFiles, prReviewDirRemovable, scopeCheckCommit, scopeSurface } from '../tools/composites.js';
+import { GraphHolder, type WorldModelGraph } from '../graph.js';
 import { issueTools } from '../tools/issues.js';
 import { taskTools } from '../tools/tasks.js';
 import { discussionTools } from '../tools/discussions.js';
 import { auditTools } from '../tools/audit.js';
 import { embed } from '../embeddings/model.js';
 import { upsertRepoRemotes } from '../repos/remotes.js';
+import { DATA_CONTRACTS, isSqlContract } from '../data-contracts.js';
+import { runDataContracts, trajectoryDbReader } from '../tools/trajectory-doctor.js';
+import { reviewQueueTools } from '../tools/review-queue.js';
 
 const scanPin = pinScanEnv();
 after(() => scanPin.restore());
@@ -165,6 +172,11 @@ describe('task_retry', () => {
       [issueId],
     );
     assert.ok(decisions.some((d) => d.body.includes('Retry rationale')));
+    const rationale = db.get<{ task_id: number | null }>(
+      `SELECT task_id FROM discussions WHERE issue_id = ? AND kind = 'decision' AND body LIKE 'Retry rationale%'`,
+      [issueId],
+    );
+    assert.equal(rationale!.task_id, out.task_id, 'the retry rationale belongs to the retry task');
 
     const auditRows = db.all<{ event_type: string }>(
       `SELECT event_type FROM audit WHERE issue_id = ?`,
@@ -381,7 +393,7 @@ describe('task_retry', () => {
     assert.match(parse(r)['error'] as string, /must not start with/);
   });
 
-  it('retry cap: rejects the 4th retry attempt (3 prior in lineage)', async () => {
+  it('no retry cap: a 4th retry in one lineage succeeds (GH 2857)', async () => {
     const db = tempDB();
     const issues = issueTools(db, '/tmp/.claude/tmb/trajectory.db');
     const tasks = taskTools(db);
@@ -431,17 +443,8 @@ describe('task_retry', () => {
     const id1 = await retryFrom(id0, 'fix/cap-v2');
     const id2 = await retryFrom(id1, 'fix/cap-v3');
     const id3 = await retryFrom(id2, 'fix/cap-v4');
-
-    await call(tasks.handlers, 'task_update_status', { agent: 'swe', task_id: id3, status: 'failed' });
-    await mkBranch('fix/cap-v5');
-
-    const denied = await call(composites.handlers, 'task_retry', {
-      agent: 'bro', failed_task_id: id3, new_branch_id: 'fix/cap-v5',
-      corrected_spec_body: 's', retry_rationale: 'fourth retry', description: 'd',
-    });
-    assert.ok(denied.isError, '4th retry must be rejected by the retry cap');
-    assert.match(parse(denied)['error'] as string, /retry limit reached \(3\)/);
-    assert.match(parse(denied)['error'] as string, /escalate to Human/);
+    const id4 = await retryFrom(id3, 'fix/cap-v5');
+    assert.notEqual(id4, id3);
 
     db.close();
   });
@@ -526,7 +529,7 @@ describe('bro_atomic_close', () => {
     );
   });
 
-  it('sets closed_at on parent issue when close_issue_if_last_task=true (regression: Bug 1)', async () => {
+  it('close_issue_if_last_task leaves the issue open and defers its close to merge (GH 3234)', async () => {
     const ws = mkdtempSync(join(tmpdir(), 'bac-closed-at-'));
     const repoRoot = join(ws, 'app');
     mkdirSync(repoRoot, { recursive: true });
@@ -582,22 +585,24 @@ describe('bro_atomic_close', () => {
         waive_scope_gate: true, scope_waiver_reason: 'test fixture: scope not under test',
       });
       assert.ok(!r.isError, `expected ok, got: ${JSON.stringify(parse(r))}`);
-      assert.equal(parse(r)['issue_closed'], true);
+      assert.equal(parse(r)['issue_closed'], false);
+      assert.equal(parse(r)['issue_close_deferred'], 'merge');
+      assert.equal(parse(r)['issue_left_open'], undefined);
 
       const row = db.get<{ status: string; closed_at: string | null }>(
         `SELECT status, closed_at FROM issues WHERE id = ?`,
         [issueId],
       );
       assert.ok(row, 'issue row must exist');
-      assert.equal(row!.status, 'closed');
-      assert.ok(row!.closed_at !== null, 'closed_at must be set by bro_atomic_close auto-close');
+      assert.equal(row!.status, 'open');
+      assert.equal(row!.closed_at, null, 'the issue closes when its task commits reach the target, not at task close');
     } finally {
       db.close();
       rmSync(ws, { recursive: true, force: true });
     }
   });
 
-  it('#277: mirrors the auto-close to the linked remote (no local/remote drift)', async () => {
+  it('GH 3115: the last task close leaves the linked remote open until merge', async () => {
     const ws = mkdtempSync(join(tmpdir(), 'bac-remote-'));
     const repoRoot = join(ws, 'app');
     mkdirSync(repoRoot, { recursive: true });
@@ -617,7 +622,7 @@ describe('bro_atomic_close', () => {
     const discussions = discussionTools(db);
     const audit = auditTools(db);
 
-    // Record every spawn so we can assert the remote close actually fired.
+    // Record every spawn so we can assert no remote close fires.
     const spawnCalls: Array<{ cmd: string; args: string[] }> = [];
     const spawnFn = (cmd: string, args: string[]) => {
       spawnCalls.push({ cmd, args });
@@ -658,13 +663,12 @@ describe('bro_atomic_close', () => {
         close_issue_if_last_task: true, waive_scope_gate: true, scope_waiver_reason: 'test fixture: scope not under test', _spawnFn: spawnFn,
       });
       assert.ok(!r.isError, `expected ok, got: ${JSON.stringify(parse(r))}`);
-      assert.equal(parse(r)['issue_closed'], true);
+      assert.equal(parse(r)['issue_closed'], false);
+      assert.equal(parse(r)['issue_close_deferred'], 'merge');
 
       const closeCall = spawnCalls.find((c) => c.args.includes('issue') && c.args.includes('close'));
-      assert.ok(closeCall, `expected a remote 'issue close' spawn; got ${JSON.stringify(spawnCalls)}`);
-      assert.equal(closeCall!.cmd, 'gh', 'github remote closes via gh');
-      assert.ok(closeCall!.args.includes('42'), 'remote close must target gh_iid 42');
-      assert.deepEqual((parse(r)['remote'] as Record<string, unknown>)['synced'], true);
+      assert.equal(closeCall, undefined, `the remote closes at PR merge, not here; got ${JSON.stringify(spawnCalls)}`);
+      assert.equal(parse(r)['remote'], undefined);
     } finally {
       if (savedEnv === undefined) delete process.env.TMB_DISABLE_REMOTE_SYNC;
       else process.env.TMB_DISABLE_REMOTE_SYNC = savedEnv;
@@ -674,23 +678,19 @@ describe('bro_atomic_close', () => {
   });
 });
 
-// A prior bro verification of the commit followed by a pr-reviewer pass: the
-// review evidence close_issue_if_last_task requires before it closes an issue.
-function seedReviewedCommit(db: TrajectoryDB, issueId: string, taskId: string, sha: string): void {
-  const earlier = new Date(Date.now() - 60_000).toISOString();
-  const later = new Date(Date.now() - 30_000).toISOString();
-  db.run(
-    `INSERT INTO audit (issue_id, from_node, event_type, summary, content_json, created_at) VALUES (?, 'bro', 'bro_verification_pass', 'ok', ?, ?)`,
-    [issueId, JSON.stringify({ task_id: Number(taskId), commit_sha: sha }), earlier],
-  );
-  db.run(
-    `INSERT INTO validation_attempts (task_id, attempt_n, agent, verdict, mcp_available, created_at) VALUES (?, 1, 'pr-reviewer', 'pass', 1, ?)`,
-    [taskId, later],
-  );
-}
+describe('pathInFiles (GH 1705)', () => {
+  it('an entry covers itself and its subtree, never its siblings; any tests/ entry covers all of tests/', () => {
+    assert.equal(pathInFiles('src/a/c.ts', ['src/a/b.ts']), false, 'a file entry does not cover its sibling');
+    assert.equal(pathInFiles('src/a/b.ts', ['src/a/b.ts']), true, 'a file entry covers itself');
+    assert.equal(pathInFiles('src/a/x/y.ts', ['src/a']), true, 'a dir entry without a slash covers its subtree');
+    assert.equal(pathInFiles('src/a/x/y.ts', ['src/a/']), true, 'a trailing slash is stripped');
+    assert.equal(pathInFiles('src/ab.ts', ['src/a']), false, 'path boundary, not string prefix');
+    assert.equal(pathInFiles('tests/z.sh', ['tests/l1/x.sh']), true, 'any tests/ entry covers all of tests/');
+  });
+});
 
 describe('scopeCheckCommit (#157)', () => {
-  it('covers listed dirs (a file entry covers its directory, a trailing slash the directory itself); flags the rest', () => {
+  it('covers listed paths (a file entry covers itself, a trailing slash the directory beneath it); flags the rest', () => {
     const ws = mkdtempSync(join(tmpdir(), 'scopecheck-'));
     const git = (cwd: string, ...a: string[]) =>
       execFileSync('git', ['-C', cwd, ...a], { stdio: ['ignore', 'pipe', 'pipe'] }).toString().trim();
@@ -712,9 +712,135 @@ describe('scopeCheckCommit (#157)', () => {
       git(ws, 'commit', '-q', '-m', 'work');
       const sha = git(ws, 'rev-parse', 'HEAD');
 
-      const res = scopeCheckCommit(ws, 'origin/dev', sha, ['src/b.ts', 'dist/']);
+      const res = scopeCheckCommit(ws, 'origin/dev', sha, ['src/a.ts', 'dist/']);
       assert.equal(res.checked, true);
-      assert.deepEqual(res.outOfScope, ['rogue.ts'], 'dist/ covers dist/index.js; src/b.ts covers src/; rogue.ts is out');
+      assert.deepEqual(res.outOfScope, ['rogue.ts'], 'dist/ covers dist/index.js; src/a.ts covers itself; rogue.ts is out');
+      assert.equal(res.baseMoved, false);
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('baseMoved: false for a stacked base, true for a strictly older or unresolvable recorded base (GH 2384)', () => {
+    const ws = mkdtempSync(join(tmpdir(), 'scopecheck-base-'));
+    const git = (...a: string[]) =>
+      execFileSync('git', ['-C', ws, ...a], { stdio: ['ignore', 'pipe', 'pipe'] }).toString().trim();
+    const commit = (file: string): string => {
+      writeFileSync(join(ws, file), `${file}\n`);
+      git('add', '.');
+      git('commit', '-q', '-m', file);
+      return git('rev-parse', 'HEAD');
+    };
+    try {
+      git('init', '-q', '-b', 'dev');
+      git('config', 'user.email', 't@t.t');
+      git('config', 'user.name', 't');
+      const base = commit('seed.txt');
+      git('checkout', '-q', '-b', 'stack');
+      const stackTip = commit('stack.txt');
+      git('checkout', '-q', '-b', 'work');
+      const sha = commit('work.txt');
+      git('checkout', '-q', '-b', 'other', base);
+      commit('other.txt');
+      git('checkout', '-q', 'dev');
+      commit('dev.txt');
+
+      const stacked = scopeCheckCommit(ws, 'dev', sha, ['work.txt'], 'stack');
+      assert.equal(stacked.recordedBase, stackTip);
+      assert.equal(stacked.mergeBase, base);
+      assert.equal(stacked.baseMoved, false, 'a recorded base strictly descending from the merge-base is a live stack');
+      assert.deepEqual(stacked.outOfScope, []);
+
+      const older = scopeCheckCommit(ws, 'stack', sha, ['work.txt', 'stack.txt'], 'other');
+      assert.equal(older.recordedBase, base);
+      assert.equal(older.mergeBase, stackTip);
+      assert.equal(older.baseMoved, true, 'a recorded base older than the merge-base is a move');
+
+      const unresolved = scopeCheckCommit(ws, 'dev', sha, ['work.txt', 'stack.txt'], 'origin/gone');
+      assert.equal(unresolved.recordedBase, null);
+      assert.equal(unresolved.baseMoved, true);
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('a task branch that merged a newer target reports only its own paths, from a stale or diverged recorded base (GH 3105)', () => {
+    const ws = mkdtempSync(join(tmpdir(), 'scopecheck-merged-'));
+    const git = (...a: string[]) =>
+      execFileSync('git', ['-C', ws, ...a], { stdio: ['ignore', 'pipe', 'pipe'] }).toString().trim();
+    const commit = (file: string, message = file): string => {
+      mkdirSync(join(ws, file, '..'), { recursive: true });
+      writeFileSync(join(ws, file), `${file}\n`);
+      git('add', '.');
+      git('commit', '-q', '-m', message);
+      return git('rev-parse', 'HEAD');
+    };
+    try {
+      git('init', '-q', '-b', 'dev');
+      git('config', 'user.email', 't@t.t');
+      git('config', 'user.name', 't');
+      const cut = commit('seed.txt');
+      git('branch', 'stale', cut);
+      git('checkout', '-q', '-b', 'parent');
+      const parentTip = commit('docs/parent.md');
+      git('checkout', '-q', '-b', 'work');
+      commit('src/a.ts');
+
+      git('checkout', '-q', 'dev');
+      git('merge', '-q', '--squash', 'parent');
+      git('commit', '-q', '-m', 'squash parent');
+      commit('docs/dev-gained.md');
+      const devTip = commit('scripts/dev-gained.sh');
+      git('update-ref', 'refs/remotes/origin/dev', devTip);
+
+      git('checkout', '-q', 'work');
+      git('merge', '-q', '--no-edit', 'origin/dev');
+      const sha = commit('src/b.ts');
+
+      const files = ['src/a.ts', 'src/b.ts'];
+      for (const [label, recordedRef, expectedRecorded] of [
+        ['stale', 'stale', cut],
+        ['diverged', 'parent', parentTip],
+      ] as const) {
+        const res = scopeCheckCommit(ws, 'origin/dev', sha, files, recordedRef);
+        assert.equal(res.checked, true);
+        assert.equal(res.mergeBase, devTip);
+        assert.equal(res.recordedBase, expectedRecorded);
+        assert.equal(res.baseMoved, true, `${label}: a recorded base that does not descend from the merge-base is a move`);
+        assert.deepEqual(res.changed, files, `${label}: dev-merged paths are not the task's own`);
+        assert.deepEqual(res.outOfScope, []);
+      }
+
+      const rogueSha = commit('rogue.ts');
+      const rogue = scopeCheckCommit(ws, 'origin/dev', rogueSha, files, 'parent');
+      assert.deepEqual(rogue.outOfScope, ['rogue.ts'], 'a genuine out-of-files[] path still counts');
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('a live stacked base still excludes the parent commits from changed (GH 3105)', () => {
+    const ws = mkdtempSync(join(tmpdir(), 'scopecheck-stacked-'));
+    const git = (...a: string[]) =>
+      execFileSync('git', ['-C', ws, ...a], { stdio: ['ignore', 'pipe', 'pipe'] }).toString().trim();
+    const commit = (file: string): string => {
+      writeFileSync(join(ws, file), `${file}\n`);
+      git('add', '.');
+      git('commit', '-q', '-m', file);
+      return git('rev-parse', 'HEAD');
+    };
+    try {
+      git('init', '-q', '-b', 'dev');
+      git('config', 'user.email', 't@t.t');
+      git('config', 'user.name', 't');
+      commit('seed.txt');
+      git('checkout', '-q', '-b', 'stack');
+      commit('stack.txt');
+      git('checkout', '-q', '-b', 'work');
+      const sha = commit('work.txt');
+
+      const res = scopeCheckCommit(ws, 'dev', sha, ['work.txt'], 'stack');
+      assert.deepEqual(res.changed, ['work.txt'], 'the stacked parent commits are not the task\'s own');
       assert.equal(res.baseMoved, false);
     } finally {
       rmSync(ws, { recursive: true, force: true });
@@ -740,7 +866,16 @@ describe('bro_atomic_close — scope gate (#157)', () => {
   async function setup(
     taskFiles: string[],
     changedFiles: string[],
-    opts: { withRemote?: boolean; devAdvance?: string[]; sibling?: string[] } = {},
+    opts: {
+      withRemote?: boolean;
+      devAdvance?: string[];
+      sibling?: string[];
+      localAhead?: string[];
+      staleParent?: string[];
+      orphanParent?: boolean;
+      missingParent?: string;
+      mergedDev?: { gained: string[]; ownAfter: string[] };
+    } = {},
   ): Promise<{
     db: TrajectoryDB;
     composites: ReturnType<typeof compositeTools>;
@@ -782,6 +917,9 @@ describe('bro_atomic_close — scope gate (#157)', () => {
       return git(repoRoot, 'rev-parse', 'HEAD');
     };
 
+    // Local dev carries unpushed commits the task is cut from (GH 1713).
+    if (opts.localAhead) commitFiles(opts.localAhead, 'local ahead');
+
     // A sibling branch the task is stacked on (its recorded base).
     let siblingSha: string | null = null;
     if (opts.sibling) {
@@ -790,10 +928,47 @@ describe('bro_atomic_close — scope gate (#157)', () => {
       if (withRemote) git(repoRoot, 'update-ref', 'refs/remotes/origin/feat/sibling', siblingSha);
     }
 
+    // The parent ref stays at the old base while dev gains commits the task
+    // is cut on top of: the recorded base is strictly older than the target.
+    let parent = opts.sibling ? 'feat/sibling' : 'dev';
+    if (opts.staleParent) {
+      git(repoRoot, 'branch', 'feat/stale', baseSha);
+      if (withRemote) git(repoRoot, 'update-ref', 'refs/remotes/origin/feat/stale', baseSha);
+      const devTip = commitFiles(opts.staleParent, 'dev newer');
+      if (withRemote) git(repoRoot, 'update-ref', 'refs/remotes/origin/dev', devTip);
+      parent = 'feat/stale';
+    }
+
+    // A parent ref sharing no history with the task: its merge-base does not resolve.
+    if (opts.orphanParent) {
+      git(repoRoot, 'checkout', '-q', '--orphan', 'feat/orphan');
+      git(repoRoot, 'rm', '-rqf', '.');
+      const orphanSha = commitFiles(['orphan.md'], 'orphan');
+      if (withRemote) git(repoRoot, 'update-ref', 'refs/remotes/origin/feat/orphan', orphanSha);
+      git(repoRoot, 'checkout', '-q', 'dev');
+      parent = 'feat/orphan';
+    }
+
+    if (opts.missingParent) parent = opts.missingParent;
+
     // Put the work commit on a feature branch so the local `dev` ref stays at
     // the base — the remoteless fallback then diffs a real parent...work range.
     git(repoRoot, 'checkout', '-q', '-b', 'feat/work');
-    const sha = commitFiles(changedFiles, 'work');
+    let sha = commitFiles(changedFiles, 'work');
+
+    // The sibling squash-merges into dev, dev gains more, and the task branch
+    // merges the new dev before its own next commit: the recorded base (the
+    // sibling tip) and the target merge-base diverge (GH 3105).
+    if (opts.mergedDev) {
+      git(repoRoot, 'checkout', '-q', 'dev');
+      git(repoRoot, 'merge', '-q', '--squash', 'feat/sibling');
+      git(repoRoot, 'commit', '-q', '-m', 'squash sibling');
+      const devTip = commitFiles(opts.mergedDev.gained, 'dev gained');
+      if (withRemote) git(repoRoot, 'update-ref', 'refs/remotes/origin/dev', devTip);
+      git(repoRoot, 'checkout', '-q', 'feat/work');
+      git(repoRoot, 'merge', '-q', '--no-edit', 'dev');
+      sha = commitFiles(opts.mergedDev.ownAfter, 'work after merge');
+    }
 
     // dev advances with unrelated files after the task branched.
     if (opts.devAdvance) {
@@ -831,13 +1006,15 @@ describe('bro_atomic_close — scope gate (#157)', () => {
     }));
     const taskId = String(created[0]!.id);
     db.run(`UPDATE tasks SET parent_branch_id=?, files=? WHERE id=?`, [
-      opts.sibling ? 'feat/sibling' : 'dev',
+      parent,
       JSON.stringify(taskFiles),
       taskId,
     ]);
     await call(tasks.handlers, 'task_update_status', {
       agent: 'swe', task_id: taskId, status: 'completed', commit_sha: sha.slice(0, 12),
     });
+    // task_update_status stores the full SHA the short one resolves to (GH 3119).
+    seedReviewedCommit(db, issueId, taskId, sha);
 
     return {
       db, composites, taskId, issueId, sha, baseSha, siblingSha,
@@ -911,7 +1088,7 @@ describe('bro_atomic_close — scope gate (#157)', () => {
 
   it('dev advancing with unrelated files after the task base does not count: close passes', async () => {
     const { db, composites, taskId, sha, cleanup } = await setup(['src/a.ts'], ['src/a.ts'], {
-      devAdvance: ['docs/elsewhere.md', 'scripts/hooks/other.sh'],
+      devAdvance: ['docs/elsewhere.md', 'scripts/hooks/lib/other.sh'],
     });
     try {
       const r = await call(composites.handlers, 'bro_atomic_close', {
@@ -929,7 +1106,7 @@ describe('bro_atomic_close — scope gate (#157)', () => {
   it('refusal names only the task commit path outside files[], grouped by surface', async () => {
     const { composites, taskId, sha, cleanup } = await setup(
       ['src/a.ts'],
-      ['src/a.ts', 'scripts/hooks/rogue.sh'],
+      ['src/a.ts', 'scripts/hooks/lib/rogue.sh'],
       { devAdvance: ['docs/elsewhere.md'] },
     );
     try {
@@ -938,8 +1115,8 @@ describe('bro_atomic_close — scope gate (#157)', () => {
       });
       assert.equal(r.isError, true);
       const out = parse(r);
-      assert.deepEqual(out['extras_by_surface'], { scripts: { count: 1, paths: ['scripts/hooks/rogue.sh'] } });
-      assert.match(out['error'] as string, /scripts \(1\): scripts\/hooks\/rogue\.sh/);
+      assert.deepEqual(out['extras_by_surface'], { scripts: { count: 1, paths: ['scripts/hooks/lib/rogue.sh'] } });
+      assert.match(out['error'] as string, /scripts \(1\): scripts\/hooks\/lib\/rogue\.sh/);
       assert.doesNotMatch(out['error'] as string, /elsewhere/);
       assert.match(out['error'] as string, /scope_waiver_reason/);
     } finally {
@@ -965,7 +1142,7 @@ describe('bro_atomic_close — scope gate (#157)', () => {
     }
   });
 
-  it('a waiver records the accepted paths, reason, base_moved, recorded_base and merge_base; task_brief exposes scope', async () => {
+  it('a waiver on a live stacked base records the accepted paths, reason, base_moved:false, recorded_base and merge_base; task_brief exposes scope (GH 2384)', async () => {
     const { db, composites, taskId, issueId, sha, baseSha, siblingSha, cleanup } = await setup(
       ['src/a.ts'],
       ['src/a.ts', 'tests/rogue.test.ts'],
@@ -978,47 +1155,190 @@ describe('bro_atomic_close — scope gate (#157)', () => {
       });
       assert.ok(!r.isError, `expected ok, got: ${JSON.stringify(parse(r))}`);
       const out = parse(r);
-      assert.equal(out['base_moved'], true);
-      assert.equal(out['recorded_base'], siblingSha);
-      assert.equal(out['merge_base'], baseSha);
-      assert.deepEqual(out['extras_accepted'], ['docs/sibling.md', 'tests/rogue.test.ts']);
+      assert.equal(out['base_moved'], false, 'a recorded base strictly descending from the merge-base is not a move');
+      assert.equal(out['recorded_base'], undefined);
+      assert.equal(out['merge_base'], undefined);
+      assert.deepEqual(out['extras_accepted'], ['tests/rogue.test.ts'], 'the sibling base commits are not the task\'s own');
 
       const waive = db.get<{ summary: string; content_json: string }>(
         `SELECT summary, content_json FROM audit WHERE issue_id = ? AND event_type = 'scope_gate_waived'`,
         [issueId],
       );
       const payload = JSON.parse(waive!.content_json) as Record<string, unknown>;
-      assert.deepEqual(payload['accepted_paths'], ['docs/sibling.md', 'tests/rogue.test.ts']);
+      assert.deepEqual(payload['accepted_paths'], ['tests/rogue.test.ts']);
       assert.equal(payload['reason'], 'sibling docs land with the stack; test needed');
-      assert.equal(payload['base_moved'], true);
+      assert.equal(payload['base_moved'], false);
       assert.equal(payload['recorded_base'], siblingSha);
       assert.equal(payload['merge_base'], baseSha);
 
-      const brief = parse(await call(composites.handlers, 'task_brief', { agent: 'pr-reviewer', task_id: Number(taskId) }));
+      const brief = parse(await call(composites.handlers, 'task_brief', { agent: 'code-reviewer', task_id: Number(taskId) }));
       assert.deepEqual(brief['scope'], {
         files: ['src/a.ts'],
-        extras_accepted: ['docs/sibling.md', 'tests/rogue.test.ts'],
-        base_moved: true,
+        extras: [],
+        extras_accepted: ['tests/rogue.test.ts'],
+        base_moved: false,
       });
     } finally {
       cleanup();
     }
   });
 
-  it('base_moved is reported without extras when the recorded base differs from the merge-base', async () => {
+  it('a task stacked on a live sibling branch closes with base_moved:false and task_brief scope.base_moved false (GH 2384)', async () => {
     const { composites, taskId, sha, cleanup } = await setup(['src/', 'docs/'], ['src/a.ts'], { sibling: ['docs/sibling.md'] });
     try {
       const r = await call(composites.handlers, 'bro_atomic_close', {
         agent: 'bro', task_id: taskId, commit_sha: sha.slice(0, 12), verification_summary: 'ok',
       });
       assert.ok(!r.isError, `expected ok, got: ${JSON.stringify(parse(r))}`);
-      assert.equal(parse(r)['base_moved'], true);
+      assert.equal(parse(r)['base_moved'], false);
       const brief = parse(await call(composites.handlers, 'task_brief', { agent: 'bro', task_id: Number(taskId) }));
-      assert.deepEqual(brief['scope'], { files: ['src/', 'docs/'], extras_accepted: [], base_moved: true });
+      assert.deepEqual(brief['scope'], { files: ['src/', 'docs/'], extras: [], extras_accepted: [], base_moved: false });
     } finally {
       cleanup();
     }
   });
+
+  it('a recorded base strictly older than the target merge-base closes with base_moved:true plus recorded_base and merge_base (GH 2384)', async () => {
+    const { db, composites, taskId, sha, baseSha, cleanup } = await setup(['src/a.ts'], ['src/a.ts'], {
+      staleParent: ['docs/newer-dev.md'],
+    });
+    try {
+      const r = await call(composites.handlers, 'bro_atomic_close', {
+        agent: 'bro', task_id: taskId, commit_sha: sha.slice(0, 12), verification_summary: 'ok',
+      });
+      assert.ok(!r.isError, `newer dev commits must not be extras, got: ${JSON.stringify(parse(r))}`);
+      const out = parse(r);
+      assert.equal(out['base_moved'], true);
+      assert.equal(out['recorded_base'], baseSha);
+      const repoPath = db.get<{ path: string }>(`SELECT path FROM repos WHERE name = 'app'`)!.path;
+      const devTip = execFileSync('git', ['-C', repoPath, 'rev-parse', 'origin/dev']).toString().trim();
+      assert.equal(out['merge_base'], devTip);
+      const brief = parse(await call(composites.handlers, 'task_brief', { agent: 'bro', task_id: Number(taskId) }));
+      assert.deepEqual(brief['scope'], { files: ['src/a.ts'], extras: [], extras_accepted: [], base_moved: true });
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('a parent ref whose merge-base does not resolve closes with base_moved:true, recorded_base null and merge_base (GH 2384)', async () => {
+    const { composites, taskId, sha, baseSha, cleanup } = await setup(['src/a.ts'], ['src/a.ts'], { orphanParent: true });
+    try {
+      const r = await call(composites.handlers, 'bro_atomic_close', {
+        agent: 'bro', task_id: taskId, commit_sha: sha.slice(0, 12), verification_summary: 'ok',
+      });
+      assert.ok(!r.isError, `expected ok, got: ${JSON.stringify(parse(r))}`);
+      const out = parse(r);
+      assert.equal(out['base_moved'], true);
+      assert.ok('recorded_base' in out);
+      assert.equal(out['recorded_base'], null);
+      assert.equal(out['merge_base'], baseSha);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('a parent branch absent locally and on origin closes with base_moved:true, recorded_base null and the target merge-base diff (GH 2384)', async () => {
+    const { db, composites, taskId, sha, baseSha, cleanup } = await setup(['src/a.ts'], ['src/a.ts'], { missingParent: 'feat/gone' });
+    try {
+      const repoPath = db.get<{ path: string }>(`SELECT path FROM repos WHERE name = 'app'`)!.path;
+      for (const ref of ['refs/heads/feat/gone', 'refs/remotes/origin/feat/gone']) {
+        assert.throws(() => execFileSync('git', ['-C', repoPath, 'rev-parse', '--verify', '--quiet', ref], { stdio: 'ignore' }));
+      }
+      const r = await call(composites.handlers, 'bro_atomic_close', {
+        agent: 'bro', task_id: taskId, commit_sha: sha.slice(0, 12), verification_summary: 'ok',
+      });
+      assert.ok(!r.isError, `the task's own files diff from the target merge-base, got: ${JSON.stringify(parse(r))}`);
+      const out = parse(r);
+      assert.equal(out['base_moved'], true);
+      assert.ok('recorded_base' in out);
+      assert.equal(out['recorded_base'], null);
+      assert.equal(out['merge_base'], baseSha);
+      const brief = parse(await call(composites.handlers, 'task_brief', { agent: 'bro', task_id: Number(taskId) }));
+      assert.deepEqual(brief['scope'], { files: ['src/a.ts'], extras: [], extras_accepted: [], base_moved: true });
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('a task branch that merged a newer dev closes without the dev-merged paths as extras; review_handoff scope agrees (GH 3105)', async () => {
+    const { db, composites, taskId, sha, siblingSha, cleanup } = await setup(['src/'], ['src/a.ts'], {
+      sibling: ['docs/sibling.md'],
+      mergedDev: { gained: ['docs/dev-gained.md', 'scripts/hooks/lib/dev.sh'], ownAfter: ['src/b.ts'] },
+    });
+    try {
+      const repoPath = db.get<{ path: string }>(`SELECT path FROM repos WHERE name = 'app'`)!.path;
+      const devTip = execFileSync('git', ['-C', repoPath, 'rev-parse', 'origin/dev']).toString().trim();
+      const r = await call(composites.handlers, 'bro_atomic_close', {
+        agent: 'bro', task_id: taskId, commit_sha: sha.slice(0, 12), verification_summary: 'ok',
+      });
+      assert.ok(!r.isError, `dev-merged paths must not be extras, got: ${JSON.stringify(parse(r))}`);
+      const out = parse(r);
+      assert.equal(out['base_moved'], true);
+      assert.equal(out['recorded_base'], siblingSha);
+      assert.equal(out['merge_base'], devTip);
+      const brief = parse(await call(composites.handlers, 'task_brief', { agent: 'bro', task_id: Number(taskId) }));
+      assert.deepEqual(brief['scope'], { files: ['src/'], extras: [], extras_accepted: [], base_moved: true });
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('a task branch that merged a newer dev is still refused for its own out-of-files[] path, naming only that path (GH 3105)', async () => {
+    const { db, composites, taskId, sha, cleanup } = await setup(['src/'], ['src/a.ts'], {
+      sibling: ['docs/sibling.md'],
+      mergedDev: { gained: ['docs/dev-gained.md', 'scripts/hooks/lib/dev.sh'], ownAfter: ['src/b.ts', 'rogue.ts'] },
+    });
+    try {
+      const r = await call(composites.handlers, 'bro_atomic_close', {
+        agent: 'bro', task_id: taskId, commit_sha: sha.slice(0, 12), verification_summary: 'ok',
+      });
+      assert.equal(r.isError, true);
+      const out = parse(r);
+      assert.match(out['error'] as string, /rogue\.ts/);
+      assert.doesNotMatch(out['error'] as string, /dev-gained|dev\.sh|sibling\.md/);
+      const row = db.get<{ status: string }>(`SELECT status FROM tasks WHERE id = ?`, [taskId]);
+      assert.equal(row!.status, 'completed', 'task stays open when the gate rejects');
+    } finally {
+      cleanup();
+    }
+  });
+
+  for (const mode of ['agile', null] as const) {
+    const agile = mode === 'agile';
+    it(`with workflow_mode ${mode ?? 'unset'}, review_handoff and bro_atomic_close take the merge-base from ${agile ? 'the parent feature branch' : 'the PR target'} (GH 2225)`, async () => {
+      const { db, composites, taskId, sha, baseSha, siblingSha, cleanup } = await setup(['src/'], ['src/a.ts', 'rogue.ts'], {
+        sibling: ['docs/sibling.md'],
+        devAdvance: ['docs/dev-only.md'],
+      });
+      try {
+        if (mode !== null) db.run(`INSERT INTO plugin_config (key, value_json) VALUES ('workflow_mode', ?)`, [JSON.stringify(mode)]);
+        const mergeBase = agile ? siblingSha : baseSha;
+
+        const handoff = await call(composites.handlers, 'review_handoff', { agent: 'bro', task_id: taskId });
+        assert.ok(!handoff.isError, JSON.stringify(parse(handoff)));
+        const row = db.get<{ content_json: string }>(
+          `SELECT content_json FROM audit WHERE event_type = 'review_handoff' AND json_extract(content_json, '$.task_id') = ? ORDER BY id DESC LIMIT 1`,
+          [Number(taskId)],
+        )!;
+        const scope = (JSON.parse(row.content_json) as { scope: { extras: Array<{ path: string }>; base_moved: boolean; merge_base: string } }).scope;
+        assert.deepEqual(scope.extras.map((e) => e.path), ['rogue.ts'], 'neither the feature-branch nor the dev-only commits are extras');
+        assert.equal(scope.base_moved, false);
+        assert.equal(scope.merge_base, mergeBase);
+
+        const r = await call(composites.handlers, 'bro_atomic_close', {
+          agent: 'bro', task_id: taskId, commit_sha: sha.slice(0, 12), verification_summary: 'ok',
+        });
+        assert.equal(r.isError, true);
+        const out = parse(r);
+        assert.match(out['error'] as string, /rogue\.ts/);
+        assert.doesNotMatch(out['error'] as string, /dev-only|sibling\.md/);
+        assert.equal(out['base_moved'], false);
+        assert.equal(out['merge_base'], mergeBase);
+      } finally {
+        cleanup();
+      }
+    });
+  }
 
   it('fails closed when the repo/commit cannot be resolved (no git checkout)', async () => {
     const ws = mkdtempSync(join(tmpdir(), 'bac-nogit-'));
@@ -1056,6 +1376,7 @@ describe('bro_atomic_close — scope gate (#157)', () => {
       await call(tasks.handlers, 'task_update_status', {
         agent: 'swe', task_id: taskId, status: 'completed', commit_sha: 'abcdef1',
       });
+      seedReviewedCommit(db, issueId, taskId, 'abcdef1');
 
       const r = await call(composites.handlers, 'bro_atomic_close', {
         agent: 'bro', task_id: taskId, commit_sha: 'abcdef1', verification_summary: 'ok',
@@ -1071,6 +1392,23 @@ describe('bro_atomic_close — scope gate (#157)', () => {
     }
   });
 
+  it('a task cut from a local dev ahead of origin/dev closes without the local base commits as extras (GH 1713)', async () => {
+    const { db, composites, taskId, sha, cleanup } = await setup(['src/a.ts'], ['src/a.ts'], {
+      localAhead: ['docs/local-only.md', 'scripts/unpushed.sh'],
+    });
+    try {
+      const r = await call(composites.handlers, 'bro_atomic_close', {
+        agent: 'bro', task_id: taskId, commit_sha: sha.slice(0, 12), verification_summary: 'ok',
+      });
+      assert.ok(!r.isError, `local-ahead base commits must not be extras, got: ${JSON.stringify(parse(r))}`);
+      assert.equal(parse(r)['extras_accepted'], undefined);
+      const row = db.get<{ status: string }>(`SELECT status FROM tasks WHERE id = ?`, [taskId]);
+      assert.equal(row!.status, 'closed');
+    } finally {
+      cleanup();
+    }
+  });
+
   it('remoteless repo: scope gate diffs against the local parent ref and still closes (#1063)', async () => {
     // No origin/dev exists — resolveBaseRef falls back to local dev, so the gate
     // computes its three-dot diff against the local parent ref rather than
@@ -1083,6 +1421,193 @@ describe('bro_atomic_close — scope gate (#157)', () => {
       assert.ok(!r.isError, `remoteless close must pass via the local base fallback, got: ${JSON.stringify(parse(r))}`);
       const row = db.get<{ status: string }>(`SELECT status FROM tasks WHERE id = ?`, [taskId]);
       assert.equal(row!.status, 'closed');
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+describe('review_handoff — verification gate (GH 1672)', () => {
+  function seedRun(db: TrajectoryDB, taskId: string, sha: string, commands: string[], exitCode = 0): number {
+    const now = new Date().toISOString();
+    db.run(
+      `INSERT INTO verification_runs (task_id, commit_sha, source, started_at, finished_at, exit_code, budget_s, timed_out)
+       VALUES (?, ?, 'gate', ?, ?, ?, 900, 0)`,
+      [taskId, sha, now, now, exitCode],
+    );
+    const runId = db.get<{ id: number }>(`SELECT MAX(id) AS id FROM verification_runs`)!.id;
+    commands.forEach((command, i) => {
+      db.run(
+        `INSERT INTO verification_run_commands (run_id, ordinal, command, exit_code, elapsed_s, output_tail) VALUES (?, ?, ?, 0, 0.1, '')`,
+        [runId, i + 1, command],
+      );
+    });
+    return runId;
+  }
+
+  async function setup(): Promise<{
+    db: TrajectoryDB;
+    composites: ReturnType<typeof compositeTools>;
+    issueId: string;
+    taskId: string;
+    cleanup: () => void;
+  }> {
+    const ws = mkdtempSync(join(tmpdir(), 'bac-verify-'));
+    mkdirSync(join(ws, '.claude', 'tmb'), { recursive: true });
+    const dbPath = join(ws, '.claude', 'tmb', 'trajectory.db');
+    const db = tempDB();
+    const issues = issueTools(db, dbPath);
+    const tasks = taskTools(db);
+    const composites = compositeTools(db, dbPath);
+    const discussions = discussionTools(db);
+    const audit = auditTools(db);
+    const issueId = String((parse(await call(issues.handlers, 'issue_create', {
+      labels: ['Bug', 'Priority: High'], agent: 'bro', objective: 'verification gate', description: 'x',
+    }))['id']));
+    await call(discussions.handlers, 'discussion_append', {
+      agent: 'bro', issue_id: issueId, author: 'bro', kind: 'question', body: 'q',
+    });
+    await call(audit.handlers, 'audit_append', {
+      agent: 'bro', issue_id: issueId, kind: 'event', event_type: 'branch_id_proposed',
+      from_node: 'bro', branch_id: 'fix/verify', summary: 's',
+    });
+    const created = parseBatch(await call(tasks.handlers, 'task_create_batch', {
+      agent: 'bro', issue_id: issueId,
+      waive_intent_gate: true, waive_intent_gate_reason: 'unit-test synthetic intent; not under test',
+      waive_decision_gate: true, waive_decision_gate_reason: 'unit-test synthetic decision; not under test',
+      waive_spec_shape: true, waive_spec_shape_reason: 'unit-test placeholder spec; shape not under test',
+      tasks: [{ branch_id: 'fix/verify', description: 'd', spec_body: 's' }],
+    }));
+    const taskId = String(created[0]!.id);
+    db.run(`UPDATE tasks SET verification = ? WHERE id = ?`, [JSON.stringify(['bash lint.sh']), taskId]);
+    await call(tasks.handlers, 'task_update_status', {
+      agent: 'swe', task_id: taskId, status: 'completed', commit_sha: 'abcdef1234567',
+    });
+    return { db, composites, issueId, taskId, cleanup: () => { db.close(); rmSync(ws, { recursive: true, force: true }); } };
+  }
+
+  const close = (composites: ReturnType<typeof compositeTools>, taskId: string) =>
+    call(composites.handlers, 'review_handoff', { agent: 'bro', task_id: taskId });
+
+  const status = (db: TrajectoryDB, taskId: string) =>
+    db.get<{ status: string }>(`SELECT status FROM tasks WHERE id = ?`, [taskId])!.status;
+
+  const handoffs = (db: TrajectoryDB, taskId: string) =>
+    db.get<{ c: number }>(
+      `SELECT COUNT(*) AS c FROM audit WHERE event_type = 'review_handoff' AND json_extract(content_json, '$.task_id') = ?`,
+      [Number(taskId)],
+    )!.c;
+
+  it('a verification[] amend after swe completion voids the earlier run: refused until a run of the new verification[] is recorded for the commit', async () => {
+    const { db, composites, taskId, cleanup } = await setup();
+    try {
+      const sha = 'abcdef1234567890abcdef1234567890abcdef12';
+      seedRun(db, taskId, sha, ['bash lint.sh']);
+
+      const amend = await call(composites.handlers, 'task_update_spec', {
+        agent: 'bro', task_id: taskId, verification: ['bash lint.sh', 'npm test'], reason: 'verification[0] path fixed',
+      });
+      assert.ok(!amend.isError, `amend failed: ${JSON.stringify(parse(amend))}`);
+
+      const refused = await close(composites, taskId);
+      assert.equal(refused.isError, true);
+      const error = parse(refused)['error'] as string;
+      assert.match(error, /^verification_run_missing: /);
+      assert.match(error, /abcdef1234567/);
+      assert.match(error, /task_update_status\(status='completed'/);
+      assert.match(error, /waive_verification_gate_reason/);
+      assert.equal(status(db, taskId), 'completed', 'task stays open when the gate refuses');
+      assert.equal(
+        db.get<{ c: number }>(`SELECT COUNT(*) AS c FROM audit WHERE event_type = 'review_handoff'`)!.c,
+        0,
+        'no review_handoff without a run',
+      );
+
+      seedRun(db, taskId, sha, ['bash lint.sh', 'npm test'], 1);
+      assert.equal((await close(composites, taskId)).isError, true, 'a failing run of the new verification[] does not open the gate');
+
+      const runId = seedRun(db, taskId, sha, ['bash lint.sh', 'npm test']);
+      const r = await close(composites, taskId);
+      assert.ok(!r.isError, `expected ok, got: ${JSON.stringify(parse(r))}`);
+      assert.equal(handoffs(db, taskId), 1, 'the handoff is recorded');
+      const run = db.get<{ id: number }>(
+        `SELECT id FROM verification_runs WHERE task_id = ? AND commit_sha LIKE 'abcdef1234567%' AND exit_code = 0 ORDER BY id DESC LIMIT 1`,
+        [taskId],
+      );
+      assert.equal(run?.id, runId, 'a passing verification_runs row exists for the closing commit');
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('a recorded review finding voids a run of verification[] alone: the run must also carry each non-wontfix probe (GH 1737)', async () => {
+    const { db, composites, taskId, cleanup } = await setup();
+    try {
+      const sha = 'abcdef1234567890abcdef1234567890abcdef12';
+      const now = new Date().toISOString();
+      db.run(
+        `INSERT INTO review_findings (id, task_id, attempt_n, probe_cmd, expected, observed, status, created_at)
+         VALUES (?, ?, 1, 'npm test', 'exit 0', 'exit 1', 'open', ?), (?, ?, 1, 'exit 9', 'exit 0', 'exit 9', 'wontfix', ?),
+                (?, ?, 1, 'bash l3.sh', 'exit 0', 'exit 2', 'fixed', ?)`,
+        [`F${taskId}-1`, taskId, now, `F${taskId}-2`, taskId, now, `F${taskId}-10`, taskId, now],
+      );
+      seedRun(db, taskId, sha, ['bash lint.sh']);
+      const refused = parse(await close(composites, taskId))['error'] as string;
+      assert.match(refused, /^verification_run_missing: /);
+      assert.match(refused, /3 gate command\(s\)/);
+      assert.match(refused, /review finding probes/);
+
+      seedRun(db, taskId, sha, ['bash lint.sh', `[probe F${taskId}-10] bash l3.sh`, `[probe F${taskId}-1] npm test`]);
+      assert.equal((await close(composites, taskId)).isError, true, 'probes out of id order do not match');
+
+      seedRun(db, taskId, sha, ['bash lint.sh', `[probe F${taskId}-1] npm test`, `[probe F${taskId}-10] bash l3.sh`]);
+      const r = await close(composites, taskId);
+      assert.ok(!r.isError, `expected ok, got: ${JSON.stringify(parse(r))}`);
+      assert.equal(handoffs(db, taskId), 1, 'the handoff is recorded');
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('a task with verification[] and no run for the commit is refused; a run for another commit does not count', async () => {
+    const { db, composites, taskId, cleanup } = await setup();
+    try {
+      assert.match(parse(await close(composites, taskId))['error'] as string, /^verification_run_missing: /);
+      seedRun(db, taskId, 'ffffff1234567890', ['bash lint.sh']);
+      assert.equal((await close(composites, taskId)).isError, true);
+      assert.equal(status(db, taskId), 'completed');
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('closes with a verification_gate_waived row for the commit and no run', async () => {
+    const { db, composites, issueId, taskId, cleanup } = await setup();
+    try {
+      db.run(
+        `INSERT INTO audit (issue_id, branch_id, from_node, event_type, summary, content_json, created_at)
+         VALUES (?, 'fix/verify', 'hook:swe-verification-gate', 'verification_gate_waived', 'waived', ?, ?)`,
+        [issueId, JSON.stringify({ task_id: Number(taskId), commit_sha: 'abcdef1234567', waiver_reason: 'docs-only change' }), new Date().toISOString()],
+      );
+      const r = await close(composites, taskId);
+      assert.ok(!r.isError, `expected ok, got: ${JSON.stringify(parse(r))}`);
+      assert.equal(handoffs(db, taskId), 1, 'the handoff is recorded');
+      assert.equal(db.get<{ c: number }>(`SELECT COUNT(*) AS c FROM verification_runs WHERE task_id = ?`, [taskId])!.c, 0);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('a waiver for another commit does not open the gate', async () => {
+    const { db, composites, issueId, taskId, cleanup } = await setup();
+    try {
+      db.run(
+        `INSERT INTO audit (issue_id, branch_id, from_node, event_type, summary, content_json, created_at)
+         VALUES (?, 'fix/verify', 'hook:swe-verification-gate', 'verification_gate_waived', 'waived', ?, ?)`,
+        [issueId, JSON.stringify({ task_id: Number(taskId), commit_sha: '1234567', waiver_reason: 'docs-only change' }), new Date().toISOString()],
+      );
+      assert.equal((await close(composites, taskId)).isError, true);
+      assert.equal(status(db, taskId), 'completed');
     } finally {
       cleanup();
     }
@@ -1353,7 +1878,7 @@ describe('bro_verification_fail_record', () => {
     const db = tempDB();
     const composites = compositeTools(db, '/tmp/.claude/tmb/trajectory.db');
     const r = await call(composites.handlers, 'bro_verification_fail_record', {
-      agent: 'pr-reviewer', task_id: '1', which_check: 'V2', details: 'failed',
+      agent: 'code-reviewer', task_id: '1', which_check: 'V2', details: 'failed',
     });
     assert.equal(r.isError, true);
     assert.equal(parse(r)['error'], 'forbidden');
@@ -1381,7 +1906,7 @@ describe('bro_verification_fail_record', () => {
 });
 
 describe('pr_monitor_worktree', () => {
-  it('rejects non-pr-reviewer caller', async () => {
+  it('rejects non-code-reviewer caller', async () => {
     const db = tempDB();
     const composites = compositeTools(db, '/tmp/.claude/tmb/trajectory.db');
     const r = await call(composites.handlers, 'pr_monitor_worktree', {
@@ -1395,7 +1920,7 @@ describe('pr_monitor_worktree', () => {
     const db = tempDB();
     const composites = compositeTools(db, '/tmp/.claude/tmb/trajectory.db');
     const r = await call(composites.handlers, 'pr_monitor_worktree', {
-      agent: 'pr-reviewer', commit_sha: 'not-a-sha', repo_path: '/tmp', command: 'echo ok',
+      agent: 'code-reviewer', commit_sha: 'not-a-sha', repo_path: '/tmp', command: 'echo ok',
     });
     assert.equal(r.isError, true);
     assert.match(parse(r)['error'] as string, /hex SHA/);
@@ -1405,7 +1930,7 @@ describe('pr_monitor_worktree', () => {
     const db = tempDB();
     const composites = compositeTools(db, '/tmp/.claude/tmb/trajectory.db');
     const r = await call(composites.handlers, 'pr_monitor_worktree', {
-      agent: 'pr-reviewer', commit_sha: 'abc1234', repo_path: 'relative/path', command: 'echo ok',
+      agent: 'code-reviewer', commit_sha: 'abc1234', repo_path: 'relative/path', command: 'echo ok',
     });
     assert.equal(r.isError, true);
     assert.match(parse(r)['error'] as string, /absolute path/);
@@ -1415,7 +1940,7 @@ describe('pr_monitor_worktree', () => {
     const db = tempDB();
     const composites = compositeTools(db, '/tmp/.claude/tmb/trajectory.db');
     const r = await call(composites.handlers, 'pr_monitor_worktree', {
-      agent: 'pr-reviewer', commit_sha: 'abc1234', repo_path: '/tmp', command: '   ',
+      agent: 'code-reviewer', commit_sha: 'abc1234', repo_path: '/tmp', command: '   ',
     });
     assert.equal(r.isError, true);
     assert.match(parse(r)['error'] as string, /non-empty/);
@@ -1427,7 +1952,7 @@ describe('pr_monitor_worktree — containment', () => {
     const db = tempDB();
     const composites = compositeTools(db, '/tmp/proj/.claude/tmb/trajectory.db');
     const r = await call(composites.handlers, 'pr_monitor_worktree', {
-      agent: 'pr-reviewer', commit_sha: 'abc1234', repo_path: '/var/elsewhere', command: 'echo ok',
+      agent: 'code-reviewer', commit_sha: 'abc1234', repo_path: '/var/elsewhere', command: 'echo ok',
     });
     assert.equal(r.isError, true);
     const out = parse(r);
@@ -1450,11 +1975,209 @@ describe('pr_monitor_worktree — containment', () => {
       const db = tempDB();
       const composites = compositeTools(db, join(ws, '.claude', 'tmb', 'trajectory.db'));
       const r = await call(composites.handlers, 'pr_monitor_worktree', {
-        agent: 'pr-reviewer', commit_sha: sha, repo_path: ws, command: 'pwd',
+        agent: 'code-reviewer', commit_sha: sha, repo_path: ws, command: 'pwd',
       });
       assert.ok(!r.isError, JSON.stringify(parse(r)));
-      assert.equal(parse(r)['worktree'], `${ws}/.claude/worktrees/pr-review-${sha}`);
+      const worktree = parse(r)['worktree'] as string;
+      assert.ok(worktree.startsWith(`${ws}/.claude/worktrees/pr-review-${sha}-`), worktree);
+      assert.match(worktree, /\/pr-review-[0-9a-f]{40}-[A-Za-z0-9]{6}$/);
       db.close();
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('pr_monitor_worktree — partial and stale worktree cleanup (GH 2814)', () => {
+  const makeRepo = (): { ws: string; sha: string; git: (...a: string[]) => string } => {
+    const ws = mkdtempSync(join(tmpdir(), 'prmon-clean-'));
+    const git = (...a: string[]) => execFileSync('git', ['-C', ws, ...a], { stdio: ['ignore', 'pipe', 'pipe'] }).toString().trim();
+    git('init', '-q', '-b', 'main');
+    git('config', 'user.email', 't@t.t');
+    git('config', 'user.name', 't');
+    writeFileSync(join(ws, 'a.txt'), 'one\n');
+    git('add', '.');
+    git('commit', '-q', '-m', 'base');
+    return { ws, sha: git('rev-parse', 'HEAD'), git };
+  };
+  const monitor = async (ws: string, sha: string, command = 'pwd'): Promise<RawResult> => {
+    const db = tempDB();
+    try {
+      const composites = compositeTools(db, join(ws, '.claude', 'tmb', 'trajectory.db'));
+      return await call(composites.handlers, 'pr_monitor_worktree', {
+        agent: 'code-reviewer', commit_sha: sha, repo_path: ws, command,
+      });
+    } finally {
+      db.close();
+    }
+  };
+  const reviewDirs = (ws: string, sha: string): string[] => {
+    const dir = join(ws, '.claude', 'worktrees');
+    return existsSync(dir) ? readdirSync(dir).filter((n) => n.startsWith(`pr-review-${sha}`)) : [];
+  };
+
+  it('a failed add after files land leaves no directory and no worktree entry', async () => {
+    const { ws, sha, git } = makeRepo();
+    try {
+      const hook = join(ws, '.git', 'hooks', 'post-checkout');
+      writeFileSync(hook, '#!/bin/sh\ntouch partial-marker\nexit 1\n', { mode: 0o755 });
+      const r = await monitor(ws, sha);
+      assert.equal(r.isError, true);
+      assert.match(parse(r)['error'] as string, /^worktree add failed/);
+      assert.deepEqual(reviewDirs(ws, sha), [], 'partial directory removed');
+      assert.ok(!git('worktree', 'list', '--porcelain').includes('pr-review-'), 'worktree unregistered');
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('two overlapping calls on one SHA each run in their own checkout and both pass (F790-1)', async () => {
+    const { ws, sha, git } = makeRepo();
+    const sync = mkdtempSync(join(tmpdir(), 'prmon-sync-'));
+    try {
+      const started = join(sync, 'first-started');
+      const secondDone = join(sync, 'second-done');
+      const first = monitor(
+        ws,
+        sha,
+        `touch '${started}'; i=0; while [ ! -f '${secondDone}' ] && [ $i -lt 300 ]; do sleep 0.05; i=$((i+1)); done; test -f '${secondDone}' && test -f a.txt`,
+      );
+      const deadline = Date.now() + 30_000;
+      while (!existsSync(started) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+      assert.ok(existsSync(started), 'first call started its command');
+      const second = await monitor(ws, sha, `test -f a.txt && touch '${secondDone}'`);
+      const firstResult = await first;
+      assert.ok(!second.isError, JSON.stringify(parse(second)));
+      assert.ok(!firstResult.isError, JSON.stringify(parse(firstResult)));
+      assert.equal(parse(second)['passed'], true, JSON.stringify(parse(second)));
+      assert.equal(parse(firstResult)['passed'], true, JSON.stringify(parse(firstResult)));
+      assert.notEqual(parse(firstResult)['worktree'], parse(second)['worktree']);
+      assert.deepEqual(reviewDirs(ws, sha), []);
+      assert.ok(!git('worktree', 'list', '--porcelain').includes('pr-review-'));
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+      rmSync(sync, { recursive: true, force: true });
+    }
+  });
+
+  it('leaves pre-existing pr-review-<sha> and pr-review-<sha>-<suffix> directories untouched and runs the command', async () => {
+    const { ws, sha, git } = makeRepo();
+    try {
+      const registered = join(ws, '.claude', 'worktrees', `pr-review-${sha}`);
+      const unregistered = join(ws, '.claude', 'worktrees', `pr-review-${sha}-abc123`);
+      git('worktree', 'add', registered, sha);
+      writeFileSync(join(registered, 'leftover.txt'), 'x\n');
+      mkdirSync(unregistered, { recursive: true });
+      writeFileSync(join(unregistered, 'leftover.txt'), 'x\n');
+      const r = await monitor(ws, sha, 'test ! -f leftover.txt && test -f a.txt');
+      assert.ok(!r.isError, JSON.stringify(parse(r)));
+      assert.equal(parse(r)['passed'], true);
+      assert.equal(readFileSync(join(registered, 'leftover.txt'), 'utf8'), 'x\n');
+      assert.equal(readFileSync(join(unregistered, 'leftover.txt'), 'utf8'), 'x\n');
+      assert.deepEqual(reviewDirs(ws, sha).sort(), [`pr-review-${sha}`, `pr-review-${sha}-abc123`]);
+      assert.ok(git('worktree', 'list', '--porcelain').includes(`pr-review-${sha}\n`), 'registered leftover still registered');
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('a registered pr-review worktree whose directory is gone does not block a new call', async () => {
+    const { ws, sha, git } = makeRepo();
+    try {
+      git('worktree', 'add', join(ws, '.claude', 'worktrees', `pr-review-${sha}`), sha);
+      rmSync(join(ws, '.claude', 'worktrees', `pr-review-${sha}`), { recursive: true, force: true });
+      const r = await monitor(ws, sha);
+      assert.ok(!r.isError, JSON.stringify(parse(r)));
+      assert.equal(parse(r)['passed'], true);
+      assert.deepEqual(reviewDirs(ws, sha), []);
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a symlinked worktrees dir and writes nothing outside the repo', async () => {
+    const { ws, sha } = makeRepo();
+    const outside = mkdtempSync(join(tmpdir(), 'prmon-outside-'));
+    try {
+      mkdirSync(join(outside, `pr-review-${sha}`));
+      writeFileSync(join(outside, `pr-review-${sha}`, 'keep.txt'), 'keep\n');
+      mkdirSync(join(ws, '.claude'), { recursive: true });
+      symlinkSync(outside, join(ws, '.claude', 'worktrees'));
+      const r = await monitor(ws, sha);
+      assert.equal(r.isError, true);
+      assert.match(parse(r)['error'] as string, /^worktree add failed/);
+      assert.deepEqual(readdirSync(outside), [`pr-review-${sha}`], 'no new entry outside');
+      assert.equal(existsSync(join(outside, `pr-review-${sha}`, 'keep.txt')), true, 'outside directory kept');
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a symlinked .claude dir and creates no worktrees dir outside the repo (GH 2846)', async () => {
+    const { ws, sha } = makeRepo();
+    const outside = mkdtempSync(join(tmpdir(), 'prmon-outside-'));
+    try {
+      symlinkSync(outside, join(ws, '.claude'));
+      const r = await monitor(ws, sha);
+      assert.equal(r.isError, true);
+      assert.match(parse(r)['error'] as string, /^worktree add failed: .* resolves outside /);
+      assert.deepEqual(readdirSync(outside), [], 'nothing created outside');
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a dangling worktrees symlink and creates nothing at its target (GH 2846)', async () => {
+    const { ws, sha } = makeRepo();
+    const outside = mkdtempSync(join(tmpdir(), 'prmon-outside-'));
+    const target = join(outside, 'missing');
+    try {
+      mkdirSync(join(ws, '.claude'));
+      symlinkSync(target, join(ws, '.claude', 'worktrees'));
+      const r = await monitor(ws, sha);
+      assert.equal(r.isError, true);
+      assert.match(parse(r)['error'] as string, /^worktree add failed: .* resolves outside /);
+      assert.equal(existsSync(target), false, 'dangling target not created');
+      assert.deepEqual(readdirSync(outside), [], 'nothing created outside');
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('runs in a repo with no .claude dir and in one with a real in-repo .claude/worktrees', async () => {
+    const fresh = makeRepo();
+    const existing = makeRepo();
+    try {
+      assert.equal(existsSync(join(fresh.ws, '.claude')), false);
+      const r1 = await monitor(fresh.ws, fresh.sha, 'test -f a.txt');
+      assert.ok(!r1.isError, JSON.stringify(parse(r1)));
+      assert.equal(parse(r1)['passed'], true);
+      mkdirSync(join(existing.ws, '.claude', 'worktrees'), { recursive: true });
+      const r2 = await monitor(existing.ws, existing.sha, 'test -f a.txt');
+      assert.ok(!r2.isError, JSON.stringify(parse(r2)));
+      assert.equal(parse(r2)['passed'], true);
+    } finally {
+      rmSync(fresh.ws, { recursive: true, force: true });
+      rmSync(existing.ws, { recursive: true, force: true });
+    }
+  });
+
+  it('prReviewDirRemovable admits only pr-review-<sha>-<suffix> directly under <repo>/.claude/worktrees', () => {
+    const ws = mkdtempSync(join(tmpdir(), 'prmon-guard-'));
+    try {
+      mkdirSync(join(ws, '.claude', 'worktrees'), { recursive: true });
+      assert.equal(prReviewDirRemovable(ws, join(ws, '.claude', 'worktrees', 'pr-review-abc1234-Ab12Cd')), true);
+      assert.equal(prReviewDirRemovable(ws, join(ws, '.claude', 'worktrees', 'pr-review-abc1234')), false);
+      assert.equal(prReviewDirRemovable(ws, join(ws, '.claude', 'worktrees', 'task-abc1234-Ab12Cd')), false);
+      assert.equal(prReviewDirRemovable(ws, join(ws, '.claude', 'pr-review-abc1234-Ab12Cd')), false);
+      assert.equal(prReviewDirRemovable(ws, join(ws, '.claude', 'worktrees', 'x', 'pr-review-abc1234-Ab12Cd')), false);
+      assert.equal(prReviewDirRemovable(ws, `${ws}/.claude/worktrees/../../pr-review-abc1234-Ab12Cd`), false);
+      assert.equal(prReviewDirRemovable(ws, join(tmpdir(), 'pr-review-abc1234-Ab12Cd')), false);
+      assert.equal(prReviewDirRemovable(ws, join(ws, '.claude', 'worktrees', 'pr-review-zzz-Ab12Cd')), false);
+      assert.equal(prReviewDirRemovable(ws, join(ws, '.claude', 'worktrees', 'pr-review-abc1234-Ab12Cd', '..')), false);
     } finally {
       rmSync(ws, { recursive: true, force: true });
     }
@@ -1757,6 +2480,89 @@ describe('intent_start (#426)', () => {
     assert.equal(count!.n, 0);
     db.close();
   });
+
+  it('reports area_inferred null when no area config is set', async () => {
+    const db = tempDB();
+    const composites = compositeTools(db, '/tmp/.claude/tmb/trajectory.db');
+    const r = await call(composites.handlers, 'intent_start', {
+      agent: 'bro',
+      objective: 'fix src/hooks/x.ts',
+      intent_verbatim: 'x',
+      branch_id: 'fix/no-area-config',
+    });
+    assert.ok(!r.isError, JSON.stringify(parse(r)));
+    assert.equal(parse(r)['area_inferred'], null);
+    db.close();
+  });
+
+  describe('with issue_area_labels configured (GH 1770)', () => {
+    function configure(db: TrajectoryDB): void {
+      db.run(
+        `INSERT INTO plugin_config (key, value_json) VALUES ('issue_area_labels', ?), ('issue_area_paths', ?)`,
+        [JSON.stringify(['Area: Alpha', 'Area: Beta']), JSON.stringify({ 'src/hooks/': 'Area: Alpha', 'docs/': 'Area: Beta' })],
+      );
+    }
+
+    async function start(db: TrajectoryDB, objective: string, labels?: string[]): Promise<RawResult> {
+      const composites = compositeTools(db, '/tmp/.claude/tmb/trajectory.db');
+      return call(composites.handlers, 'intent_start', {
+        agent: 'bro',
+        objective,
+        intent_verbatim: 'x',
+        branch_id: 'feat/area-intent',
+        ...(labels ? { labels } : {}),
+      });
+    }
+
+    it('refuses no area and no path hit', async () => {
+      const db = tempDB();
+      configure(db);
+      const r = await start(db, 'no paths here');
+      assert.equal(r.isError, true);
+      assert.match(parse(r)['error'] as string, /^missing_required_labels: .*an area label \(one of: Area: Alpha, Area: Beta\)/);
+      assert.equal(db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM issues WHERE id != -1`)!.n, 0);
+      db.close();
+    });
+
+    it('refuses two areas', async () => {
+      const db = tempDB();
+      configure(db);
+      const r = await start(db, 'two areas', ['Bug', 'Priority: High', 'Area: Alpha', 'Area: Beta']);
+      assert.equal(r.isError, true);
+      assert.match(parse(r)['error'] as string, /^multiple_area_labels:/);
+      db.close();
+    });
+
+    it('refuses paths in two areas with ambiguous_area', async () => {
+      const db = tempDB();
+      configure(db);
+      const r = await start(db, 'touch src/hooks/x.ts and docs/y.md');
+      assert.equal(r.isError, true);
+      assert.match(parse(r)['error'] as string, /^ambiguous_area: intent_start .*Area: Alpha \(src\/hooks\/x\.ts\); Area: Beta \(docs\/y\.md\)/);
+      db.close();
+    });
+
+    it('accepts one supplied area', async () => {
+      const db = tempDB();
+      configure(db);
+      const r = await start(db, 'one area', ['Bug', 'Priority: High', 'Area: Beta']);
+      assert.ok(!r.isError, JSON.stringify(parse(r)));
+      assert.equal(parse(r)['area_inferred'], null);
+      db.close();
+    });
+
+    it('infers the area from the objective onto the default labels', async () => {
+      const db = tempDB();
+      configure(db);
+      const r = await start(db, 'fix src/hooks/x.ts');
+      assert.ok(!r.isError, JSON.stringify(parse(r)));
+      assert.equal(parse(r)['area_inferred'], 'Area: Alpha');
+      const issueId = (parse(r) as { issue_id: number }).issue_id;
+      const row = db.get<{ labels: string }>(`SELECT labels FROM issues WHERE id = ?`, [issueId]);
+      assert.ok((JSON.parse(row!.labels) as string[]).includes('Area: Alpha'));
+      db.close();
+    });
+  });
 });
 
 describe('filesToDirs (#300)', () => {
@@ -1796,18 +2602,18 @@ function seedTask(
 }
 
 describe('task_brief (#300)', () => {
-  const SPEC = ['## Files', '- `src/api/handler.ts` — edit', '', '## Success Criteria', '- works'].join('\n');
+  const SPEC = ['## Files', '- `src/api/handler.ts` — edit', '', '## Success Criteria', '- SC1: works'].join('\n');
 
   it('bundles task meta + spec + discussions; flags world model unavailable when graph is null', async () => {
     const db = tempDB();
     const id = seedTask(db, { repo: 'app', spec: SPEC });
     const tools = compositeTools(db, '/tmp/.claude/tmb/trajectory.db', null);
-    const r = (await tools.handlers['task_brief']!({ agent: 'swe', task_id: id })) as RawResult;
+    const r = (await tools.handlers['task_brief']!({ agent: 'swe', task_id: id, section: 'all' })) as RawResult;
     const out = parse(r) as Record<string, unknown>;
     assert.equal(out['task_id'], id);
     assert.equal(out['branch_id'], 'fix/1-brief');
     assert.equal(out['spec_body'], SPEC);
-    assert.equal(out['commit_sha'], 'abc123def', 'commit_sha in brief (pr-reviewer needs it for the diff)');
+    assert.equal(out['commit_sha'], 'abc123def', 'commit_sha in brief (code-reviewer needs it for the diff)');
     assert.equal(out['world_model_warning'], 'world-model-unavailable');
     const disc = out['task_discussions'] as Array<{ kind: string; body: string }>;
     assert.ok(disc.some((d) => d.kind === 'decision' && d.body === 'Use approach B'));
@@ -1825,7 +2631,7 @@ describe('task_brief (#300)', () => {
       ],
     } as unknown as WorldModelGraph;
     const tools = compositeTools(db, '/tmp/.claude/tmb/trajectory.db', GraphHolder.fixed(stubGraph));
-    const r = (await tools.handlers['task_brief']!({ agent: 'swe', task_id: id })) as RawResult;
+    const r = (await tools.handlers['task_brief']!({ agent: 'swe', task_id: id, section: 'scope', response_format: 'detailed' })) as RawResult;
     const out = parse(r) as Record<string, unknown>;
     assert.equal(out['world_model_warning'], undefined);
     const scope = out['scope_world_model'] as Array<{ dir: string; summary: string | null; children: Array<{ path: string }> }>;
@@ -1842,7 +2648,7 @@ describe('task_brief (#300)', () => {
     const verification = ['bun test', 'bash tests/l1-lint/dist-fresh.sh'];
     const id = seedTask(db, { repo: 'app', spec: SPEC, files, verification });
     const tools = compositeTools(db, '/tmp/.claude/tmb/trajectory.db', null);
-    const r = (await tools.handlers['task_brief']!({ agent: 'swe', task_id: id })) as RawResult;
+    const r = (await tools.handlers['task_brief']!({ agent: 'swe', task_id: id, section: 'all' })) as RawResult;
     const out = parse(r) as Record<string, unknown>;
     assert.deepEqual(out['files'], files, 'typed files[] round-trips');
     assert.deepEqual(out['verification'], verification, 'typed verification[] round-trips');
@@ -1852,7 +2658,7 @@ describe('task_brief (#300)', () => {
     const db2 = tempDB();
     const legacyId = seedTask(db2, { repo: 'app', spec: SPEC, files });
     const tools2 = compositeTools(db2, '/tmp/.claude/tmb/trajectory.db', null);
-    const lr = (await tools2.handlers['task_brief']!({ agent: 'swe', task_id: legacyId })) as RawResult;
+    const lr = (await tools2.handlers['task_brief']!({ agent: 'swe', task_id: legacyId, section: 'verification' })) as RawResult;
     const lout = parse(lr) as Record<string, unknown>;
     assert.deepEqual(lout['verification'], [], 'unset verification yields []');
     db2.close();
@@ -1863,7 +2669,7 @@ describe('task_brief (#300)', () => {
     const id = seedTask(db, { repo: 'app', spec: SPEC, verification: ['npm test', 'bash lint.sh'] });
     const tools = compositeTools(db, '/tmp/.claude/tmb/trajectory.db', null);
     const brief = async (): Promise<Record<string, unknown>> =>
-      parse((await tools.handlers['task_brief']!({ agent: 'pr-reviewer', task_id: id })) as RawResult) as Record<string, unknown>;
+      parse((await tools.handlers['task_brief']!({ agent: 'code-reviewer', task_id: id })) as RawResult) as Record<string, unknown>;
 
     assert.equal((await brief())['verification_run'], null, 'no run recorded yet');
 
@@ -1890,14 +2696,14 @@ describe('task_brief (#300)', () => {
       timed_out: false,
       budget_s: 1200,
       commands: [
-        { ordinal: 1, command: 'npm test', exit_code: 0, elapsed_s: 170.25 },
-        { ordinal: 2, command: 'bash lint.sh', exit_code: 0, elapsed_s: 0.5 },
+        { ordinal: 1, command: 'npm test', exit_code: 0, elapsed_s: 170.25, output_tail: 'pass' },
+        { ordinal: 2, command: 'bash lint.sh', exit_code: 0, elapsed_s: 0.5, output_tail: 'ok' },
       ],
     });
     db.close();
   });
 
-  it('a swe caller records the swe_brief_fetched sentinel once; bro and pr-reviewer record none', async () => {
+  it('a swe caller records the swe_brief_fetched sentinel once; bro and code-reviewer record none', async () => {
     const db = tempDB();
     const id = seedTask(db, { repo: 'app', spec: SPEC });
     const tools = compositeTools(db, '/tmp/.claude/tmb/trajectory.db', null);
@@ -1907,8 +2713,8 @@ describe('task_brief (#300)', () => {
       );
 
     await tools.handlers['task_brief']!({ agent: 'bro', task_id: id });
-    await tools.handlers['task_brief']!({ agent: 'pr-reviewer', task_id: id });
-    assert.equal(sentinels().length, 0, 'bro and pr-reviewer write no sentinel');
+    await tools.handlers['task_brief']!({ agent: 'code-reviewer', task_id: id });
+    assert.equal(sentinels().length, 0, 'bro and code-reviewer write no sentinel');
 
     await tools.handlers['task_brief']!({ agent: 'swe', task_id: id });
     const rows = sentinels();
@@ -1952,7 +2758,7 @@ describe('task_brief (#300)', () => {
       [longBody],
     );
     const tools = compositeTools(db, '/tmp/.claude/tmb/trajectory.db', null);
-    const r = (await tools.handlers['task_brief']!({ agent: 'swe', task_id: id })) as RawResult;
+    const r = (await tools.handlers['task_brief']!({ agent: 'swe', task_id: id, section: 'history', response_format: 'detailed' })) as RawResult;
     const out = parse(r) as Record<string, unknown>;
     const disc = out['task_discussions'] as Array<{ kind: string; body: string; truncated?: boolean }>;
 
@@ -1972,8 +2778,306 @@ describe('task_brief (#300)', () => {
   });
 });
 
+describe('task_brief sections (GH 1743)', () => {
+  const SPEC = ['## Description', 'do it', '', '## Success Criteria', '- SC1: works'].join('\n');
+  const CORE_KEYS = [
+    'task_id', 'issue_id', 'branch_id', 'title', 'objective', 'status', 'commit_sha', 'repo', 'worktree_path', 'effort',
+    'prompt_bearing', 'no_code_class', 'spec_body', 'files', 'open_findings', 'completion_report', 'spawn_note', 'checkpoint', 'last_stop', 'locations',
+    'concepts', 'freshness',
+  ];
+  const ALL_KEYS = [
+    ...CORE_KEYS, 'verification', 'verification_run', 'scope', 'scope_world_model', 'world_model_warning', 'task_discussions',
+  ];
+  let seq = 0;
+  const seed = (db: TrajectoryDB): number => {
+    const id = seedTask(db, { repo: 'app', spec: SPEC, files: ['src/a.ts'], verification: ['true'] });
+    db.run('UPDATE tasks SET branch_id = ? WHERE id = ?', [`fix/sections-${++seq}`, id]);
+    return id;
+  };
+  const brief = async (db: TrajectoryDB, args: Record<string, unknown>): Promise<RawResult> =>
+    (await compositeTools(db, '/tmp/.claude/tmb/trajectory.db', null).handlers['task_brief']!(args)) as RawResult;
+  const keys = (r: RawResult): string[] => Object.keys(parse(r)).sort();
+
+  it('a swe call with no section returns the core fields plus sections; each other section returns exactly its fields', async () => {
+    const db = tempDB();
+    const id = seed(db);
+    const core = parse(await brief(db, { agent: 'swe', task_id: id }));
+    assert.deepEqual(Object.keys(core).sort(), [...CORE_KEYS, 'sections'].sort());
+    assert.deepEqual(Object.keys(core['sections'] as object).sort(), ['core', 'history', 'scope', 'verification']);
+    assert.deepEqual(keys(await brief(db, { agent: 'swe', task_id: id, section: 'core' })), [...CORE_KEYS, 'sections'].sort());
+    assert.deepEqual(keys(await brief(db, { agent: 'swe', task_id: id, section: 'verification' })), ['verification', 'verification_run']);
+    assert.deepEqual(
+      keys(await brief(db, { agent: 'swe', task_id: id, section: 'scope' })),
+      ['scope', 'scope_world_model', 'world_model_warning'],
+    );
+    assert.deepEqual(keys(await brief(db, { agent: 'swe', task_id: id, section: 'history' })), ['task_discussions']);
+    assert.deepEqual(keys(await brief(db, { agent: 'swe', task_id: id, section: 'all' })), [...ALL_KEYS].sort(), 'all carries no sections hint');
+    db.close();
+  });
+
+  it('worktree_path is the slug path under the repo when no path is recorded, and the recorded path when one is', async () => {
+    const db = tempDB();
+    const id = seed(db);
+    const branch = db.get<{ branch_id: string }>('SELECT branch_id FROM tasks WHERE id = ?', [id])!.branch_id;
+    const slug = branch.replace(/^[^/]+\//, '');
+    const core = async (): Promise<Record<string, unknown>> => parse(await brief(db, { agent: 'swe', task_id: id, section: 'core' }));
+    assert.equal((await core())['worktree_path'], `/tmp/app/.claude/worktrees/${slug}`);
+
+    db.run('UPDATE tasks SET worktree_path = ?, worktree_adopted = 1 WHERE id = ?', ['/tmp/adopted-session-worktree', id]);
+    assert.equal((await core())['worktree_path'], '/tmp/adopted-session-worktree');
+    db.close();
+  });
+
+  it('worktree_path is null with the rest of the brief intact when the repo path cannot be resolved', async () => {
+    const db = tempDB();
+    db.run(`INSERT INTO repos (name, path) VALUES ('one', '/tmp/one'), ('two', '/tmp/two')`);
+    const id = seedTask(db, { spec: SPEC, files: ['src/a.ts'], verification: ['true'] });
+    const r = await brief(db, { agent: 'swe', task_id: id, section: 'core' });
+    assert.ok(!r.isError, JSON.stringify(parse(r)));
+    const core = parse(r);
+    assert.equal(core['worktree_path'], null);
+    assert.deepEqual(Object.keys(core).sort(), [...CORE_KEYS, 'sections'].sort());
+    assert.equal(core['spec_body'], SPEC);
+    assert.equal(core['branch_id'], 'fix/1-brief');
+    db.close();
+  });
+
+  it('bro and code-reviewer calls with no section return the full brief', async () => {
+    const db = tempDB();
+    const id = seed(db);
+    assert.deepEqual(keys(await brief(db, { agent: 'bro', task_id: id })), [...ALL_KEYS].sort(), 'bro');
+    const lean = ALL_KEYS.filter((k) => k !== 'locations' && k !== 'concepts').sort();
+    assert.deepEqual(keys(await brief(db, { agent: 'code-reviewer', task_id: id })), lean, 'code-reviewer');
+    db.run(
+      `INSERT INTO discussions (issue_id, author, kind, body, created_at) VALUES (1, 'swe', 'note', 'n', datetime('now'))`,
+    );
+    db.run(`INSERT INTO discussions (issue_id, author, kind, body, created_at, supersedes)
+            VALUES (1, 'bro', 'decision', 'B2', datetime('now', '+1 second'), (SELECT MIN(id) FROM discussions))`);
+    assert.ok(keys(await brief(db, { agent: 'bro', task_id: id })).includes('task_discussions_omitted'));
+    db.close();
+  });
+
+  it('a concise code-reviewer brief omits locations and concepts; detailed keeps them; bro and swe keep them', async () => {
+    const db = tempDB();
+    const id = seedTask(db, { repo: 'app', spec: 'Edit `src/a.ts` and `run()`.', files: ['src/a.ts'], verification: ['true'] });
+    db.run(`INSERT INTO wm_files (repo, path, dir, purpose, updated_at) VALUES ('app', 'src/a.ts', 'src', 'a', datetime('now'))`);
+    db.run(
+      `INSERT INTO wm_symbols (repo, path, kind, qualified_name, start_line, end_line, body_hash, exported)
+       VALUES ('app', 'src/a.ts', 'function', 'run', 1, 5, 'h', 1)`,
+    );
+    const lean = ALL_KEYS.filter((k) => k !== 'locations' && k !== 'concepts').sort();
+    for (const args of [{}, { response_format: 'concise' }]) {
+      const b = parse(await brief(db, { agent: 'code-reviewer', task_id: id, ...args }));
+      const { response_format_hint, ...rest } = b;
+      assert.deepEqual(Object.keys(rest).sort(), lean, JSON.stringify(args));
+      assert.equal(typeof response_format_hint, 'string', 'the trim is flagged when locations would be non-null');
+    }
+
+    const detailed = parse(await brief(db, { agent: 'code-reviewer', task_id: id, response_format: 'detailed' }));
+    assert.ok('locations' in detailed && 'concepts' in detailed);
+    assert.notEqual(detailed['locations'], null);
+
+    for (const agent of ['bro', 'swe']) {
+      const b = parse(await brief(db, { agent, task_id: id }));
+      assert.ok('locations' in b && 'concepts' in b, agent);
+      assert.notEqual(b['locations'], null, agent);
+    }
+    db.close();
+  });
+
+  it('a concise code-reviewer brief carries no hint when the repo has no world model', async () => {
+    const db = tempDB();
+    const id = seed(db);
+    assert.equal('response_format_hint' in parse(await brief(db, { agent: 'code-reviewer', task_id: id })), false);
+    db.close();
+  });
+
+  it('the swe core brief minus spec_body stays under 4000 characters for a heavy task', async () => {
+    const db = tempDB();
+    const files = ['src/a/', 'src/b/', 'src/c/', 'src/d/', 'src/e/', 'src/f/'];
+    const verification = Array.from({ length: 10 }, (_, i) => `cd pkg${i} && bun run build && node --test dist/test/*.test.js`);
+    const id = seedTask(db, { repo: 'app', spec: SPEC.repeat(20), files, verification });
+    for (let i = 0; i < 29; i++) {
+      db.run(
+        `INSERT INTO discussions (issue_id, task_id, author, kind, body, created_at) VALUES (1, ?, 'bro', ?, ?, datetime('now', ?))`,
+        [i % 2 ? id : null, i % 3 ? 'decision' : 'note', `row ${i} `.repeat(120), `+${i} seconds`],
+      );
+    }
+    assert.equal(db.get<{ n: number }>('SELECT COUNT(*) AS n FROM discussions')!.n, 30);
+    const stubGraph = {
+      allDirectoriesForRepo: () =>
+        files.flatMap((f) => {
+          const dir = f.slice(0, -1);
+          return [
+            { path: dir, parent_path: 'src', summary: `${dir} — `.repeat(40) },
+            ...[1, 2, 3, 4].map((n) => ({ path: `${dir}/sub${n}`, parent_path: dir, summary: `${dir}/sub${n} `.repeat(30) })),
+          ];
+        }),
+    } as unknown as WorldModelGraph;
+    const tools = compositeTools(db, '/tmp/.claude/tmb/trajectory.db', GraphHolder.fixed(stubGraph));
+    const run = async (section?: string): Promise<Record<string, unknown>> =>
+      parse((await tools.handlers['task_brief']!({ agent: 'swe', task_id: id, ...(section ? { section } : {}) })) as RawResult);
+
+    const core = await run();
+    delete core['spec_body'];
+    const coreLen = JSON.stringify(core).length;
+    assert.ok(coreLen < 4000, `core brief minus spec_body is ${coreLen} chars`);
+
+    const all = await run('all');
+    assert.equal((all['scope_world_model'] as unknown[]).length, 6);
+    assert.equal((all['verification'] as unknown[]).length, 10);
+    delete all['spec_body'];
+    assert.ok(JSON.stringify(all).length > coreLen * 4, 'the full brief is several times the core one');
+    db.close();
+  });
+
+  it('an unknown section is an error naming the valid values, with no side effects', async () => {
+    const db = tempDB();
+    const id = seed(db);
+    const r = await brief(db, { agent: 'swe', task_id: id, section: 'nope' });
+    assert.equal(r.isError, true);
+    assert.match(parse(r)['error'] as string, /unknown section "nope"; valid values: core, verification, scope, history, all/);
+    assert.equal(db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM audit WHERE event_type = 'swe_brief_fetched'`)!.n, 0);
+    assert.equal(db.get<{ n: number }>('SELECT COUNT(*) AS n FROM agent_runs WHERE task_id = ?', [id])!.n, 0);
+    db.close();
+  });
+
+  it('every swe section call records swe_brief_fetched once per task and opens the swe agent_runs row', async () => {
+    const db = tempDB();
+    for (const section of ['core', 'verification', 'scope', 'history', 'all']) {
+      const id = seed(db);
+      await brief(db, { agent: 'swe', task_id: id, section });
+      await brief(db, { agent: 'swe', task_id: id, section });
+      const sentinels = db.get<{ n: number }>(
+        `SELECT COUNT(*) AS n FROM audit WHERE event_type = 'swe_brief_fetched' AND json_extract(content_json, '$.task_id') = ?`,
+        [id],
+      )!.n;
+      assert.equal(sentinels, 1, `${section}: one sentinel`);
+      const runs = db.all<{ agent_type: string; completed_at: string | null }>(
+        'SELECT agent_type, completed_at FROM agent_runs WHERE task_id = ?',
+        [id],
+      );
+      assert.deepEqual(runs.map((r) => ({ ...r })), [{ agent_type: 'swe', completed_at: null }], `${section}: one open swe row`);
+    }
+    db.close();
+  });
+});
+
+describe('task_brief scope across cli.js integrate (GH 3103)', () => {
+  const SPEC = ['## Description', 'do it', '', '## Success Criteria', '- SC1: works'].join('\n');
+  const REVIEWED = 'abc123def';
+  let at = 0;
+  const audit = (db: TrajectoryDB, fromNode: string, eventType: string, content: Record<string, unknown>): void => {
+    db.run(
+      `INSERT INTO audit (issue_id, branch_id, from_node, event_type, summary, content_json, created_at)
+       VALUES (1, 'fix/1-brief', ?, ?, 'seeded', ?, ?)`,
+      [fromNode, eventType, JSON.stringify(content), new Date(Date.UTC(2026, 0, 1, 0, 0, ++at)).toISOString()],
+    );
+  };
+  const seedReviewed = (db: TrajectoryDB): number => {
+    const id = seedTask(db, { repo: 'app', spec: SPEC, files: ['src/a.ts'], verification: ['true'] });
+    audit(db, 'bro', 'review_handoff', {
+      task_id: id, commit_sha: REVIEWED,
+      scope: { extras: [{ path: 'docs/x.md', reason: 'doc for it' }], checked: true, base_moved: true, recorded_base: null, merge_base: null },
+    });
+    audit(db, 'bro', 'bro_verification_pass', {
+      task_id: id, commit_sha: REVIEWED,
+      scope: { extras_accepted: ['docs/x.md'], base_moved: true, recorded_base: null, merge_base: null },
+    });
+    db.run(`UPDATE tasks SET status = 'closed' WHERE id = ?`, [id]);
+    return id;
+  };
+  const integrate = (db: TrajectoryDB, id: number, from: string, to: string, fromNode = 'hook:integrate'): void => {
+    audit(db, fromNode, 'task_integrated', {
+      task_id: id, reviewed_sha: from, review_anchor_at: '2026-01-01T00:00:00.000Z', commit_sha: to, base: 'dev', run_id: null,
+    });
+    db.run(`UPDATE tasks SET commit_sha = ? WHERE id = ?`, [to, id]);
+  };
+  const scope = async (db: TrajectoryDB, id: number): Promise<unknown> =>
+    parse(
+      await call(compositeTools(db, '/tmp/.claude/tmb/trajectory.db', null).handlers, 'task_brief', {
+        agent: 'bro', task_id: id, section: 'scope',
+      }),
+    )['scope'];
+  const reviewedScope = {
+    files: ['src/a.ts'],
+    extras: [{ path: 'docs/x.md', reason: 'doc for it' }],
+    extras_accepted: ['docs/x.md'],
+    base_moved: true,
+  };
+  const emptyScope = { files: ['src/a.ts'], extras: [], extras_accepted: [], base_moved: null };
+
+  it('one integrate keeps the reviewed commit\'s extras, extras_accepted and base_moved', async () => {
+    const db = tempDB();
+    const id = seedReviewed(db);
+    integrate(db, id, REVIEWED, 'rebased1');
+    assert.deepEqual(await scope(db, id), reviewedScope);
+    db.close();
+  });
+
+  it('a two-hop integrate chain walks back to the reviewed commit', async () => {
+    const db = tempDB();
+    const id = seedReviewed(db);
+    integrate(db, id, REVIEWED, 'rebased1');
+    integrate(db, id, 'rebased1', 'rebased2');
+    assert.deepEqual(await scope(db, id), reviewedScope);
+    db.close();
+  });
+
+  it('a scope row recorded for the current commit wins over the reviewed commit\'s', async () => {
+    const db = tempDB();
+    const id = seedReviewed(db);
+    integrate(db, id, REVIEWED, 'rebased1');
+    audit(db, 'bro', 'review_handoff', {
+      task_id: id, commit_sha: 'rebased1',
+      scope: { extras: [], checked: true, base_moved: false, recorded_base: null, merge_base: null },
+    });
+    const got = (await scope(db, id)) as Record<string, unknown>;
+    assert.deepEqual(got['extras'], []);
+    assert.equal(got['base_moved'], false);
+    assert.deepEqual(got['extras_accepted'], ['docs/x.md'], 'no close row on rebased1, so the reviewed close carries');
+    db.close();
+  });
+
+  it('an exit-5 row (rebased_from, carried false) walks back to the reviewed commit, alone and after a carried hop (GH 3163)', async () => {
+    const uncarried = (db: TrajectoryDB, id: number, from: string, to: string): void => {
+      audit(db, 'hook:integrate', 'task_integrated', {
+        task_id: id, rebased_from: from, commit_sha: to, base: 'dev', run_id: 1, carried: false,
+      });
+      db.run(`UPDATE tasks SET commit_sha = ? WHERE id = ?`, [to, id]);
+    };
+    const db = tempDB();
+    const id = seedReviewed(db);
+    uncarried(db, id, REVIEWED, 'rebased1');
+    assert.deepEqual(await scope(db, id), reviewedScope);
+    integrate(db, id, 'rebased1', 'rebased2');
+    uncarried(db, id, 'rebased2', 'rebased3');
+    assert.deepEqual(await scope(db, id), reviewedScope, 'a chain mixing carried and uncarried rows');
+    db.close();
+  });
+
+  it('a task_integrated row from another author is not followed', async () => {
+    const db = tempDB();
+    const id = seedReviewed(db);
+    integrate(db, id, REVIEWED, 'rebased1', 'bro');
+    assert.deepEqual(await scope(db, id), emptyScope);
+    db.close();
+  });
+
+  it('with no scope row anywhere on the chain, extras stay empty and base_moved null', async () => {
+    const db = tempDB();
+    const id = seedTask(db, { repo: 'app', spec: SPEC, files: ['src/a.ts'], verification: ['true'] });
+    db.run(`UPDATE tasks SET status = 'closed' WHERE id = ?`, [id]);
+    assert.deepEqual(await scope(db, id), emptyScope);
+    integrate(db, id, REVIEWED, 'rebased1');
+    integrate(db, id, 'rebased1', REVIEWED);
+    assert.deepEqual(await scope(db, id), emptyScope, 'a cyclic chain ends');
+    db.close();
+  });
+});
+
 describe('task_provision (#157)', () => {
-  const SPEC = ['## Description', 'do the thing', '', '## Success Criteria', '- works'].join('\n');
+  const SPEC = ['## Description', 'do the thing', '', '## Success Criteria', '- SC1: works'].join('\n');
 
   // Build a real git repo with an `origin/main` remote-tracking ref. The repos
   // row carries target_branch='main' (the sole source of truth, #980), so the
@@ -2020,6 +3124,62 @@ describe('task_provision (#157)', () => {
     } finally {
       rmSync(ws, { recursive: true, force: true });
     }
+  });
+
+  describe('base equal to branch_id (GH 2499)', () => {
+    const provisionOn = (branch_id: string, base: string) => ({
+      agent: 'bro', issue_id: 1, branch_id, base, decision_body: 'Chosen approach: base check; trade-off none.',
+      task: { description: 'd', spec_body: SPEC, files: ['src/x.ts'], verification: ['true'], repo: 'app' },
+    });
+
+    for (const base of ['feat/self', 'origin/feat/self', 'refs/heads/feat/self']) {
+      it(`refuses base='${base}' naming both values and creates no branch, worktree, task or decision row`, async () => {
+        const { ws, repoRoot, git } = makeRepo();
+        try {
+          const head = git(repoRoot, 'rev-parse', 'HEAD');
+          git(repoRoot, 'update-ref', 'refs/remotes/origin/feat/self', head);
+          const db = tempDB();
+          seedIssue(db, repoRoot);
+          const worktreesBefore = git(repoRoot, 'worktree', 'list', '--porcelain');
+          const composites = compositeTools(db, join(ws, '.claude', 'tmb', 'trajectory.db'));
+          const r = await call(composites.handlers, 'task_provision', provisionOn('feat/self', base));
+          assert.equal(r.isError, true, JSON.stringify(parse(r)));
+          const message = String(parse(r)['error']);
+          assert.match(message, /base '(origin\/|refs\/heads\/)?feat\/self' is the task's own branch_id 'feat\/self'/);
+          assert.match(message, /Pass a different base, e.g\. the PR target\./);
+          assert.throws(() => git(repoRoot, 'rev-parse', '--verify', 'refs/heads/feat/self'), 'no local branch ref');
+          assert.equal(git(repoRoot, 'worktree', 'list', '--porcelain'), worktreesBefore, 'no worktree');
+          assert.equal(existsSync(join(repoRoot, '.claude', 'worktrees', 'self')), false, 'no worktree dir');
+          assert.equal(db.get<{ c: number }>('SELECT COUNT(*) AS c FROM tasks')!.c, 0, 'no task row');
+          assert.equal(db.get<{ c: number }>(`SELECT COUNT(*) AS c FROM discussions WHERE kind = 'decision'`)!.c, 0, 'no decision row');
+          db.close();
+        } finally {
+          rmSync(ws, { recursive: true, force: true });
+        }
+      });
+    }
+
+    it("stacks on another task's branch: base='feat/lower' provisions feat/upper cut at feat/lower", async () => {
+      const { ws, repoRoot, git } = makeRepo();
+      try {
+        const db = tempDB();
+        seedIssue(db, repoRoot);
+        const composites = compositeTools(db, join(ws, '.claude', 'tmb', 'trajectory.db'));
+        const lower = await call(composites.handlers, 'task_provision', provisionOn('feat/lower', 'main'));
+        assert.ok(!lower.isError, JSON.stringify(parse(lower)));
+        const upper = await call(composites.handlers, 'task_provision', provisionOn('feat/upper', 'feat/lower'));
+        assert.ok(!upper.isError, JSON.stringify(parse(upper)));
+        assert.equal(
+          git(repoRoot, 'rev-parse', 'refs/heads/feat/upper'),
+          git(repoRoot, 'rev-parse', 'refs/heads/feat/lower'),
+        );
+        const row = db.get<{ parent_branch_id: string }>('SELECT parent_branch_id FROM tasks WHERE id = ?', [parse(upper)['task_id']]);
+        assert.equal(row!.parent_branch_id, 'feat/lower');
+        db.close();
+      } finally {
+        rmSync(ws, { recursive: true, force: true });
+      }
+    });
   });
 
   it('waive_spec_shape writes one per-task spec_shape_gate_waived row in the require-task-spec shape; none without it; a short reason writes nothing', async () => {
@@ -2126,6 +3286,9 @@ describe('task_provision (#157)', () => {
       assert.equal(out['worktree_path'], join(repoRoot, '.claude', 'worktrees', 'the-thing'));
       assert.equal(out['diagnostic'], undefined);
 
+      const briefed = parse(await call(composites.handlers, 'task_brief', { agent: 'swe', task_id: out['task_id'], section: 'core' }));
+      assert.equal(briefed['worktree_path'], out['worktree_path'], 'task_brief returns the provisioned path');
+
       // Decision discussion written.
       const decision = db.get<{ body: string; author: string }>(
         `SELECT body, author FROM discussions WHERE issue_id = 1 AND kind = 'decision' LIMIT 1`,
@@ -2200,6 +3363,188 @@ describe('task_provision (#157)', () => {
     } finally {
       rmSync(ws, { recursive: true, force: true });
     }
+  });
+
+  describe('cut base (GH 1713)', () => {
+    const provisionDev = (branch_id: string) => ({
+      agent: 'bro', issue_id: 1, branch_id, base: 'dev', decision_body: 'approach: cut from dev; trade-off none.',
+      task: { description: 'd', spec_body: SPEC, files: ['src/x.ts'], verification: ['true'], repo: 'app' },
+    });
+    const commitOn = (repoRoot: string, git: (cwd: string, ...a: string[]) => string, parent: string, msg: string): string =>
+      git(repoRoot, 'commit-tree', git(repoRoot, 'rev-parse', 'HEAD^{tree}'), '-p', parent, '-m', msg);
+
+    it('cuts at local dev when it is one commit ahead of origin/dev; base_ref is dev', async () => {
+      const { ws, repoRoot, git } = makeRepo();
+      try {
+        const head = git(repoRoot, 'rev-parse', 'HEAD');
+        git(repoRoot, 'update-ref', 'refs/remotes/origin/dev', head);
+        const localDev = commitOn(repoRoot, git, head, 'unpushed');
+        git(repoRoot, 'update-ref', 'refs/heads/dev', localDev);
+        const db = tempDB();
+        seedIssue(db, repoRoot);
+        const composites = compositeTools(db, join(ws, '.claude', 'tmb', 'trajectory.db'));
+        const r = await call(composites.handlers, 'task_provision', provisionDev('feat/local-ahead'));
+        assert.ok(!r.isError, JSON.stringify(parse(r)));
+        const out = parse(r);
+        assert.equal(out['base_ref'], 'dev');
+        assert.equal(out['base_diverged'], undefined);
+        assert.equal(git(repoRoot, 'rev-parse', 'refs/heads/feat/local-ahead'), localDev, 'cut at local dev');
+        db.close();
+      } finally {
+        rmSync(ws, { recursive: true, force: true });
+      }
+    });
+
+    it('a diverged dev cuts at origin/dev and reports base_diverged', async () => {
+      const { ws, repoRoot, git } = makeRepo();
+      try {
+        const head = git(repoRoot, 'rev-parse', 'HEAD');
+        const remoteDev = commitOn(repoRoot, git, head, 'pushed elsewhere');
+        const localDev = commitOn(repoRoot, git, head, 'local only');
+        git(repoRoot, 'update-ref', 'refs/remotes/origin/dev', remoteDev);
+        git(repoRoot, 'update-ref', 'refs/heads/dev', localDev);
+        const db = tempDB();
+        seedIssue(db, repoRoot);
+        const composites = compositeTools(db, join(ws, '.claude', 'tmb', 'trajectory.db'));
+        const r = await call(composites.handlers, 'task_provision', provisionDev('feat/diverged-base'));
+        assert.ok(!r.isError, JSON.stringify(parse(r)));
+        const out = parse(r);
+        assert.equal(out['base_ref'], 'origin/dev');
+        const diverged = out['base_diverged'] as Record<string, unknown>;
+        assert.ok(diverged, 'base_diverged present');
+        assert.equal(diverged['local_sha'], localDev);
+        assert.equal(diverged['remote_sha'], remoteDev);
+        assert.equal(diverged['ahead'], 1);
+        assert.equal(diverged['behind'], 1);
+        assert.equal(git(repoRoot, 'rev-parse', 'refs/heads/feat/diverged-base'), remoteDev, 'cut at origin/dev');
+        db.close();
+      } finally {
+        rmSync(ws, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe('input shape (GH 1855)', () => {
+    const provisionArgs = (branch_id: string, extra: Record<string, unknown>, task: Record<string, unknown> = {}) => ({
+      agent: 'bro', issue_id: 1, branch_id, decision_body: 'approach: input shape; trade-off none.',
+      task: { description: 'd', spec_body: SPEC, files: ['src/x.ts'], verification: ['true'], ...task },
+      ...extra,
+    });
+    const addWebRepo = (ws: string, git: (cwd: string, ...a: string[]) => string): string => {
+      const root = join(ws, 'web');
+      mkdirSync(root, { recursive: true });
+      git(root, 'init', '-q', '-b', 'main');
+      git(root, 'config', 'user.email', 't@t.t');
+      git(root, 'config', 'user.name', 't');
+      writeFileSync(join(root, 'w.txt'), 'web\n');
+      git(root, 'add', '.');
+      git(root, 'commit', '-q', '-m', 'web base');
+      git(root, 'update-ref', 'refs/remotes/origin/main', git(root, 'rev-parse', 'HEAD'));
+      return root;
+    };
+
+    it("base 'origin/dev' against a real origin remote provisions from origin/dev and records parent_branch_id 'dev'", async () => {
+      const { ws, repoRoot, git } = makeRepo();
+      try {
+        git(repoRoot, 'update-ref', '-d', 'refs/remotes/origin/main');
+        git(repoRoot, 'branch', 'dev');
+        const origin = join(ws, 'origin.git');
+        git(ws, 'init', '-q', '--bare', origin);
+        git(repoRoot, 'remote', 'add', 'origin', origin);
+        git(repoRoot, 'push', '-q', 'origin', 'main', 'dev');
+        const db = tempDB();
+        seedIssue(db, repoRoot);
+        const composites = compositeTools(db, join(ws, '.claude', 'tmb', 'trajectory.db'));
+        const r = await call(composites.handlers, 'task_provision', provisionArgs('feat/origin-prefixed', { base: 'origin/dev' }, { repo: 'app' }));
+        assert.ok(!r.isError, JSON.stringify(parse(r)));
+        const out = parse(r);
+        assert.equal(out['base_ref'], 'origin/dev');
+        assert.equal(git(repoRoot, 'rev-parse', 'refs/heads/feat/origin-prefixed'), git(repoRoot, 'rev-parse', 'refs/remotes/origin/dev'));
+        const row = db.get<{ parent_branch_id: string }>('SELECT parent_branch_id FROM tasks WHERE id = ?', [out['task_id']]);
+        assert.equal(row!.parent_branch_id, 'dev');
+
+        const missing = await call(composites.handlers, 'task_provision', provisionArgs('feat/origin-missing', { base: 'origin/nope' }, { repo: 'app' }));
+        assert.equal(missing.isError, true);
+        assert.match(String(parse(missing)['error']), /base does not resolve as 'origin\/nope' or local 'nope'/);
+        db.close();
+      } finally {
+        rmSync(ws, { recursive: true, force: true });
+      }
+    });
+
+    it("no task.repo in a two-repo workspace: provisions in the issue's repo", async () => {
+      const { ws, repoRoot, git } = makeRepo();
+      try {
+        const webRoot = addWebRepo(ws, git);
+        const db = tempDB();
+        seedIssue(db, repoRoot);
+        db.run(`INSERT INTO repos (name, path, target_branch) VALUES ('web', ?, 'main')`, [webRoot]);
+        db.run(`UPDATE issues SET repo = 'web' WHERE id = 1`);
+        const composites = compositeTools(db, join(ws, '.claude', 'tmb', 'trajectory.db'));
+        const r = await call(composites.handlers, 'task_provision', provisionArgs('feat/issue-repo', {}));
+        assert.ok(!r.isError, JSON.stringify(parse(r)));
+        const out = parse(r);
+        assert.equal(out['repo'], 'web');
+        assert.equal(out['worktree_path'], join(webRoot, '.claude', 'worktrees', 'issue-repo'));
+        assert.equal(git(webRoot, 'rev-parse', '--verify', 'refs/heads/feat/issue-repo').length, 40);
+        assert.throws(() => git(repoRoot, 'rev-parse', '--verify', 'refs/heads/feat/issue-repo'));
+
+        const explicit = parse(await call(composites.handlers, 'task_provision', provisionArgs('feat/task-repo', {}, { repo: 'app' })));
+        assert.equal(explicit['repo'], 'app', 'task.repo wins over the issue repo');
+        db.close();
+      } finally {
+        rmSync(ws, { recursive: true, force: true });
+      }
+    });
+
+    it('no task.repo and no issue repo: sole repo when one, the existing refusal when two', async () => {
+      const { ws, repoRoot, git } = makeRepo();
+      try {
+        const db = tempDB();
+        seedIssue(db, repoRoot);
+        const composites = compositeTools(db, join(ws, '.claude', 'tmb', 'trajectory.db'));
+        const sole = parse(await call(composites.handlers, 'task_provision', provisionArgs('feat/sole-repo', {})));
+        assert.equal(sole['repo'], 'app');
+
+        db.run(`INSERT INTO repos (name, path, target_branch) VALUES ('web', ?, 'main')`, [addWebRepo(ws, git)]);
+        const r = await call(composites.handlers, 'task_provision', provisionArgs('feat/no-repo', {}));
+        assert.equal(r.isError, true);
+        assert.match(String(parse(r)['error']), /cannot resolve a repo path for git setup \(task\.repo=''\)/);
+        assert.equal(db.get<{ c: number }>(`SELECT COUNT(*) AS c FROM tasks WHERE branch_id = 'feat/no-repo'`)!.c, 0);
+        db.close();
+      } finally {
+        rmSync(ws, { recursive: true, force: true });
+      }
+    });
+
+    it("an issue-sourced repo gets the same '..' check as task.repo", async () => {
+      const { ws, repoRoot } = makeRepo();
+      try {
+        const db = tempDB();
+        seedIssue(db, repoRoot);
+        db.run(`INSERT INTO repos (name, path) VALUES ('../evil', ?)`, [repoRoot]);
+        db.run(`UPDATE issues SET repo = '../evil' WHERE id = 1`);
+        const composites = compositeTools(db, join(ws, '.claude', 'tmb', 'trajectory.db'));
+        const r = await call(composites.handlers, 'task_provision', provisionArgs('feat/evil-repo', {}));
+        assert.equal(r.isError, true);
+        assert.match(String(parse(r)['error']), /Invalid repo "\.\.\/evil": must not contain "\.\."/);
+        db.close();
+      } finally {
+        rmSync(ws, { recursive: true, force: true });
+      }
+    });
+
+    it("the schema states the required non-empty fields and that base accepts 'origin/<branch>'", () => {
+      const db = tempDB();
+      const def = compositeTools(db, '').definitions.find((d) => d.name === 'task_provision')!;
+      const props = (def.inputSchema as { properties: Record<string, { description?: string; properties?: Record<string, { description?: string }> }> }).properties;
+      const taskProps = props['task']!.properties!;
+      assert.match(taskProps['description']!.description!, /Required, non-empty/);
+      assert.match(taskProps['spec_body']!.description!, /Required, non-empty/);
+      assert.match(props['base']!.description!, /'origin\/dev'/);
+      assert.match(taskProps['repo']!.description!, /defaults to the issue's repo/);
+      db.close();
+    });
   });
 
   it('idempotent re-run reuses the existing branch + worktree (git_setup: reused)', async () => {
@@ -2427,9 +3772,12 @@ describe('task_provision (#157)', () => {
   it('origin/<base> wins over a diverging local branch (origin preference unchanged, #1063)', async () => {
     const { ws, repoRoot, git } = makeRepo();
     try {
-      // origin/main was fabricated at the base commit in makeRepo. Advance the
-      // LOCAL main past it so the two diverge; the branch must follow origin.
-      const originMainSha = git(repoRoot, 'rev-parse', 'refs/remotes/origin/main');
+      // origin/main was fabricated at the base commit in makeRepo. Give origin
+      // and the LOCAL main one commit each so the two diverge (a local main
+      // only ahead is cut from, GH 1713); the branch must follow origin.
+      const baseSha = git(repoRoot, 'rev-parse', 'HEAD');
+      const originMainSha = git(repoRoot, 'commit-tree', git(repoRoot, 'rev-parse', 'HEAD^{tree}'), '-p', baseSha, '-m', 'origin advance');
+      git(repoRoot, 'update-ref', 'refs/remotes/origin/main', originMainSha);
       writeFileSync(join(repoRoot, 'a.txt'), 'two\n');
       git(repoRoot, 'add', '.');
       git(repoRoot, 'commit', '-q', '-m', 'local advance');
@@ -2454,6 +3802,8 @@ describe('task_provision (#157)', () => {
         originMainSha,
         'branch follows origin/main, not the diverged local main',
       );
+      assert.equal(parse(r)['base_ref'], 'origin/main');
+      assert.ok(parse(r)['base_diverged'], 'divergence is reported');
       db.close();
     } finally {
       rmSync(ws, { recursive: true, force: true });
@@ -2671,6 +4021,96 @@ describe('task_provision (#157)', () => {
         rmSync(ws, { recursive: true, force: true });
       }
     });
+
+    it('GH 1731: a branch_id the issue already uses is refused with branch_id_used_on_issue, with and without reuse_existing, changing no ref, worktree or row', async () => {
+      const { ws, repoRoot, git } = makeRepo();
+      try {
+        git(repoRoot, 'branch', 'feat/dup', 'refs/remotes/origin/main');
+        advanceOrigin(repoRoot, git);
+        const db = tempDB();
+        seedIssue(db, repoRoot);
+        db.run(
+          `INSERT INTO tasks (issue_id, branch_id, title, description, status, spec_body, repo, commit_sha, created_at, updated_at)
+           VALUES (1, 'feat/dup', '', 'd', 'closed', ?, 'app', 'abc1234', datetime('now'), datetime('now'))`,
+          [SPEC],
+        );
+        const existingId = db.get<{ id: number }>(`SELECT id FROM tasks WHERE branch_id = 'feat/dup'`)!.id;
+        const snapshot = () => ({
+          ref: git(repoRoot, 'rev-parse', 'refs/heads/feat/dup'),
+          worktrees: git(repoRoot, 'worktree', 'list', '--porcelain'),
+          tasks: db.get<{ c: number }>('SELECT COUNT(*) AS c FROM tasks')!.c,
+          discussions: db.get<{ c: number }>('SELECT COUNT(*) AS c FROM discussions')!.c,
+          audit: db.get<{ c: number }>('SELECT COUNT(*) AS c FROM audit')!.c,
+        });
+        const before = snapshot();
+        const composites = compositeTools(db, join(ws, '.claude', 'tmb', 'trajectory.db'));
+        for (const extra of [{}, { reuse_existing: true }]) {
+          const r = await call(composites.handlers, 'task_provision', provisionArgs('feat/dup', extra));
+          assert.equal(r.isError, true);
+          const out = parse(r);
+          assert.equal(out['error'], 'branch_id_used_on_issue', JSON.stringify(out));
+          assert.equal(out['issue_id'], 1);
+          assert.equal(out['branch_id'], 'feat/dup');
+          assert.equal(out['task_id'], existingId);
+          assert.equal(out['status'], 'closed');
+          assert.equal(out['commit_sha'], 'abc1234');
+          assert.match(String(out['message']), new RegExp(`task_reopen\\(task_id=${existingId}\\)`));
+          assert.match(
+            String(out['message']),
+            /pick a new name with branch_id_propose, or call task_provision with base='feat\/dup' to stack on it\./,
+          );
+          assert.match(String(out['message']), /No task row or branch was changed\.$/);
+          assert.deepEqual(snapshot(), before);
+        }
+        db.close();
+      } finally {
+        rmSync(ws, { recursive: true, force: true });
+      }
+    });
+
+    it('GH 1731: the existing task with no commit_sha reports commit_sha null', async () => {
+      const { ws, repoRoot } = makeRepo();
+      try {
+        const db = tempDB();
+        seedIssue(db, repoRoot);
+        db.run(
+          `INSERT INTO tasks (issue_id, branch_id, title, description, status, spec_body, repo, created_at, updated_at)
+           VALUES (1, 'feat/no-sha', '', 'd', 'pending', ?, 'app', datetime('now'), datetime('now'))`,
+          [SPEC],
+        );
+        const composites = compositeTools(db, join(ws, '.claude', 'tmb', 'trajectory.db'));
+        const out = parse(await call(composites.handlers, 'task_provision', provisionArgs('feat/no-sha')));
+        assert.equal(out['error'], 'branch_id_used_on_issue');
+        assert.equal(out['status'], 'pending');
+        assert.equal(out['commit_sha'], null);
+        db.close();
+      } finally {
+        rmSync(ws, { recursive: true, force: true });
+      }
+    });
+
+    it('GH 1731: the same branch_id used by a different issue still provisions', async () => {
+      const { ws, repoRoot } = makeRepo();
+      try {
+        const db = tempDB();
+        seedIssue(db, repoRoot);
+        db.run(`INSERT INTO issues (id, objective, description, status, created_at, updated_at)
+                VALUES (2, 'o2', 'd2', 'open', datetime('now'), datetime('now'))`);
+        db.run(
+          `INSERT INTO tasks (issue_id, branch_id, title, description, status, spec_body, repo, created_at, updated_at)
+           VALUES (2, 'feat/shared', '', 'd', 'closed', ?, 'app', datetime('now'), datetime('now'))`,
+          [SPEC],
+        );
+        const composites = compositeTools(db, join(ws, '.claude', 'tmb', 'trajectory.db'));
+        const r = await call(composites.handlers, 'task_provision', provisionArgs('feat/shared'));
+        assert.ok(!r.isError, JSON.stringify(parse(r)));
+        assert.equal(parse(r)['git_setup'], 'created');
+        assert.equal(db.get<{ c: number }>(`SELECT COUNT(*) AS c FROM tasks WHERE branch_id = 'feat/shared'`)!.c, 2);
+        db.close();
+      } finally {
+        rmSync(ws, { recursive: true, force: true });
+      }
+    });
   });
 
   it('rejects a non-bro caller', async () => {
@@ -2809,7 +4249,7 @@ describe('task_provision (#157)', () => {
 });
 
 describe('task_reopen + task_update_spec', () => {
-  const SPEC = ['## Description', 'do the thing', '', '## Success Criteria', '- works'].join('\n');
+  const SPEC = ['## Description', 'do the thing', '', '## Success Criteria', '- SC1: works'].join('\n');
 
   function setup(): {
     ws: string;
@@ -2985,25 +4425,41 @@ describe('task_reopen + task_update_spec', () => {
     }
   });
 
-  it('task_reopen refuses completed/needs_validation tasks, a closed issue, and a missing reason', async () => {
+  it('task_reopen moves a completed task back to running for rework after a review FAIL (GH 2866)', async () => {
+    const { ws, db, handlers } = setup();
+    try {
+      const id = await provision(handlers, 'fix/reopen-completed');
+      db.run(`UPDATE tasks SET status = 'completed' WHERE id = ?`, [id]);
+      const r = await call(handlers, 'task_reopen', { agent: 'bro', task_id: id, reason: 'code-reviewer FAIL: rework' });
+      assert.ok(!r.isError, JSON.stringify(parse(r)));
+      assert.equal(taskRow(db, id).status, 'running');
+      assert.equal(auditOf(db, 'task_reopened').length, 1);
+      db.close();
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('task_reopen refuses a needs_validation task and a missing reason, and reopens a closed issue (GH 3234)', async () => {
     const { ws, db, handlers } = setup();
     try {
       const id = await provision(handlers, 'fix/not-reopenable');
-      for (const status of ['completed', 'needs_validation']) {
-        db.run(`UPDATE tasks SET status = ? WHERE id = ?`, [status, id]);
-        const r = await call(handlers, 'task_reopen', { agent: 'bro', task_id: id, reason: 'x' });
-        assert.equal(r.isError, true, status);
-        assert.match(String(parse(r)['error']), /task_update_spec/);
-      }
+      db.run(`UPDATE tasks SET status = 'needs_validation' WHERE id = ?`, [id]);
+      const r = await call(handlers, 'task_reopen', { agent: 'bro', task_id: id, reason: 'x' });
+      assert.equal(r.isError, true);
+      assert.match(String(parse(r)['error']), /task_update_spec/);
       db.run(`UPDATE tasks SET status = 'closed' WHERE id = ?`, [id]);
       const noReason = await call(handlers, 'task_reopen', { agent: 'bro', task_id: id, reason: '  ' });
       assert.equal(noReason.isError, true);
-      db.run(`UPDATE issues SET status = 'closed' WHERE id = 1`);
-      const closedIssue = await call(handlers, 'task_reopen', { agent: 'bro', task_id: id, reason: 'x' });
-      assert.equal(closedIssue.isError, true);
-      assert.match(String(parse(closedIssue)['error']), /issue 1 is closed/);
       assert.equal(taskRow(db, id).status, 'closed');
       assert.equal(auditOf(db, 'task_reopened').length, 0);
+      db.run(`UPDATE issues SET status = 'closed', closed_at = '2026-01-01T00:00:00.000Z' WHERE id = 1`);
+      const closedIssue = await call(handlers, 'task_reopen', { agent: 'bro', task_id: id, reason: 'x' });
+      assert.ok(!closedIssue.isError, JSON.stringify(parse(closedIssue)));
+      assert.equal(parse(closedIssue)['issue_reopened'], true);
+      assert.equal(taskRow(db, id).status, 'running');
+      assert.deepEqual({ ...db.get<{ status: string; closed_at: string | null }>('SELECT status, closed_at FROM issues WHERE id = 1')! }, { status: 'open', closed_at: null });
+      assert.equal(auditOf(db, 'issue_reopened').length, 1);
       db.close();
     } finally {
       rmSync(ws, { recursive: true, force: true });
@@ -3032,7 +4488,7 @@ describe('task_reopen + task_update_spec', () => {
     const { ws, db, handlers } = setup();
     try {
       const id = await provision(handlers, 'fix/amend');
-      const newSpec = `${SPEC}\n- also this`;
+      const newSpec = `${SPEC}\n- SC2: also this`;
       const r = await call(handlers, 'task_update_spec', {
         agent: 'bro', task_id: id, reason: 'typo in the fence',
         files: ['src/x.ts', 'src/z.ts'], verification: ['npm test'], spec_body: newSpec,
@@ -3087,6 +4543,493 @@ describe('task_reopen + task_update_spec', () => {
     } finally {
       rmSync(ws, { recursive: true, force: true });
     }
+  });
+
+  it('task_provision, task_reopen and task_update_spec stamp the task id on the decision they write (GH 1741)', async () => {
+    const { ws, db, handlers } = setup();
+    try {
+      const id = await provision(handlers, 'fix/task-scoped-decisions');
+      const decisionTaskIds = (): Array<number | null> =>
+        db.all<{ task_id: number | null }>(`SELECT task_id FROM discussions WHERE kind = 'decision' ORDER BY id`).map((r) => r.task_id);
+      assert.deepEqual(decisionTaskIds(), [id], 'the provision decision carries the new task id');
+      assert.ok(
+        db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM discussions WHERE kind = 'decision' AND task_id = ?`, [id])!.n > 0,
+      );
+
+      const amend = await call(handlers, 'task_update_spec', { agent: 'bro', task_id: id, reason: 'widen', files: ['src/x.ts', 'src/z.ts'] });
+      assert.ok(!amend.isError, JSON.stringify(parse(amend)));
+      db.run(`UPDATE tasks SET status = 'closed', completed_at = datetime('now') WHERE id = ?`, [id]);
+      const reopen = await call(handlers, 'task_reopen', { agent: 'bro', task_id: id, reason: 'review found a gap' });
+      assert.ok(!reopen.isError, JSON.stringify(parse(reopen)));
+      assert.deepEqual(decisionTaskIds(), [id, id, id]);
+      db.close();
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('task_provision and task_update_spec refuse a ## Commit subject over 72 code points and write nothing (GH 2667)', async () => {
+    const { ws, repoRoot, db, handlers, git } = setup();
+    try {
+      const withCommit = (subject: string) => `${SPEC}\n\n## Commit\n\n${subject}`;
+      const tooLong = withCommit(`⚡ improvement(tools): ${'x'.repeat(51)}`);
+      const valid = withCommit('⚡ improvement(tools): check the commit subject');
+      const taskCount = () => db.get<{ c: number }>('SELECT COUNT(*) AS c FROM tasks')!.c;
+
+      const refused = await call(handlers, 'task_provision', {
+        agent: 'bro', issue_id: 1, branch_id: 'feat/long-subject', decision_body: 'approach: long subject fixture.',
+        task: { description: 'd', spec_body: tooLong, files: ['src/x.ts'], verification: ['true'], repo: 'app' },
+      });
+      assert.equal(refused.isError, true);
+      assert.match(String(parse(refused)['error']), /^commit_subject_invalid: .*length rule: it is 73 chars \(>72\)/);
+      assert.equal(taskCount(), 0, 'no task row');
+      assert.throws(() => git(repoRoot, 'rev-parse', '--verify', 'refs/heads/feat/long-subject'), 'no branch ref');
+
+      const ok = parse(await call(handlers, 'task_provision', {
+        agent: 'bro', issue_id: 1, branch_id: 'feat/good-subject', decision_body: 'approach: valid subject fixture.',
+        task: { description: 'd', spec_body: valid, files: ['src/x.ts'], verification: ['true'], repo: 'app' },
+      }));
+      const id = ok['task_id'] as number;
+      assert.equal(typeof id, 'number', JSON.stringify(ok));
+
+      const amend = await call(handlers, 'task_update_spec', { agent: 'bro', task_id: id, reason: 'x', spec_body: tooLong });
+      assert.equal(amend.isError, true);
+      assert.match(String(parse(amend)['error']), /^commit_subject_invalid: /);
+      assert.equal(taskRow(db, id).spec_body, valid, 'spec unchanged');
+      assert.equal(auditOf(db, 'task_spec_amended').length, 0);
+      db.close();
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('task_retry and task_reopen cut a missing branch and worktree (GH 1781)', () => {
+  const SPEC = ['## Description', 'do the thing', '', '## Success Criteria', '- SC1: works'].join('\n');
+
+  function setup(targetBranch = 'main') {
+    const ws = mkdtempSync(join(tmpdir(), 'retry-cut-'));
+    const repoRoot = join(ws, 'app');
+    mkdirSync(repoRoot, { recursive: true });
+    const git = (cwd: string, ...a: string[]) =>
+      execFileSync('git', ['-C', cwd, ...a], { stdio: ['ignore', 'pipe', 'pipe'] }).toString().trim();
+    git(repoRoot, 'init', '-q', '-b', 'main');
+    git(repoRoot, 'config', 'user.email', 't@t.t');
+    git(repoRoot, 'config', 'user.name', 't');
+    const commit = (file: string) => {
+      writeFileSync(join(repoRoot, file), `${file}\n`);
+      git(repoRoot, 'add', '.');
+      git(repoRoot, 'commit', '-q', '-m', file);
+      return git(repoRoot, 'rev-parse', 'HEAD');
+    };
+    const first = commit('a.txt');
+    const tip = commit('b.txt');
+    git(repoRoot, 'update-ref', 'refs/remotes/origin/main', tip);
+    const db = tempDB();
+    db.run(`INSERT INTO repos (name, path, target_branch) VALUES ('app', ?, ?)`, [repoRoot, targetBranch]);
+    db.run(`INSERT INTO issues (id, objective, description, status, created_at, updated_at)
+            VALUES (1, 'o', 'd', 'open', datetime('now'), datetime('now'))`);
+    const handlers = compositeTools(db, join(ws, '.claude', 'tmb', 'trajectory.db')).handlers;
+    const failedTask = (branch: string, parent: string | null): number => {
+      db.run(
+        `INSERT INTO tasks (issue_id, branch_id, parent_branch_id, title, description, status, spec_body, repo, files, verification, created_at, updated_at)
+         VALUES (1, ?, ?, '', 'd', 'failed', ?, 'app', '["src/x.ts"]', '["true"]', datetime('now'), datetime('now'))`,
+        [branch, parent, SPEC],
+      );
+      return db.get<{ id: number }>(`SELECT id FROM tasks WHERE branch_id = ?`, [branch])!.id;
+    };
+    const retry = (failedId: number, newBranch: string) =>
+      call(handlers, 'task_retry', {
+        agent: 'bro', failed_task_id: String(failedId), new_branch_id: newBranch, corrected_spec_body: SPEC,
+        retry_rationale: 'redesigned approach', description: 'd',
+      });
+    const taskCount = () => db.get<{ c: number }>('SELECT COUNT(*) AS c FROM tasks')!.c;
+    return { ws, repoRoot, db, handlers, git, commit, first, tip, failedTask, retry, taskCount };
+  }
+
+  it('SC1/SC2: task_retry cuts new_branch_id from the base tip and checks it out in a linked worktree', async () => {
+    const { ws, repoRoot, db, git, tip, failedTask, retry } = setup();
+    try {
+      const id = failedTask('fix/orig', 'main');
+      const r = await retry(id, 'fix/orig-v2');
+      assert.ok(!r.isError, JSON.stringify(parse(r)));
+      const out = parse(r);
+      const wt = join(repoRoot, '.claude', 'worktrees', 'orig-v2');
+      assert.equal(out['git_setup'], 'created');
+      assert.equal(out['base_ref'], 'origin/main');
+      assert.equal(out['worktree_path'], wt);
+      assert.equal(out['diagnostic'], undefined);
+      assert.equal(git(repoRoot, 'rev-parse', 'refs/heads/fix/orig-v2'), tip, 'cut from the base tip');
+      assert.equal(git(wt, 'rev-parse', '--abbrev-ref', 'HEAD'), 'fix/orig-v2');
+      assert.match(git(repoRoot, 'worktree', 'list', '--porcelain'), /branch refs\/heads\/fix\/orig-v2/);
+      db.close();
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('SC2: task_retry falls back to the target branch when the parent does not resolve, and reuses a ref behind the base', async () => {
+    const { ws, repoRoot, db, git, first, tip, failedTask, retry } = setup();
+    try {
+      const id = failedTask('fix/gone-parent', 'feat/never-pushed');
+      git(repoRoot, 'branch', 'fix/gone-parent-v2', first);
+      const out = parse(await retry(id, 'fix/gone-parent-v2'));
+      assert.equal(out['git_setup'], 'reused', JSON.stringify(out));
+      assert.equal(out['base_ref'], 'origin/main');
+      assert.equal(git(repoRoot, 'rev-parse', 'refs/heads/fix/gone-parent-v2'), tip, 'fast-forwarded to the base tip');
+      assert.equal(git(String(out['worktree_path']), 'rev-parse', '--abbrev-ref', 'HEAD'), 'fix/gone-parent-v2');
+      db.close();
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('SC2: task_retry without a resolvable repo path inserts the task and reports a diagnostic', async () => {
+    const db = tempDB();
+    db.run(`INSERT INTO issues (id, objective, description, status, created_at, updated_at)
+            VALUES (1, 'o', 'd', 'open', datetime('now'), datetime('now'))`);
+    db.run(`INSERT INTO tasks (issue_id, branch_id, title, description, status, spec_body, created_at, updated_at)
+            VALUES (1, 'fix/no-repo', '', 'd', 'failed', ?, datetime('now'), datetime('now'))`, [SPEC]);
+    const failedId = db.get<{ id: number }>(`SELECT id FROM tasks WHERE branch_id = 'fix/no-repo'`)!.id;
+    const out = parse(await call(compositeTools(db, '/tmp/.claude/tmb/trajectory.db').handlers, 'task_retry', {
+      agent: 'bro', failed_task_id: String(failedId), new_branch_id: 'fix/no-repo-v2', corrected_spec_body: SPEC,
+      retry_rationale: 'redesigned approach', description: 'd',
+    }));
+    assert.ok((out['task_id'] as number) > 0, JSON.stringify(out));
+    assert.equal(out['worktree_path'], null);
+    assert.match(String(out['diagnostic']), /cannot resolve a git repo path/);
+    assert.equal(out['git_setup'], undefined);
+    db.close();
+  });
+
+  it('SC3: task_retry refuses an unresolvable base and inserts no task row', async () => {
+    const { ws, repoRoot, db, git, failedTask, retry, taskCount } = setup('release');
+    try {
+      const id = failedTask('fix/no-base', null);
+      const before = taskCount();
+      const r = await retry(id, 'fix/no-base-v2');
+      assert.equal(r.isError, true);
+      assert.match(String(parse(r)['error']), /task_retry: base does not resolve as 'origin\/release'.*No task row was created/);
+      assert.equal(taskCount(), before, 'no task row');
+      assert.throws(() => git(repoRoot, 'rev-parse', '--verify', '--quiet', 'refs/heads/fix/no-base-v2'));
+      db.close();
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('SC3: task_retry refuses a diverged existing new_branch_id and inserts no task row', async () => {
+    const { ws, repoRoot, db, git, first, failedTask, retry, taskCount } = setup();
+    try {
+      const id = failedTask('fix/stale', 'main');
+      git(repoRoot, 'checkout', '-q', '-b', 'fix/stale-v2', first);
+      writeFileSync(join(repoRoot, 'side.txt'), 'side\n');
+      git(repoRoot, 'add', '.');
+      git(repoRoot, 'commit', '-q', '-m', 'side');
+      git(repoRoot, 'checkout', '-q', 'main');
+      const sideSha = git(repoRoot, 'rev-parse', 'refs/heads/fix/stale-v2');
+      const before = taskCount();
+      const r = await retry(id, 'fix/stale-v2');
+      assert.equal(r.isError, true);
+      const out = parse(r);
+      assert.equal(out['error'], 'branch_exists_diverged');
+      assert.equal(out['base'], 'origin/main');
+      assert.match(String(out['message']), /^task_retry: .*new_branch_id.*No task row was created\.$/);
+      assert.equal(taskCount(), before, 'no task row');
+      assert.equal(git(repoRoot, 'rev-parse', 'refs/heads/fix/stale-v2'), sideSha, 'ref untouched');
+      db.close();
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('GH 1731: task_retry refuses a new_branch_id the issue already uses with branch_id_used_on_issue, changing no ref, worktree or row', async () => {
+    const { ws, repoRoot, db, git, first, failedTask, retry, taskCount } = setup();
+    try {
+      const id = failedTask('fix/orig', 'main');
+      git(repoRoot, 'branch', 'fix/orig-v2', first);
+      db.run(
+        `INSERT INTO tasks (issue_id, branch_id, title, description, status, spec_body, repo, commit_sha, created_at, updated_at)
+         VALUES (1, 'fix/orig-v2', '', 'd', 'closed', ?, 'app', 'def5678', datetime('now'), datetime('now'))`,
+        [SPEC],
+      );
+      const existingId = db.get<{ id: number }>(`SELECT id FROM tasks WHERE branch_id = 'fix/orig-v2'`)!.id;
+      const snapshot = () => ({
+        ref: git(repoRoot, 'rev-parse', 'refs/heads/fix/orig-v2'),
+        worktrees: git(repoRoot, 'worktree', 'list', '--porcelain'),
+        tasks: taskCount(),
+        discussions: db.get<{ c: number }>('SELECT COUNT(*) AS c FROM discussions')!.c,
+        audit: db.get<{ c: number }>('SELECT COUNT(*) AS c FROM audit')!.c,
+      });
+      const before = snapshot();
+      const r = await retry(id, 'fix/orig-v2');
+      assert.equal(r.isError, true);
+      const out = parse(r);
+      assert.equal(out['error'], 'branch_id_used_on_issue', JSON.stringify(out));
+      assert.equal(out['issue_id'], 1);
+      assert.equal(out['branch_id'], 'fix/orig-v2');
+      assert.equal(out['task_id'], existingId);
+      assert.equal(out['status'], 'closed');
+      assert.equal(out['commit_sha'], 'def5678');
+      assert.match(String(out['message']), /^task_retry: .*new_branch_id from branch_id_propose\. No task row or branch was changed\.$/);
+      assert.deepEqual(snapshot(), before);
+      db.close();
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('SC4: task_reopen creates a branch missing locally and on origin from the base, then its worktree', async () => {
+    const { ws, repoRoot, db, handlers, git, tip } = setup();
+    try {
+      db.run(
+        `INSERT INTO tasks (issue_id, branch_id, parent_branch_id, title, description, status, spec_body, repo, files, verification, created_at, updated_at)
+         VALUES (1, 'fix/never-cut', 'main', '', 'd', 'closed', ?, 'app', '["src/x.ts"]', '["true"]', datetime('now'), datetime('now'))`,
+        [SPEC],
+      );
+      const id = db.get<{ id: number }>(`SELECT id FROM tasks WHERE branch_id = 'fix/never-cut'`)!.id;
+      const out = parse(await call(handlers, 'task_reopen', { agent: 'bro', task_id: id, reason: 'branch was never cut' }));
+      const wt = join(repoRoot, '.claude', 'worktrees', 'never-cut');
+      assert.equal(out['diagnostic'], undefined, JSON.stringify(out));
+      assert.equal(out['worktree_recreated'], true);
+      assert.equal(out['branch_created'], true);
+      assert.equal(out['worktree_path'], wt);
+      assert.equal(git(repoRoot, 'rev-parse', 'refs/heads/fix/never-cut'), tip);
+      assert.equal(git(wt, 'rev-parse', '--abbrev-ref', 'HEAD'), 'fix/never-cut');
+
+      const again = parse(await call(handlers, 'task_reopen', { agent: 'bro', task_id: id, reason: 'second pass' }));
+      assert.equal(again['branch_created'], false);
+      assert.equal(again['worktree_recreated'], false);
+      db.close();
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('task_brief — task-scoped discussions (GH 1741)', () => {
+  const insertDecision = (db: TrajectoryDB, issueId: number, taskId: number | null, body: string, at: string): number =>
+    Number(
+      db.run(
+        `INSERT INTO discussions (issue_id, author, kind, body, created_at, task_id) VALUES (?, 'bro', 'decision', ?, ?, ?)`,
+        [issueId, body, at, taskId],
+      ).lastInsertRowid,
+    );
+  const insertIntent = (db: TrajectoryDB, issueId: number, body: string, at: string, supersedes: number | null = null): number =>
+    Number(
+      db.run(
+        `INSERT INTO discussions (issue_id, author, kind, body, created_at, supersedes) VALUES (?, 'bro', 'intent', ?, ?, ?)`,
+        [issueId, body, at, supersedes],
+      ).lastInsertRowid,
+    );
+  const seedIssueTasks = (db: TrajectoryDB, count: number): number[] => {
+    db.run(
+      `INSERT INTO issues (id, objective, description, status, created_at, updated_at)
+       VALUES (55, 'many tasks', 'd', 'open', datetime('now'), datetime('now'))`,
+    );
+    const ids: number[] = [];
+    for (let t = 0; t < count; t++) {
+      db.run(
+        `INSERT INTO tasks (issue_id, branch_id, title, description, status, spec_body, created_at, updated_at)
+         VALUES (55, ?, 't', 'd', 'pending', 's', datetime('now'), datetime('now'))`,
+        [`fix/55-task-${t}`],
+      );
+      ids.push(db.get<{ id: number }>('SELECT last_insert_rowid() AS id')!.id);
+    }
+    return ids;
+  };
+  const brief = async (db: TrajectoryDB, taskId: number): Promise<Record<string, unknown>> =>
+    parse((await compositeTools(db, '/tmp/.claude/tmb/trajectory.db', null).handlers['task_brief']!({ agent: 'bro', task_id: taskId })) as RawResult);
+  const at = (i: number): string => new Date(Date.UTC(2026, 9, 1, 0, 0, i)).toISOString();
+
+  it('19 decisions over 7 tasks plus issue-level ones: the brief holds this task\'s decisions and the newest issue-level one, under 6000 chars', async () => {
+    const db = tempDB();
+    const taskIds = seedIssueTasks(db, 7);
+    insertDecision(db, 55, null, `older issue-level decision ${'o'.repeat(1000)}`, at(0));
+    for (let i = 0; i < 19; i++) {
+      insertDecision(db, 55, taskIds[i % 7]!, `decision ${i} for task ${i % 7}: ${'d'.repeat(1000)}`, at(1 + i));
+    }
+    insertDecision(db, 55, null, `newest issue-level decision ${'n'.repeat(1000)}`, at(30));
+    insertIntent(db, 55, `Human intent verbatim: "${'h'.repeat(1000)}"`, at(0));
+
+    const target = taskIds[3]!;
+    const out = await brief(db, target);
+    const disc = out['task_discussions'] as Array<{ kind: string; body: string; truncated?: boolean }>;
+    assert.deepEqual(
+      disc.map((d) => (d.kind === 'intent' ? 'intent' : d.body.replace(/:? [dn]{1000}$/, ''))),
+      ['intent', 'decision 3 for task 3', 'decision 10 for task 3', 'decision 17 for task 3', 'newest issue-level decision'],
+    );
+    assert.equal(disc[0]!.truncated, true);
+    const size = JSON.stringify(disc).length;
+    assert.ok(size < 6000, `task_discussions is ${size} chars`);
+    const omitted = out['task_discussions_omitted'] as { count: number; hint: string };
+    assert.equal(omitted.count, 22 - disc.length);
+    assert.match(omitted.hint, /discussion_search\(issue_id=55\) returns the full history/);
+    db.close();
+  });
+
+  it('an old issue whose rows carry no task_id falls back to the newest issue-level decision', async () => {
+    const db = tempDB();
+    const [taskId] = seedIssueTasks(db, 1);
+    insertDecision(db, 55, null, 'first', at(1));
+    insertDecision(db, 55, null, 'second', at(2));
+    const out = await brief(db, taskId!);
+    assert.deepEqual((out['task_discussions'] as Array<{ body: string }>).map((d) => d.body), ['second']);
+    db.close();
+  });
+
+  it('a task on an intent_start issue: the history section carries the Human intent verbatim (GH 1760)', async () => {
+    const db = tempDB();
+    const composites = compositeTools(db, '/tmp/.claude/tmb/trajectory.db', null);
+    const started = await call(composites.handlers, 'intent_start', {
+      agent: 'bro',
+      objective: 'export data',
+      intent_verbatim: 'I want to export my data as CSV, never as XLSX',
+      branch_id: 'feat/export-csv',
+    });
+    assert.ok(!started.isError, JSON.stringify(parse(started)));
+    const issueId = parse(started)['issue_id'] as number;
+    db.run(
+      `INSERT INTO tasks (issue_id, branch_id, title, description, status, spec_body, created_at, updated_at)
+       VALUES (?, 'feat/export-csv', 't', 'd', 'pending', 's', datetime('now'), datetime('now'))`,
+      [issueId],
+    );
+    const taskId = db.get<{ id: number }>('SELECT last_insert_rowid() AS id')!.id;
+    const r = (await composites.handlers['task_brief']!({ agent: 'swe', task_id: taskId, section: 'history' })) as RawResult;
+    const disc = parse(r)['task_discussions'] as Array<{ kind: string; body: string; truncated?: boolean }>;
+    const intents = disc.filter((d) => d.kind === 'intent');
+    assert.equal(intents.length, 1);
+    assert.equal(intents[0]!.body, 'Human intent verbatim: "I want to export my data as CSV, never as XLSX"');
+    assert.equal(intents[0]!.truncated, undefined);
+    db.close();
+  });
+
+  it('only the newest unsuperseded issue-level intent reaches the brief (GH 1760)', async () => {
+    const db = tempDB();
+    const [taskId] = seedIssueTasks(db, 1);
+    const first = insertIntent(db, 55, 'Human intent verbatim: "first"', at(1));
+    insertIntent(db, 55, 'Human intent verbatim: "first, restated"', at(2), first);
+    const intentsOf = async (): Promise<string[]> =>
+      ((await brief(db, taskId!))['task_discussions'] as Array<{ kind: string; body: string }>)
+        .filter((d) => d.kind === 'intent')
+        .map((d) => d.body);
+    assert.deepEqual(await intentsOf(), ['Human intent verbatim: "first, restated"']);
+
+    const newest = insertIntent(db, 55, 'Human intent verbatim: "second ask"', at(3));
+    assert.deepEqual(await intentsOf(), ['Human intent verbatim: "second ask"']);
+
+    insertIntent(db, 55, 'Human intent verbatim: "second ask, corrected"', at(4), newest);
+    assert.deepEqual(await intentsOf(), ['Human intent verbatim: "second ask, corrected"']);
+    db.close();
+  });
+
+  it('a long issue-level intent is truncated to 500 chars and does not displace the 8 other-kind rows (GH 1760)', async () => {
+    const db = tempDB();
+    const [taskId] = seedIssueTasks(db, 1);
+    const longIntent = `Human intent verbatim: "${'w'.repeat(800)}"`;
+    insertIntent(db, 55, longIntent, at(1));
+    for (let i = 0; i < 8; i++) {
+      db.run(
+        `INSERT INTO discussions (issue_id, author, kind, body, created_at) VALUES (55, 'swe', 'note', ?, ?)`,
+        [`note ${i}`, at(10 + i)],
+      );
+    }
+    const detailed = parse((await compositeTools(db, '/tmp/.claude/tmb/trajectory.db', null).handlers['task_brief']!({ agent: 'bro', task_id: taskId!, response_format: 'detailed' })) as RawResult);
+    const disc = detailed['task_discussions'] as Array<{ kind: string; body: string; truncated?: boolean }>;
+    const intent = disc.find((d) => d.kind === 'intent');
+    assert.ok(intent);
+    assert.equal(intent!.truncated, true);
+    assert.equal(
+      intent!.body,
+      longIntent.slice(0, 500) + '\n… [truncated; discussion_search(issue_id=55) returns the full history]',
+    );
+    assert.deepEqual(
+      disc.filter((d) => d.kind === 'note').map((d) => d.body),
+      Array.from({ length: 8 }, (_, i) => `note ${i}`),
+    );
+    db.close();
+  });
+
+  it('the task_brief description and src/tools/README.md name the issue-level intent row (GH 1760)', () => {
+    const db = tempDB();
+    const def = compositeTools(db, '/tmp/.claude/tmb/trajectory.db').definitions.find((d) => d.name === 'task_brief');
+    assert.match(def!.description!, /issue-level decision and intent/);
+    const readme = readFileSync(fileURLToPath(new URL('../../src/tools/README.md', import.meta.url)), 'utf8');
+    const line = readme.split('\n').find((l) => l.includes('task_discussions'));
+    assert.match(line!, /issue-level intent/);
+    assert.doesNotMatch(readme, /carries only its newest issue-level decision\./);
+    db.close();
+  });
+
+  it('discussion_append(task_id, supersedes) writes both columns and the brief skips the superseded row', async () => {
+    const db = tempDB();
+    const [taskId, otherTask] = seedIssueTasks(db, 2);
+    const discussions = discussionTools(db);
+    const append = async (args: Record<string, unknown>): Promise<RawResult> =>
+      (await discussions.handlers['discussion_append']!({ agent: 'bro', author: 'bro', issue_id: '55', kind: 'decision', ...args })) as RawResult;
+
+    const first = parse(await append({ body: 'use approach A', task_id: String(taskId) }));
+    assert.equal(first['task_id'], taskId);
+    assert.equal(first['supersedes'], null);
+    const second = parse(await append({ body: 'use approach B instead', task_id: String(taskId), supersedes: String(first['id']) }));
+    assert.equal(second['supersedes'], first['id']);
+    const row = db.get<{ supersedes: number | null }>('SELECT supersedes FROM discussions WHERE id = ?', [second['id']]);
+    assert.notEqual(row!.supersedes, null);
+
+    const issueLevel = parse(await append({ body: 'issue-wide rule' }));
+    parse(await append({ body: 'issue-wide rule, revised', supersedes: String(issueLevel['id']) }));
+    parse(await append({ body: 'other task decision', task_id: String(otherTask) }));
+
+    const bodies = ((await brief(db, taskId!))['task_discussions'] as Array<{ body: string }>).map((d) => d.body);
+    assert.deepEqual(bodies, ['use approach B instead', 'issue-wide rule, revised']);
+    db.close();
+  });
+
+  it('discussion_append rejects a task_id or supersedes from another issue, or a missing one', async () => {
+    const db = tempDB();
+    const [taskId] = seedIssueTasks(db, 1);
+    db.run(
+      `INSERT INTO issues (id, objective, description, status, created_at, updated_at)
+       VALUES (56, 'other', 'd', 'open', datetime('now'), datetime('now'))`,
+    );
+    const foreign = insertDecision(db, 56, null, 'elsewhere', at(1));
+    const discussions = discussionTools(db);
+    const append = async (args: Record<string, unknown>): Promise<RawResult> =>
+      (await discussions.handlers['discussion_append']!({ agent: 'bro', author: 'bro', kind: 'decision', body: 'b', ...args })) as RawResult;
+
+    const wrongTask = await append({ issue_id: '56', task_id: String(taskId) });
+    assert.equal(wrongTask.isError, true);
+    assert.match(String(parse(wrongTask)['error']), /belongs to issue 55/);
+    const wrongPrior = await append({ issue_id: '55', supersedes: String(foreign) });
+    assert.equal(wrongPrior.isError, true);
+    assert.match(String(parse(wrongPrior)['error']), /belongs to issue 56/);
+    const missing = await append({ issue_id: '55', task_id: '99999' });
+    assert.equal(missing.isError, true);
+    assert.match(String(parse(missing)['error']), /Not found: task 99999/);
+    const notAnId = await append({ issue_id: '55', supersedes: 'abc' });
+    assert.equal(notAnId.isError, true);
+    assert.equal(db.get<{ n: number }>('SELECT COUNT(*) AS n FROM discussions WHERE issue_id = 55')!.n, 0);
+    db.close();
+  });
+
+  it('no scope_world_model entry lists its own dir among its children, the root included', async () => {
+    const db = tempDB();
+    const id = seedTask(db, { repo: 'app', spec: 's', files: ['README.md', 'src/a.ts'] });
+    const node = (path: string, parent_path: string | null) => ({
+      key: `app:${path}`, repo: 'app', path, parent_path, summary: path || 'root', summary_source: 'structural', summary_updated_at: null, file_count: 1,
+    });
+    const stubGraph = {
+      allDirectoriesForRepo: () => [node('', null), node('src', ''), node('docs', ''), node('src/lib', 'src')],
+    } as unknown as WorldModelGraph;
+    const tools = compositeTools(db, '/tmp/.claude/tmb/trajectory.db', GraphHolder.fixed(stubGraph));
+    const out = parse((await tools.handlers['task_brief']!({ agent: 'bro', task_id: id })) as RawResult);
+    const scope = out['scope_world_model'] as Array<{ dir: string; children: Array<{ path: string }> }>;
+    assert.deepEqual(scope.map((s) => s.dir).sort(), ['', 'src']);
+    for (const entry of scope) {
+      assert.ok(!entry.children.some((c) => c.path === entry.dir), `${JSON.stringify(entry.dir)} lists itself as a child`);
+    }
+    assert.deepEqual(scope.find((s) => s.dir === '')!.children.map((c) => c.path).sort(), ['docs', 'src']);
+    db.close();
   });
 });
 
@@ -3195,9 +5138,9 @@ describe('agent_runs lifecycle — rows open with their run and close with their
     const id = seed(db);
     const tools = compositeTools(db, '/tmp/.claude/tmb/trajectory.db', null);
 
-    await tools.handlers['task_brief']!({ agent: 'pr-reviewer', task_id: id });
+    await tools.handlers['task_brief']!({ agent: 'code-reviewer', task_id: id });
     await tools.handlers['task_brief']!({ agent: 'bro', task_id: id });
-    assert.equal(runs(db, id).length, 0, 'bro / pr-reviewer briefs open no swe row');
+    assert.equal(runs(db, id).length, 0, 'bro / code-reviewer briefs open no swe row');
 
     await tools.handlers['task_brief']!({ agent: 'swe', task_id: id });
     await tools.handlers['task_brief']!({ agent: 'swe', task_id: id });
@@ -3256,7 +5199,8 @@ describe('agent_runs lifecycle — rows open with their run and close with their
   it('bro_atomic_close closes the open bro and swe rows of the task', async () => {
     const db = tempDB();
     const id = seed(db);
-    db.run(`UPDATE tasks SET status = 'completed' WHERE id = ?`, [id]);
+    db.run(`UPDATE tasks SET status = 'completed', commit_sha = 'abc1234' WHERE id = ?`, [id]);
+    seedReviewedCommit(db, '1', String(id), 'abc1234');
     openBro(db, id);
     const tools = compositeTools(db, '/tmp/.claude/tmb/trajectory.db', null);
     await tools.handlers['task_brief']!({ agent: 'swe', task_id: id });
@@ -3293,20 +5237,92 @@ describe('agent_runs lifecycle — rows open with their run and close with their
     db.close();
   });
 
+  type Legacy = { agentType: string; completedAt: string | null; tokensOut?: number | null; usageSource?: string | null; exitReason?: string | null };
+  const seedLegacyRun = (db: TrajectoryDB, taskId: number, r: Legacy): number =>
+    Number(
+      db.run(
+        `INSERT INTO agent_runs (task_id, issue_id, agent_type, started_at, completed_at, tokens_out, usage_source, exit_reason)
+         VALUES (?, 1, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now','-2 days'), ?, ?, ?, ?)`,
+        [taskId, r.agentType, r.completedAt, r.tokensOut ?? null, r.usageSource ?? null, r.exitReason ?? null],
+      ).lastInsertRowid,
+    );
+  const usage = (db: TrajectoryDB, id: number): { usage_source: string | null; tokens_out: number | null; completed_at: string | null } =>
+    ({ ...db.get<{ usage_source: string | null; tokens_out: number | null; completed_at: string | null }>(
+      'SELECT usage_source, tokens_out, completed_at FROM agent_runs WHERE id = ?',
+      [id],
+    )! });
+  const closedAt = new Date(Date.now() - 86_400_000).toISOString();
+
+  it('task_recover marks closed swe/code-reviewer rows with no usage unmeasured and reports the count (GH 1746)', async () => {
+    const db = tempDB();
+    const id = seed(db);
+    db.run(`UPDATE tasks SET status = 'running' WHERE id = ?`, [id]);
+    const swe = seedLegacyRun(db, id, { agentType: 'swe', completedAt: closedAt, tokensOut: 0, exitReason: 'failed' });
+    const reviewer = seedLegacyRun(db, id, { agentType: 'code-reviewer', completedAt: closedAt });
+
+    const tools = compositeTools(db, '/tmp/.claude/tmb/trajectory.db', null);
+    const out = parse((await tools.handlers['task_recover']!({ agent: 'bro' })) as RawResult);
+    assert.equal(out['runs_marked_unmeasured'], 2);
+    assert.equal(usage(db, swe).usage_source, 'unmeasured');
+    assert.equal(usage(db, reviewer).usage_source, 'unmeasured');
+
+    const again = parse((await tools.handlers['task_recover']!({ agent: 'bro' })) as RawResult);
+    assert.equal(again['runs_marked_unmeasured'], 0, 'the sweep is idempotent');
+    db.close();
+  });
+
+  it('task_recover leaves rows with tokens, a usage_source, open rows and bro rows unchanged (GH 1746)', async () => {
+    const db = tempDB();
+    const id = seed(db);
+    db.run(`UPDATE tasks SET status = 'running' WHERE id = ?`, [id]);
+    const kept = [
+      seedLegacyRun(db, id, { agentType: 'swe', completedAt: closedAt, tokensOut: 42 }),
+      seedLegacyRun(db, id, { agentType: 'swe', completedAt: closedAt, tokensOut: 0, usageSource: 'subagent_stop' }),
+      seedLegacyRun(db, id, { agentType: 'swe', completedAt: null }),
+      seedLegacyRun(db, id, { agentType: 'bro', completedAt: closedAt }),
+    ];
+    const before = kept.map((k) => usage(db, k));
+
+    const tools = compositeTools(db, '/tmp/.claude/tmb/trajectory.db', null);
+    const out = parse((await tools.handlers['task_recover']!({ agent: 'bro' })) as RawResult);
+    assert.equal(out['runs_marked_unmeasured'], 0);
+    assert.deepEqual(kept.map((k) => usage(db, k)), before);
+    db.close();
+  });
+
+  it('task_recover clears swe_runs_metered for a pre-GH-1673 failed swe row with no transcript (GH 1746)', async () => {
+    const db = tempDB();
+    const id = seed(db);
+    db.run(`UPDATE tasks SET status = 'failed' WHERE id = ?`, [id]);
+    seedLegacyRun(db, id, { agentType: 'swe', completedAt: closedAt, exitReason: 'failed' });
+    const metered = (): number | null => {
+      const contract = DATA_CONTRACTS.filter(isSqlContract).find((c) => c.id === 'swe_runs_metered')!;
+      const report = runDataContracts(trajectoryDbReader(db), [contract], { env: {} });
+      assert.deepEqual(report.skipped, []);
+      return report.violations.find((v) => v.id === 'swe_runs_metered')?.actual ?? 0;
+    };
+    assert.equal(metered(), 1, 'the legacy row trips the contract');
+
+    const tools = compositeTools(db, '/tmp/.claude/tmb/trajectory.db', null);
+    await tools.handlers['task_recover']!({ agent: 'bro' });
+    assert.equal(metered(), 0);
+    db.close();
+  });
+
   type Stamp = { agent_type: string; root_dir: string | null; host: string | null; exit_reason: string | null };
   const stamps = (db: TrajectoryDB, taskId: number): Stamp[] =>
     db
       .all<Stamp>('SELECT agent_type, root_dir, host, exit_reason FROM agent_runs WHERE task_id = ? ORDER BY id', [taskId])
       .map((r) => ({ ...r }));
 
-  it('task_brief stamps the swe row with the task worktree and host', async () => {
+  it('task_brief stamps the swe row with the task worktree and the default claude host', async () => {
     const db = tempDB();
     const id = seed(db);
-    const tools = compositeTools(db, '/tmp/.claude/tmb/trajectory.db', null, { host: 'codex', projectRoot: '/tmp' });
+    const tools = compositeTools(db, '/tmp/.claude/tmb/trajectory.db');
     await tools.handlers['task_brief']!({ agent: 'swe', task_id: id });
     const branch = db.get<{ b: string }>('SELECT branch_id AS b FROM tasks WHERE id = ?', [id])!.b;
     assert.deepEqual(stamps(db, id), [
-      { agent_type: 'swe', root_dir: `/tmp/app/.claude/worktrees/${branch.replace(/^[^/]+\//, '')}`, host: 'codex', exit_reason: null },
+      { agent_type: 'swe', root_dir: `/tmp/app/.claude/worktrees/${branch.replace(/^[^/]+\//, '')}`, host: 'claude', exit_reason: null },
     ]);
     db.close();
   });
@@ -3371,7 +5387,8 @@ describe('agent_runs lifecycle — rows open with their run and close with their
   it('bro_atomic_close stamps exit_reason completed', async () => {
     const db = tempDB();
     const id = seed(db);
-    db.run(`UPDATE tasks SET status = 'completed' WHERE id = ?`, [id]);
+    db.run(`UPDATE tasks SET status = 'completed', commit_sha = 'abc1234' WHERE id = ?`, [id]);
+    seedReviewedCommit(db, '1', String(id), 'abc1234');
     openBro(db, id);
     const tools = compositeTools(db, '/tmp/.claude/tmb/trajectory.db', null);
     await tools.handlers['task_brief']!({ agent: 'swe', task_id: id });
@@ -3497,5 +5514,468 @@ describe('scopeSurface', () => {
     assert.equal(scopeSurface('src/a.ts'), 'src');
     assert.equal(scopeSurface('README.md'), '<root>');
     assert.equal(scopeSurface('a/b/c'), 'a');
+  });
+});
+
+describe('review findings across task_reopen and task_retry (GH 1783)', () => {
+  const SPEC = ['## Description', 'd', '', '## Success Criteria', '- SC1: works'].join('\n');
+  type Finding = { id: string; task_id: number; attempt_n: number; criterion_id: string | null; probe_cmd: string; expected: string; observed: string; status: string; created_at: string; resolved_at: string | null };
+
+  function setup(status: string): { db: TrajectoryDB; handlers: Record<string, (args: Record<string, unknown>) => Promise<unknown>>; taskId: number } {
+    const db = tempDB();
+    db.run(`INSERT INTO issues (id, objective, description, status, created_at, updated_at)
+            VALUES (1, 'o', 'd', 'open', datetime('now'), datetime('now'))`);
+    db.run(`INSERT INTO tasks (issue_id, branch_id, title, description, status, spec_body, created_at, updated_at)
+            VALUES (1, 'fix/findings', '', 'd', ?, ?, datetime('now'), datetime('now'))`, [status, SPEC]);
+    const taskId = db.get<{ id: number }>(`SELECT id FROM tasks WHERE branch_id = 'fix/findings'`)!.id;
+    const seed = (n: number, attempt: number, findingStatus: string, criterion: string | null) =>
+      db.run(
+        `INSERT INTO review_findings (id, task_id, attempt_n, criterion_id, probe_cmd, expected, observed, status, created_at, resolved_at)
+         VALUES (?, ?, ?, ?, ?, 'exit 0', ?, ?, '2026-01-01T00:00:00.000Z', ?)`,
+        [`F${taskId}-${n}`, taskId, attempt, criterion, `exit ${n}`, `exit ${n} seen`, findingStatus, findingStatus === 'open' ? null : '2026-01-02T00:00:00.000Z'],
+      );
+    seed(1, 1, 'fixed', 'SC1');
+    seed(2, 1, 'open', 'SC1');
+    seed(3, 1, 'wontfix', null);
+    seed(10, 2, 'open', null);
+    seed(4, 2, 'open', 'SC1');
+    return { db, handlers: compositeTools(db, '/tmp/.claude/tmb/trajectory.db').handlers, taskId };
+  }
+
+  const findings = (db: TrajectoryDB, taskId: number): Finding[] =>
+    db.all<Finding>(
+      `SELECT * FROM review_findings WHERE task_id = ? ORDER BY CAST(substr(id, instr(id, '-') + 1) AS INTEGER)`,
+      [taskId],
+    ).map((r) => ({ ...r }));
+  const auditRows = (db: TrajectoryDB, eventType: string) =>
+    db.all<{ from_node: string; content_json: string }>(`SELECT from_node, content_json FROM audit WHERE event_type = ? ORDER BY id`, [eventType])
+      .map((r) => ({ from_node: r.from_node, content: JSON.parse(r.content_json) as Record<string, unknown> }));
+
+  it('SC2: task_reopen wontfix sets the findings to wontfix with resolved_at, one audit row each, and drops them from open_findings and the probes', async () => {
+    const { db, handlers, taskId } = setup('failed');
+    const r = await call(handlers, 'task_reopen', {
+      agent: 'bro', task_id: taskId, reason: 'review failed',
+      wontfix: [
+        { finding_id: `F${taskId}-2`, reason: 'Human accepts the legacy output' },
+        { finding_id: `F${taskId}-10`, reason: 'out of scope per the Human' },
+      ],
+    });
+    assert.equal(r.isError, undefined, JSON.stringify(parse(r)));
+    const out = parse(r);
+    assert.deepEqual(out['wontfixed'], [`F${taskId}-2`, `F${taskId}-10`]);
+    assert.equal(out['status'], 'running');
+    const rows = findings(db, taskId);
+    for (const id of [`F${taskId}-2`, `F${taskId}-10`]) {
+      const row = rows.find((f) => f.id === id)!;
+      assert.equal(row.status, 'wontfix', id);
+      assert.match(String(row.resolved_at), /^\d{4}-\d{2}-\d{2}T/, id);
+    }
+    assert.equal(rows.find((f) => f.id === `F${taskId}-4`)!.status, 'open');
+    assert.deepEqual(auditRows(db, 'review_finding_wontfix'), [
+      { from_node: 'bro', content: { task_id: taskId, finding_id: `F${taskId}-2`, reason: 'Human accepts the legacy output' } },
+      { from_node: 'bro', content: { task_id: taskId, finding_id: `F${taskId}-10`, reason: 'out of scope per the Human' } },
+    ]);
+    const brief = parse(await call(handlers, 'task_brief', { agent: 'swe', task_id: taskId })) as { open_findings: Array<{ id: string }> };
+    assert.deepEqual(brief.open_findings.map((f) => f.id), [`F${taskId}-4`]);
+    assert.deepEqual(activeFindingProbes(db, taskId).map((p) => p.id), [`F${taskId}-1`, `F${taskId}-4`]);
+    db.close();
+  });
+
+  it('SC2: task_reopen without wontfix returns wontfixed [] and writes no wontfix audit row', async () => {
+    const { db, handlers, taskId } = setup('failed');
+    const out = parse(await call(handlers, 'task_reopen', { agent: 'bro', task_id: taskId, reason: 'review failed' }));
+    assert.deepEqual(out['wontfixed'], []);
+    assert.equal(auditRows(db, 'review_finding_wontfix').length, 0);
+    db.close();
+  });
+
+  it('SC3: task_reopen refuses a bad wontfix list whole and writes nothing', async () => {
+    const { db, handlers, taskId } = setup('failed');
+    db.run(`INSERT INTO tasks (issue_id, branch_id, title, description, status, spec_body, created_at, updated_at)
+            VALUES (1, 'fix/other', '', 'd', 'failed', ?, datetime('now'), datetime('now'))`, [SPEC]);
+    const otherId = db.get<{ id: number }>(`SELECT id FROM tasks WHERE branch_id = 'fix/other'`)!.id;
+    db.run(`INSERT INTO review_findings (id, task_id, attempt_n, probe_cmd, expected, observed, status, created_at)
+            VALUES (?, ?, 1, 'false', 'exit 0', 'exit 1', 'open', '2026-01-01T00:00:00.000Z')`, [`F${otherId}-1`, otherId]);
+    const good = { finding_id: `F${taskId}-2`, reason: 'Human accepts this one' };
+    const before = findings(db, taskId);
+    const cases: Array<[string, Record<string, unknown>, RegExp]> = [
+      ['agent is not bro', { agent: 'swe', wontfix: [good] }, /forbidden/],
+      ['finding of another task', { wontfix: [good, { finding_id: `F${otherId}-1`, reason: 'Human accepts this one' }] }, /not a review finding of task/],
+      ['unknown finding', { wontfix: [{ finding_id: `F${taskId}-99`, reason: 'Human accepts this one' }] }, /not a review finding of task/],
+      ['fixed finding', { wontfix: [good, { finding_id: `F${taskId}-1`, reason: 'Human accepts this one' }] }, /'fixed'; only an open finding/],
+      ['wontfix finding', { wontfix: [{ finding_id: `F${taskId}-3`, reason: 'Human accepts this one' }] }, /'wontfix'; only an open finding/],
+      ['short reason', { wontfix: [good, { finding_id: `F${taskId}-4`, reason: ' too short ' }] }, /at least 10 characters/],
+      ['duplicate id', { wontfix: [good, good] }, /more than once/],
+    ];
+    for (const [label, args, pattern] of cases) {
+      const r = await call(handlers, 'task_reopen', { agent: 'bro', task_id: taskId, reason: 'review failed', ...args });
+      assert.equal(r.isError, true, label);
+      assert.match(String(parse(r)['error']), pattern, label);
+      assert.equal(db.get<{ status: string }>('SELECT status FROM tasks WHERE id = ?', [taskId])!.status, 'failed', label);
+      assert.deepEqual(findings(db, taskId), before, label);
+      assert.equal(auditRows(db, 'review_finding_wontfix').length, 0, label);
+      assert.equal(auditRows(db, 'task_reopened').length, 0, label);
+    }
+    assert.equal(db.get<{ status: string }>('SELECT status FROM review_findings WHERE id = ?', [`F${otherId}-1`])!.status, 'open');
+    db.close();
+  });
+
+  it('SC4: task_retry copies the open findings in id order onto the new task, leaves the source rows, and audits the carry', async () => {
+    const { db, handlers, taskId } = setup('failed');
+    const before = findings(db, taskId);
+    const r = await call(handlers, 'task_retry', {
+      agent: 'bro', failed_task_id: String(taskId), new_branch_id: 'fix/findings-v2', corrected_spec_body: SPEC,
+      retry_rationale: 'second approach', description: 'd',
+    });
+    assert.equal(r.isError, undefined, JSON.stringify(parse(r)));
+    const out = parse(r);
+    const newId = out['task_id'] as number;
+    const expectedCarry = [
+      { from: `F${taskId}-2`, id: `F${newId}-1` },
+      { from: `F${taskId}-4`, id: `F${newId}-2` },
+      { from: `F${taskId}-10`, id: `F${newId}-3` },
+    ];
+    assert.deepEqual(out['carried_findings'], expectedCarry);
+    assert.deepEqual(findings(db, taskId), before, 'the failed task\'s rows are unchanged');
+    const copies = findings(db, newId);
+    assert.deepEqual(
+      copies.map(({ id, task_id, attempt_n, criterion_id, probe_cmd, expected, observed, status, resolved_at }) => ({
+        id, task_id, attempt_n, criterion_id, probe_cmd, expected, observed, status, resolved_at,
+      })),
+      expectedCarry.map(({ from, id }) => {
+        const src = before.find((f) => f.id === from)!;
+        return {
+          id, task_id: newId, attempt_n: 0, criterion_id: src.criterion_id, probe_cmd: src.probe_cmd,
+          expected: src.expected, observed: src.observed, status: 'open', resolved_at: null,
+        };
+      }),
+    );
+    for (const c of copies) assert.notEqual(c.created_at, '2026-01-01T00:00:00.000Z', 'created_at is the retry time');
+    assert.deepEqual(auditRows(db, 'review_findings_carried'), [
+      { from_node: 'bro', content: { from_task_id: taskId, to_task_id: newId, findings: expectedCarry } },
+    ]);
+
+    const brief = parse(await call(handlers, 'task_brief', { agent: 'swe', task_id: newId })) as { open_findings: Array<{ id: string }> };
+    assert.deepEqual(brief.open_findings.map((f) => f.id), expectedCarry.map((c) => c.id));
+
+    seedReviewerObservation(db, newId, 1, { agentId: 'reviewer-agent-0001' });
+    const recorded = await call(validationTools(db).handlers, 'validation_record', {
+      agent: 'code-reviewer', task_id: newId, attempt_n: 1, verdict: 'fail', feedback: '# Review', mcp_available: true,
+      findings: [{ probe_cmd: 'npm test', expected: 'exit 0', observed: 'exit 1' }],
+    });
+    assert.ok(!recorded.isError, JSON.stringify(parse(recorded)));
+    assert.deepEqual(findings(db, newId).map((f) => [f.id, f.attempt_n]), [
+      [`F${newId}-1`, 0], [`F${newId}-2`, 0], [`F${newId}-3`, 0], [`F${newId}-4`, 1],
+    ]);
+    db.close();
+  });
+
+  it('SC4: task_retry with no open findings returns carried_findings [] and writes no carry audit row', async () => {
+    const { db, handlers, taskId } = setup('failed');
+    db.run(`UPDATE review_findings SET status = 'fixed', resolved_at = '2026-01-02T00:00:00.000Z' WHERE task_id = ? AND status = 'open'`, [taskId]);
+    const out = parse(await call(handlers, 'task_retry', {
+      agent: 'bro', failed_task_id: String(taskId), new_branch_id: 'fix/findings-v3', corrected_spec_body: SPEC,
+      retry_rationale: 'second approach', description: 'd',
+    }));
+    assert.deepEqual(out['carried_findings'], []);
+    assert.equal(findings(db, out['task_id'] as number).length, 0);
+    assert.equal(auditRows(db, 'review_findings_carried').length, 0);
+    db.close();
+  });
+});
+
+describe('review finding severity and class across task_retry and the gate (GH 1955)', () => {
+  const SPEC = ['## Description', 'd', '', '## Success Criteria', '- SC1: works'].join('\n');
+
+  function setup(db: TrajectoryDB): number {
+    db.run(`INSERT INTO issues (id, objective, description, status, created_at, updated_at)
+            VALUES (1, 'o', 'd', 'open', datetime('now'), datetime('now'))`);
+    db.run(`INSERT INTO tasks (issue_id, branch_id, title, description, status, spec_body, created_at, updated_at)
+            VALUES (1, 'fix/severity', '', 'd', 'failed', ?, datetime('now'), datetime('now'))`, [SPEC]);
+    const taskId = db.get<{ id: number }>(`SELECT id FROM tasks WHERE branch_id = 'fix/severity'`)!.id;
+    const seed = (n: number, status: string, severity: string, cls: string | null) =>
+      db.run(
+        `INSERT INTO review_findings (id, task_id, attempt_n, probe_cmd, expected, observed, status, created_at, severity, class)
+         VALUES (?, ?, 1, ?, 'exit 0', 'exit 1', ?, '2026-01-01T00:00:00.000Z', ?, ?)`,
+        [`F${taskId}-${n}`, taskId, `exit ${n}`, status, severity, cls],
+      );
+    seed(1, 'open', 'blocking', 'unquoted SQL');
+    seed(2, 'open', 'nit', 'naming');
+    seed(3, 'open', 'pre_existing', null);
+    seed(4, 'fixed', 'blocking', null);
+    seed(5, 'wontfix', 'blocking', null);
+    seed(6, 'fixed', 'nit', null);
+    seed(7, 'open', 'blocking', null);
+    return taskId;
+  }
+
+  it('GH 1955: task_retry carries only the open blocking findings, keeping severity and class', async () => {
+    const db = tempDB();
+    const taskId = setup(db);
+    const handlers = compositeTools(db, '/tmp/.claude/tmb/trajectory.db').handlers;
+    const r = await call(handlers, 'task_retry', {
+      agent: 'bro', failed_task_id: String(taskId), new_branch_id: 'fix/severity-v2', corrected_spec_body: SPEC,
+      retry_rationale: 'second approach', description: 'd',
+    });
+    assert.equal(r.isError, undefined, JSON.stringify(parse(r)));
+    const newId = parse(r)['task_id'] as number;
+    assert.deepEqual(parse(r)['carried_findings'], [
+      { from: `F${taskId}-1`, id: `F${newId}-1` },
+      { from: `F${taskId}-7`, id: `F${newId}-2` },
+    ]);
+    assert.deepEqual(
+      db.all<{ id: string; probe_cmd: string; severity: string; class: string | null }>(
+        `SELECT id, probe_cmd, severity, class FROM review_findings WHERE task_id = ? ORDER BY id`, [newId],
+      ).map((f) => ({ ...f })),
+      [
+        { id: `F${newId}-1`, probe_cmd: 'exit 1', severity: 'blocking', class: 'unquoted SQL' },
+        { id: `F${newId}-2`, probe_cmd: 'exit 7', severity: 'blocking', class: null },
+      ],
+    );
+    const brief = parse(await call(handlers, 'task_brief', { agent: 'swe', task_id: newId })) as {
+      open_findings: Array<{ id: string; severity: string; class: string | null }>;
+    };
+    assert.deepEqual(brief.open_findings.map(({ id, severity, class: cls }) => ({ id, severity, class: cls })), [
+      { id: `F${newId}-1`, severity: 'blocking', class: 'unquoted SQL' },
+      { id: `F${newId}-2`, severity: 'blocking', class: null },
+    ]);
+    db.close();
+  });
+
+  it('GH 1955: activeFindingProbes selects the same findings in the same order as the gate, with and without the severity column', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gh1955-parity-'));
+    try {
+      const path = join(dir, 'trajectory.db');
+      const db = tempDB({ path });
+      const taskId = setup(db);
+      const gateIds = () =>
+        (JSON.parse(reviewFindingsActive(path, String(taskId), process.env)) as Array<{ id: string }>).map((f) => f.id);
+      const probeIds = () => activeFindingProbes(db, taskId).map((p) => p.id);
+      assert.deepEqual(probeIds(), [`F${taskId}-1`, `F${taskId}-4`, `F${taskId}-7`]);
+      assert.deepEqual(gateIds(), probeIds());
+      db.run('ALTER TABLE review_findings DROP COLUMN class');
+      db.run('ALTER TABLE review_findings DROP COLUMN severity');
+      assert.deepEqual(probeIds(), [1, 2, 3, 4, 6, 7].map((n) => `F${taskId}-${n}`), 'below v57 every non-wontfix finding is probed');
+      assert.deepEqual(gateIds(), probeIds());
+      db.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('task_update_status report.case_sweep (GH 1955)', () => {
+  const SPEC = ['## Description', 'd', '', '## Success Criteria', '- SC1: works'].join('\n');
+  const CRITERIA = [{ id: 'SC1', status: 'met' }];
+  const SWEEP = [{ class: 'unquoted SQL', checked: ['tools/tasks.ts', 'tools/validation.ts'] }];
+
+  function seedTask(): { db: TrajectoryDB; id: number; complete: (report: unknown) => Promise<RawResult> } {
+    const db = tempDB();
+    db.run(`INSERT INTO issues (id, objective, description, status, created_at, updated_at)
+            VALUES (1, 'o', 'd', 'open', datetime('now'), datetime('now'))`);
+    db.run(`INSERT INTO tasks (issue_id, branch_id, title, description, status, spec_body, files, verification, commit_sha, created_at, updated_at)
+            VALUES (1, 'feat/case-sweep', 't', 'd', 'running', ?, '[]', '[]', 'abc1234', datetime('now'), datetime('now'))`, [SPEC]);
+    const id = db.get<{ id: number }>(`SELECT id FROM tasks WHERE branch_id = 'feat/case-sweep'`)!.id;
+    const handlers = taskTools(db).handlers;
+    const complete = (report: unknown) =>
+      call(handlers, 'task_update_status', { agent: 'swe', task_id: String(id), status: 'completed', commit_sha: 'abc1234', report });
+    return { db, id, complete };
+  }
+  const stored = (db: TrajectoryDB, id: number) =>
+    ({ ...db.get<{ completion_report: string | null; status: string }>('SELECT completion_report, status FROM tasks WHERE id = ?', [id])! });
+
+  it('GH 1955: a stored report round-trips case_sweep through task_brief.completion_report', async () => {
+    const { db, id, complete } = seedTask();
+    const r = await complete({ criteria: CRITERIA, case_sweep: [{ class: ' unquoted SQL ', checked: [' tools/tasks.ts', 'tools/validation.ts'] }] });
+    assert.ok(!r.isError, JSON.stringify(parse(r)));
+    assert.deepEqual(JSON.parse(stored(db, id).completion_report!), { criteria: CRITERIA, case_sweep: SWEEP });
+    const brief = parse(await call(compositeTools(db, '/tmp/.claude/tmb/trajectory.db').handlers, 'task_brief', { agent: 'bro', task_id: id, section: 'core' }));
+    assert.deepEqual(brief['completion_report'], { criteria: CRITERIA, case_sweep: SWEEP });
+    db.close();
+  });
+
+  for (const [label, caseSweep, error] of [
+    ['a non-array', { class: 'x', checked: ['a'] }, /completion_report_invalid: report\.case_sweep must be an array/],
+    ['an empty class', [{ class: ' ', checked: ['a'] }], /completion_report_invalid: report\.case_sweep\[0\]\.class must be a non-empty string/],
+    ['an empty checked list', [{ class: 'x', checked: [] }], /completion_report_invalid: report\.case_sweep\[0\]\.checked must be a non-empty array/],
+    ['an empty checked entry', [...SWEEP, { class: 'x', checked: ['a', ''] }], /completion_report_invalid: report\.case_sweep\[1\]\.checked must be a non-empty array/],
+    ['an unknown field', [{ ...SWEEP[0], note: 'n' }], /completion_report_invalid: report\.case_sweep\[0\] has unknown field\(s\) note/],
+  ] as const) {
+    it(`GH 1955: refuses case_sweep with ${label} and stores nothing`, async () => {
+      const { db, id, complete } = seedTask();
+      const r = await complete({ criteria: CRITERIA, case_sweep: caseSweep });
+      assert.equal(r.isError, true, JSON.stringify(parse(r)));
+      assert.match(String(parse(r)['error']), error);
+      assert.deepEqual(stored(db, id), { completion_report: null, status: 'running' });
+      db.close();
+    });
+  }
+
+  it('GH 1955: a report without case_sweep stays valid and unchanged', async () => {
+    const { db, id, complete } = seedTask();
+    const r = await complete({ criteria: CRITERIA });
+    assert.ok(!r.isError, JSON.stringify(parse(r)));
+    assert.deepEqual(JSON.parse(stored(db, id).completion_report!), { criteria: CRITERIA });
+    db.close();
+  });
+});
+
+describe('bro_atomic_close under agile review mode (GH 2225)', () => {
+  const HOUR = 3_600_000;
+  const at = (offsetMs: number) => new Date(Date.now() + offsetMs).toISOString();
+  const SHA = 'abc1234def5678abc1234def5678abc1234def56';
+
+  // A completed task with a passing verification run of its commit and no
+  // code-reviewer verdict; the scope gate is waived because no git repo backs it.
+  function seed(mode: 'agile' | 'truest' | null): { db: TrajectoryDB; issue: number; task: number; close: (extra?: Record<string, unknown>) => Promise<RawResult> } {
+    const db = tempDB();
+    if (mode !== null) db.run(`INSERT INTO plugin_config (key, value_json) VALUES ('workflow_mode', ?)`, [JSON.stringify(mode)]);
+    db.run(`INSERT INTO issues (objective, status, created_at, updated_at) VALUES ('agile', 'open', ?, ?)`, [at(0), at(0)]);
+    const issue = db.get<{ id: number }>('SELECT MAX(id) AS id FROM issues')!.id;
+    db.run(
+      `INSERT INTO tasks (issue_id, branch_id, description, status, commit_sha, created_at, updated_at, completed_at)
+       VALUES (?, 'feat/agile-close', 'd', 'completed', ?, ?, ?, ?)`,
+      [issue, SHA, at(-3 * HOUR), at(-3 * HOUR), at(-3 * HOUR)],
+    );
+    const task = db.get<{ id: number }>('SELECT MAX(id) AS id FROM tasks')!.id;
+    db.run(
+      `INSERT INTO verification_runs (task_id, commit_sha, source, started_at, finished_at, exit_code, budget_s, timed_out)
+       VALUES (?, ?, 'gate', ?, ?, 0, 900, 0)`,
+      [task, SHA, at(-2 * HOUR), at(-2 * HOUR)],
+    );
+    const handlers = compositeTools(db, '/tmp/.claude/tmb/trajectory.db').handlers;
+    const close = (extra: Record<string, unknown> = {}) =>
+      call(handlers, 'bro_atomic_close', {
+        agent: 'bro', task_id: String(task), commit_sha: SHA.slice(0, 12), verification_summary: 'ok',
+        waive_scope_gate: true, scope_waiver_reason: 'test fixture: scope not under test', ...extra,
+      });
+    return { db, issue, task, close };
+  }
+
+  const count = (db: TrajectoryDB, eventType: string, task: number) =>
+    db.get<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM audit WHERE event_type = ? AND json_extract(content_json, '$.task_id') = ?`,
+      [eventType, task],
+    )!.n;
+
+  it('SC1/SC2: closes an unreviewed task, stamps agile and writes one bro review_queued row and no review_gate_bypassed', async () => {
+    const { db, task, close } = seed('agile');
+    const r = await close();
+    assert.ok(!r.isError, JSON.stringify(parse(r)));
+    assert.equal(parse(r)['review_queued'], true);
+    const row = db.get<{ status: string; workflow_mode: string }>('SELECT status, workflow_mode FROM tasks WHERE id = ?', [task])!;
+    assert.deepEqual({ ...row }, { status: 'closed', workflow_mode: 'agile' });
+    assert.equal(count(db, 'review_queued', task), 1);
+    assert.equal(count(db, 'review_gate_bypassed', task), 0);
+    const queued = db.get<{ from_node: string; content_json: string }>(`SELECT from_node, content_json FROM audit WHERE event_type = 'review_queued'`)!;
+    assert.equal(queued.from_node, 'bro');
+    assert.deepEqual(JSON.parse(queued.content_json), { task_id: task, commit_sha: SHA });
+    db.close();
+  });
+
+  it('SC2: the queued task is in review_queue, and in agile_review_queued once past the grace window, not in closed_tasks_reviewed', async () => {
+    const { db, task, close } = seed('agile');
+    assert.ok(!(await close()).isError);
+    db.run('UPDATE tasks SET updated_at = ? WHERE id = ?', [at(-25 * HOUR), task]);
+    const queue = JSON.parse(((await reviewQueueTools(db).handlers['review_queue']({ agent: 'bro' })) as RawResult).content[0].text) as {
+      groups: Array<{ tasks: Array<{ id: number }> }>;
+    };
+    assert.deepEqual(queue.groups.flatMap((g) => g.tasks.map((t) => t.id)), [task]);
+    const contracts = DATA_CONTRACTS.filter(isSqlContract).filter((c) => c.id === 'agile_review_queued' || c.id === 'closed_tasks_reviewed');
+    const report = runDataContracts(trajectoryDbReader(db), contracts, { env: {} });
+    assert.equal(report.violations.find((v) => v.id === 'agile_review_queued')?.actual, 1);
+    assert.equal(report.violations.find((v) => v.id === 'closed_tasks_reviewed'), undefined);
+    db.close();
+  });
+
+  for (const mode of ['truest', null] as const) {
+    it(`SC1: with workflow_mode ${mode ?? 'unset'} the review_pass_missing refusal is unchanged`, async () => {
+      const { db, task, close } = seed(mode);
+      const r = await close();
+      assert.equal(r.isError, true);
+      assert.match(String(parse(r)['error']), /^review_pass_missing: /);
+      assert.equal(db.get<{ status: string }>('SELECT status FROM tasks WHERE id = ?', [task])!.status, 'completed');
+      assert.equal(count(db, 'review_queued', task), 0);
+      db.close();
+    });
+  }
+
+  it('an agile task with a passing review closes reviewed, with no review_queued row', async () => {
+    const { db, issue, task, close } = seed('agile');
+    seedReviewedCommit(db, issue, task, SHA);
+    const r = await close();
+    assert.ok(!r.isError, JSON.stringify(parse(r)));
+    assert.equal(parse(r)['review_queued'], undefined);
+    assert.equal(count(db, 'review_queued', task), 0);
+    db.close();
+  });
+
+  it('every other gate still holds: commit_sha_mismatch refuses an agile close', async () => {
+    const { db, task, close } = seed('agile');
+    const r = await close({ commit_sha: 'fff0000' });
+    assert.match(String(parse(r)['error']), /^commit_sha_mismatch: /);
+    assert.equal(count(db, 'review_queued', task), 0);
+    db.close();
+  });
+
+  it('close_issue_if_last_task keeps the issue open over a queued agile task (tasks_without_review)', async () => {
+    const { db, issue, task, close } = seed('agile');
+    const out = parse(await close({ close_issue_if_last_task: true }));
+    assert.equal(out['issue_closed'], false);
+    assert.equal((out['issue_left_open'] as { reason: string }).reason, 'tasks_without_review');
+    assert.equal(out['issue_close_deferred'], undefined, 'an unreviewed task holds the issue, so it is not ready to close at merge');
+    assert.equal(db.get<{ status: string }>('SELECT status FROM issues WHERE id = ?', [issue])!.status, 'open');
+    assert.equal(count(db, 'review_queued', task), 1);
+    db.close();
+  });
+
+  // GH 2225 T4 SC4 (discussion 119): a non-atomic close of an agile task
+  // queues it; a review_gate_bypassed row would drop it from the queue unreviewed.
+  const recover = (db: TrajectoryDB, task: number) =>
+    call(compositeTools(db, '/tmp/.claude/tmb/trajectory.db').handlers, 'task_recover', {
+      agent: 'bro', task_id: String(task), commit_sha: SHA, verification_summary: 'recovered',
+    });
+
+  it('SC4: task_recover of an unreviewed agile task writes one bro review_queued row and no review_gate_bypassed', async () => {
+    const { db, task } = seed('agile');
+    const r = await recover(db, task);
+    assert.ok(!r.isError, JSON.stringify(parse(r)));
+    assert.equal(parse(r)['review_queued'], true);
+    assert.equal(parse(r)['review_gate_bypassed'], false);
+    assert.equal(count(db, 'review_queued', task), 1);
+    assert.equal(count(db, 'review_gate_bypassed', task), 0);
+    const queued = db.get<{ from_node: string; content_json: string }>(`SELECT from_node, content_json FROM audit WHERE event_type = 'review_queued'`)!;
+    assert.equal(queued.from_node, 'bro');
+    assert.deepEqual(JSON.parse(queued.content_json), { task_id: task, commit_sha: SHA });
+    const row = db.get<{ status: string; workflow_mode: string }>('SELECT status, workflow_mode FROM tasks WHERE id = ?', [task])!;
+    assert.deepEqual({ ...row }, { status: 'closed', workflow_mode: 'agile' });
+    const queue = JSON.parse(((await reviewQueueTools(db).handlers['review_queue']({ agent: 'bro' })) as RawResult).content[0].text) as {
+      groups: Array<{ tasks: Array<{ id: number }> }>;
+    };
+    assert.deepEqual(queue.groups.flatMap((g) => g.tasks.map((t) => t.id)), [task], 'the recovered task stays in the review queue');
+    db.close();
+  });
+
+  for (const mode of ['truest', null] as const) {
+    it(`SC4: task_recover under workflow_mode ${mode ?? 'unset'} still writes review_gate_bypassed and no review_queued`, async () => {
+      const { db, task } = seed(mode);
+      const r = await recover(db, task);
+      assert.ok(!r.isError, JSON.stringify(parse(r)));
+      assert.equal(parse(r)['review_gate_bypassed'], true);
+      assert.equal(parse(r)['review_queued'], undefined);
+      assert.equal(count(db, 'review_gate_bypassed', task), 1);
+      assert.equal(count(db, 'review_queued', task), 0);
+      db.close();
+    });
+  }
+
+  it('SC4: task_recover of a reviewed agile task writes neither row', async () => {
+    const { db, issue, task } = seed('agile');
+    seedReviewedCommit(db, issue, task, SHA);
+    const r = await recover(db, task);
+    assert.ok(!r.isError, JSON.stringify(parse(r)));
+    assert.equal(count(db, 'review_queued', task), 0);
+    assert.equal(count(db, 'review_gate_bypassed', task), 0);
+    db.close();
   });
 });
